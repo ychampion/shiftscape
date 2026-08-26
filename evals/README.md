@@ -30,9 +30,11 @@ npx --yes webmcp-evals@0.0.3 local \
 ```
 
 Each expected call supplies an explicit `mockOutput` for the next model step and a
-`result` constraint for trajectory scoring. The stale case models a competing world
-change as an exact `plan_stale` result, then requires a second context read and both Dock 3
-tasks to be revised to Dock 5.
+`result` constraint for trajectory scoring. Plan-bearing fixtures use the complete current
+eight-task Cedar Point state and its server-projected protected obligations; contract tests
+reject partial or retired plan shapes. The stale case models an optimistic revision
+conflict, requires a current context read, confirms the semantic `plan_stale` gate against
+current revisions, and then moves both linked Dock 3 tasks to Dock 5.
 
 `webmcp-evals` is experimental external tooling and is intentionally not a project
 dependency. Version `0.0.3` is pinned in the example because its CLI and dataset schema may
