@@ -16,7 +16,7 @@ jobs:
   verify:
     name: Verify
     runs-on: [self-hosted, Linux, X64, shiftscape]
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Check out repository
@@ -34,5 +34,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install chromium
+
       - name: Verify source and production bundle
         run: pnpm check
+
+      - name: Verify browser flows against the Worker room
+        run: pnpm test:e2e

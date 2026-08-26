@@ -1,134 +1,801 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type {
+  RehearsalArtifact,
+  RoomContext,
+  ShiftActivityEntry,
+  ShiftApprovalArtifact,
+  ShiftApprovalRequest,
+  ShiftConflict,
+  ShiftPlanRevision,
+  ShiftWorldRevision,
+} from "./api/contracts";
 import { App } from "./App";
 
-afterEach(() => cleanup());
+const digest = "a".repeat(64);
+const requestedReview: ShiftApprovalRequest = {
+  id: "approval-request-1",
+  world_revision: 1,
+  plan_revision: 3,
+  plan_digest: digest,
+  rehearsal_artifact_id: "rehearsal-artifact-2",
+  requested_at: "2026-09-15T23:20:00-04:00",
+  requested_by: { id: "planner", name: "Shift Planner Agent", kind: "agent" },
+  note: "Supervisor review requested.",
+};
 
-function clickButton(name: string | RegExp) {
-  fireEvent.click(screen.getByRole("button", { name }));
+function approval(
+  worldRevision: number,
+  planRevision: number,
+  id = "approval-artifact-1",
+): ShiftApprovalArtifact {
+  return {
+    id,
+    request_id: `request-${id}`,
+    world_revision: worldRevision,
+    plan_revision: planRevision,
+    plan_digest: digest,
+    rehearsal_artifact_id: `rehearsal-${id}`,
+    approved_at: "2026-09-15T23:30:00-04:00",
+    approved_by: { id: "dana-cole", name: "Dana Cole", kind: "human" },
+    note: "Approved after current-fingerprint review.",
+  };
 }
 
-function reachInitialReadyState() {
-  clickButton(/^Run rehearsal$/);
-  expect(
-    screen.getByRole("heading", { name: "Forklift 12 is double-booked at 22:30" }),
-  ).toBeVisible();
+const initialConflicts: readonly ShiftConflict[] = [
+  {
+    id: "duplicate-forklift-7",
+    code: "duplicate_asset_booking",
+    severity: "blocking",
+    message: "Forklift 7 is double-booked for overlapping Dock 2 and Dock 3 staging tasks.",
+    task_ids: ["stage-dock-2", "stage-dock-3"],
+    resource_ids: ["forklift-7"],
+  },
+  {
+    id: "unverified-kit",
+    code: "unverified_critical_assumption",
+    severity: "blocking",
+    message: "Critical replacement-kit-on-site assumption is unverified.",
+    task_ids: [],
+    resource_ids: ["replacement-kit-on-site"],
+  },
+];
 
-  clickButton(/^Resolve forklift conflict$/);
-  expect(screen.getByText("Reassigned")).toBeVisible();
-
-  clickButton(/^Run rehearsal again$/);
-  expect(
-    screen.getByRole("heading", {
-      name: "Rehearsal completed with zero blocking conflicts",
-    }),
-  ).toBeVisible();
+function world(revision = 1, dock3Closed = false): ShiftWorldRevision {
+  return {
+    revision,
+    snapshot: {
+      shift: {
+        id: "cedar-point-night",
+        name: "Cedar Point Distribution night shift",
+        site_name: "Cedar Point Distribution",
+        timezone: "America/New_York",
+        start_at: "2026-09-15T22:00:00-04:00",
+        end_at: "2026-09-16T06:00:00-04:00",
+        people: [
+          {
+            id: "dana-cole",
+            name: "Dana Cole",
+            skills: ["shift-supervision"],
+            availability: [
+              {
+                start_at: "2026-09-15T22:00:00-04:00",
+                end_at: "2026-09-16T06:00:00-04:00",
+              },
+            ],
+          },
+        ],
+        assets: [
+          {
+            id: "forklift-7",
+            name: "Forklift 7",
+            kind: "forklift",
+            availability: [
+              {
+                start_at: "2026-09-15T22:00:00-04:00",
+                end_at: "2026-09-16T06:00:00-04:00",
+              },
+            ],
+          },
+          {
+            id: "forklift-9",
+            name: "Forklift 9",
+            kind: "forklift",
+            availability: [
+              {
+                start_at: "2026-09-15T22:00:00-04:00",
+                end_at: "2026-09-16T06:00:00-04:00",
+              },
+            ],
+          },
+          {
+            id: "sorter-b-17",
+            name: "Sorter belt B-17",
+            kind: "sorter",
+            availability: [
+              {
+                start_at: "2026-09-15T22:00:00-04:00",
+                end_at: "2026-09-16T06:00:00-04:00",
+              },
+            ],
+          },
+        ],
+        zones: [
+          { id: "dock-2", name: "Dock 2", capacity: 8, closed: false, reachable: true },
+          {
+            id: "dock-3",
+            name: "Dock 3",
+            capacity: 8,
+            closed: dock3Closed,
+            reachable: !dock3Closed,
+          },
+          { id: "dock-5", name: "Dock 5", capacity: 10, closed: false, reachable: true },
+        ],
+        demands: [
+          {
+            id: "outbound-48",
+            description: "48 outbound pallets",
+            quantity: 48,
+            destination_zone_id: "dock-5",
+            deadline: "2026-09-16T02:00:00-04:00",
+          },
+        ],
+      },
+      operational_notes: ["Sorter B-17 replacement is required before outbound dispatch."],
+    },
+    created_at: "2026-09-15T21:00:00-04:00",
+    created_by: { id: "feed", name: "Cedar Point condition feed", kind: "system" },
+    reason: dock3Closed ? "Dock 3 closed." : "Initial Cedar Point conditions.",
+  };
 }
 
-function reachStaleApprovalRejection(note: string) {
-  reachInitialReadyState();
-
-  const approvalNote = screen.getByRole("textbox", { name: "Note for the operating record" });
-  fireEvent.change(approvalNote, { target: { value: note } });
-
-  const blockedApproval = screen.getByRole("button", { name: "Approve plan as Jordan Lee" });
-  expect(blockedApproval).toBeDisabled();
-  expect(blockedApproval).toHaveAccessibleDescription(
-    "Process the queued Dock 3 operating update before signing the rehearsal.",
-  );
-
-  clickButton(/^Trigger Dock 3 closure$/);
-  clickButton(/^Attempt approval as Jordan Lee$/);
+function plan(
+  revision = 1,
+  worldRevision = 1,
+  options: {
+    readonly forklift9?: boolean;
+    readonly verified?: boolean;
+    readonly rerouted?: boolean;
+  } = {},
+): ShiftPlanRevision {
+  const stageZone = options.rerouted ? "dock-5" : "dock-3";
+  return {
+    revision,
+    world_revision: worldRevision,
+    snapshot: {
+      id: "cedar-point-plan",
+      title: "B-17 replacement and 48-pallet outbound plan",
+      objective: "Replace Sorter B-17 and dispatch 48 outbound pallets through Docks 2, 3, and 5.",
+      tasks: [
+        {
+          id: "stage-dock-2",
+          title: "Stage outbound wave at Dock 2",
+          start_at: "2026-09-15T22:20:00-04:00",
+          end_at: "2026-09-15T23:00:00-04:00",
+          zone_id: "dock-2",
+          assignee_ids: ["dana-cole"],
+          asset_ids: ["forklift-7"],
+          required_skills: [],
+          required_checkpoint_ids: [],
+          depends_on_task_ids: [],
+        },
+        {
+          id: "stage-dock-3",
+          title: options.rerouted
+            ? "Stage second outbound wave at Dock 5 overflow lane"
+            : "Stage outbound wave at Dock 3",
+          start_at: "2026-09-15T22:40:00-04:00",
+          end_at: "2026-09-15T23:20:00-04:00",
+          zone_id: stageZone,
+          assignee_ids: ["dana-cole"],
+          asset_ids: [options.forklift9 ? "forklift-9" : "forklift-7"],
+          required_skills: [],
+          required_checkpoint_ids: [],
+          depends_on_task_ids: [],
+        },
+        {
+          id: "dispatch-dock-3",
+          title: options.rerouted
+            ? "Dispatch rerouted 16 pallets from Dock 5 overflow lane"
+            : "Dispatch 16 pallets from Dock 3",
+          start_at: "2026-09-16T00:30:00-04:00",
+          end_at: "2026-09-16T01:15:00-04:00",
+          zone_id: stageZone,
+          assignee_ids: ["dana-cole"],
+          asset_ids: [],
+          required_skills: [],
+          required_checkpoint_ids: [],
+          depends_on_task_ids: ["stage-dock-3"],
+          demand_id: "outbound-48",
+          quantity: 16,
+        },
+      ],
+      assumptions: [
+        options.verified
+          ? {
+              id: "replacement-kit-on-site",
+              text: "The B-17 replacement kit is on site.",
+              critical: true,
+              status: "verified",
+              evidence: [],
+              verification: {
+                verified_at: "2026-09-15T22:15:00-04:00",
+                verified_by: { id: "dana-cole", name: "Dana Cole", kind: "human" },
+                evidence: "Dana inspected the sealed replacement kit.",
+              },
+            }
+          : {
+              id: "replacement-kit-on-site",
+              text: "The B-17 replacement kit is on site.",
+              critical: true,
+              status: "unverified",
+              evidence: [],
+            },
+      ],
+      checkpoints: [
+        {
+          id: "maintenance-brief",
+          label: "Maintenance safety brief",
+          status: "completed",
+          completed_at: "2026-09-15T21:50:00-04:00",
+          completed_by: { id: "dana-cole", name: "Dana Cole", kind: "human" },
+          evidence: "Brief completed.",
+        },
+      ],
+    },
+    created_at: "2026-09-15T21:05:00-04:00",
+    created_by: { id: "planner", name: "Shift Planner Agent", kind: "agent" },
+    reason: "Fixture projection returned by the mocked room API.",
+  };
 }
 
-describe("Shiftscape product shell", () => {
-  it("runs the seeded revision-safe shift flow through a clean operational briefing", async () => {
-    render(<App />);
+function rehearsal(
+  worldRevision: number,
+  planRevision: number,
+  conflicts: readonly ShiftConflict[],
+  id = "rehearsal-artifact-1",
+): RehearsalArtifact {
+  return {
+    id,
+    run_id: `run-${id}`,
+    result_digest: "b".repeat(64),
+    world_revision: worldRevision,
+    plan_revision: planRevision,
+    scenario: {
+      id: "cedar-point-baseline",
+      name: "Cedar Point no-disruption baseline",
+      disruptions: [],
+    },
+    seed: 2_026_091_5,
+    actor: { id: "planner", name: "Shift Planner Agent", kind: "agent" },
+    occurred_at: "2026-09-15T22:20:00-04:00",
+    rehearsal_policy_id: "cedar-point-baseline-policy",
+    rehearsal_policy_version: 1,
+    baseline_eligible: true,
+    metrics: {
+      task_count: 3,
+      completed_tasks: conflicts.length === 0 ? 3 : 1,
+      blocked_tasks: conflicts.length === 0 ? 0 : 2,
+      late_minutes: 0,
+      deadline_breaches: 0,
+      blocking_conflicts: conflicts.length,
+    },
+    trace: [],
+    global_blockers: conflicts,
+  };
+}
 
-    expect(
-      screen.getByRole("heading", { name: "Cedar Point Distribution", level: 1 }),
-    ).toBeVisible();
-    expect(screen.getByRole("list", { name: "Plan R04 shift timeline" })).toBeVisible();
-    expect(screen.getByText("Potential collision")).toBeVisible();
+function activity(planRevision: number): readonly ShiftActivityEntry[] {
+  return [
+    {
+      id: "activity-1",
+      sequence: 1,
+      occurred_at: "2026-09-15T21:00:00-04:00",
+      actor: { id: "feed", name: "Cedar Point condition feed", kind: "system" },
+      type: "engine_initialized",
+      summary: "Cedar Point room initialized.",
+      world_revision: 1,
+      plan_revision: planRevision,
+    },
+  ];
+}
 
-    reachStaleApprovalRejection("Confirm west apron marshal before carrier arrival.");
+function context(
+  options: {
+    readonly worldRevision?: number;
+    readonly planRevision?: number;
+    readonly planWorldRevision?: number;
+    readonly status?: RoomContext["assessment"]["status"];
+    readonly conflicts?: readonly ShiftConflict[];
+    readonly forklift9?: boolean;
+    readonly verified?: boolean;
+    readonly rerouted?: boolean;
+    readonly dock3Closed?: boolean;
+    readonly artifact?: RehearsalArtifact;
+    readonly approvalRequest?: ShiftApprovalRequest;
+    readonly approval?: ShiftApprovalArtifact;
+  } = {},
+): RoomContext {
+  const worldRevision = options.worldRevision ?? 1;
+  const planRevision = options.planRevision ?? 1;
+  const planWorldRevision = options.planWorldRevision ?? worldRevision;
+  const conflicts = options.conflicts ?? initialConflicts;
+  const currentPlan = plan(planRevision, planWorldRevision, options);
+  return {
+    ok: true,
+    room_id: "component-room",
+    world_revision: worldRevision,
+    plan_revision: planRevision,
+    plan_world_revision: planWorldRevision,
+    plan_digest: digest,
+    assessment: {
+      status: options.status ?? "blocked",
+      world_revision: worldRevision,
+      plan_revision: planRevision,
+      plan_world_revision: planWorldRevision,
+      conflicts,
+      ...(options.artifact === undefined ? {} : { rehearsal: options.artifact }),
+      ...(options.approval === undefined ? {} : { approval: options.approval }),
+    },
+    rehearsal_policy: {
+      id: "cedar-point-baseline-policy",
+      version: 1,
+      scenario: {
+        id: "cedar-point-baseline",
+        name: "Cedar Point no-disruption baseline",
+        disruptions: [],
+      },
+      seed: 2_026_091_5,
+    },
+    world: world(worldRevision, options.dock3Closed),
+    plan: currentPlan,
+    assumptions: currentPlan.snapshot.assumptions,
+    ...(options.artifact === undefined ? {} : { latest_rehearsal_artifact: options.artifact }),
+    ...(options.approvalRequest === undefined ? {} : { approval_request: options.approvalRequest }),
+    ...(options.approval === undefined ? {} : { approval: options.approval }),
+    activity: activity(planRevision),
+  };
+}
 
-    const staleGate = await screen.findByRole("region", { name: "Approval rejected" });
-    expect(within(staleGate).getByText("No approval was recorded.")).toBeVisible();
-    expect(
-      within(staleGate).getByRole("table", {
-        name: "Plan R04 assumptions compared with current Snapshot S19 conditions",
-      }),
-    ).toBeVisible();
-    expect(within(staleGate).getByText("Open through 02:00")).toBeVisible();
-    expect(within(staleGate).getByText("Closed from 00:35")).toBeVisible();
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((accept) => {
+    resolve = accept;
+  });
+  return { promise, resolve };
+}
 
-    clickButton(/^Reconcile as Plan R05$/);
+function apiResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
 
-    expect(screen.getByText("Plan R05", { selector: ".canvas-heading .eyebrow" })).toBeVisible();
-    expect(screen.getAllByText("R05 redline")).toHaveLength(2);
-    expect(screen.getByText("Unload priority produce at Dock 3")).toBeVisible();
-    expect(screen.getByText("Unload priority produce at Dock 2")).toBeVisible();
-    expect(screen.getByRole("textbox", { name: "Note for the operating record" })).toHaveValue(
-      "Confirm west apron marshal before carrier arrival.",
-    );
+function mutation(contextPayload: RoomContext, result: unknown = {}): unknown {
+  return {
+    ok: true,
+    operation_id: "component-operation",
+    result,
+    context: contextPayload,
+  };
+}
 
-    clickButton(/^Run revised rehearsal$/);
-    clickButton(/^Approve plan as Jordan Lee$/);
+class MockWebSocket {
+  static readonly OPEN = 1;
+  static instances: MockWebSocket[] = [];
+  readonly url: string;
+  readonly listeners = new Map<string, Set<EventListener>>();
+  readyState = MockWebSocket.OPEN;
 
-    expect(
-      screen.getByRole("heading", { name: "Plan R05 is cleared for operations" }),
-    ).toBeVisible();
+  constructor(url: string | URL) {
+    this.url = String(url);
+    MockWebSocket.instances.push(this);
+    queueMicrotask(() => this.emit("open", new Event("open")));
+  }
 
-    clickButton(/^Open operational briefing$/);
+  addEventListener(type: string, listener: EventListenerOrEventListenerObject): void {
+    const callback: EventListener =
+      typeof listener === "function" ? listener : (event) => listener.handleEvent(event);
+    const callbacks = this.listeners.get(type) ?? new Set<EventListener>();
+    callbacks.add(callback);
+    this.listeners.set(type, callbacks);
+  }
 
-    expect(
-      screen.getByRole("heading", { name: "Cedar Point Distribution · Night shift" }),
-    ).toBeVisible();
-    expect(screen.getByText("Revision chain certified")).toBeVisible();
-    expect(screen.getByText("Confirm west apron marshal before carrier arrival.")).toBeVisible();
-    expect(screen.getByText("Unload priority produce at Dock 2")).toBeVisible();
-    expect(screen.queryByText("R05 redline")).not.toBeInTheDocument();
+  close(): void {
+    this.readyState = 3;
+    this.emit("close", new Event("close"));
+  }
 
-    clickButton(/^Reset scenario$/);
+  serverMessage(data: unknown): void {
+    this.emit("message", new MessageEvent("message", { data: JSON.stringify(data) }));
+  }
 
-    expect(screen.getByText("Potential collision")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Run rehearsal" })).toBeEnabled();
+  private emit(type: string, event: Event): void {
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
+  }
+}
+
+function bodyOf(call: readonly unknown[]): Record<string, unknown> {
+  const init = call[1] as RequestInit;
+  return JSON.parse(String(init.body)) as Record<string, unknown>;
+}
+
+describe("authoritative shift room UI", () => {
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/?room=component-room");
+    window.localStorage.clear();
+    MockWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", MockWebSocket);
   });
 
-  it("moves focus to the stale gate, announces the rejection, and preserves the note", async () => {
-    render(<App />);
-
-    reachStaleApprovalRejection("Keep the safety huddle at 22:00.");
-
-    const staleGate = await screen.findByRole("region", { name: "Approval rejected" });
-    await waitFor(() => expect(staleGate).toHaveFocus());
-
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Approval rejected. No approval was recorded.",
-    );
-    expect(screen.getByRole("textbox", { name: "Note for the operating record" })).toHaveValue(
-      "Keep the safety huddle at 22:00.",
-    );
-    expect(within(staleGate).getByText("No approval was recorded.")).toBeVisible();
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
-  it("keeps the secondary views explicit and explains why briefing is blocked", () => {
+  it("renders the Cedar Point plan and blockers from RoomContext without WebMCP support", async () => {
+    const fetchMock = vi.fn(async () => apiResponse(context()));
+    vi.stubGlobal("fetch", fetchMock);
+
     render(<App />);
 
-    clickButton(/^Briefing$/);
+    expect(await screen.findByRole("heading", { name: "Cedar Point Distribution" })).toBeVisible();
+    expect(screen.getByText(/Forklift 7 is double-booked/)).toBeVisible();
+    expect(screen.getByText(/replacement-kit-on-site assumption is unverified/)).toBeVisible();
+    expect(screen.getByText("48 pallets")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Run required baseline" })).toBeEnabled();
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining("/api/rooms/component-room/context"),
+      expect.objectContaining({ method: "GET" }),
+    );
+  });
+
+  it("does not let an older room refresh overwrite a newer mutation context", async () => {
+    const initial = context();
+    const updated = context({
+      planRevision: 2,
+      forklift9: true,
+      conflicts: [initialConflicts[1] as ShiftConflict],
+      artifact: rehearsal(1, 2, [initialConflicts[1] as ShiftConflict]),
+    });
+    const olderRefresh = deferred<Response>();
+    let contextReads = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.includes("/context")) {
+        contextReads += 1;
+        return contextReads === 1 ? apiResponse(initial) : olderRefresh.promise;
+      }
+      if (path.endsWith("/simulations/run")) return apiResponse(mutation(updated));
+      return apiResponse({ ok: false, error: { code: "not_found" } }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+
+    await screen.findByRole("button", { name: "Run required baseline" });
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
+    act(() => MockWebSocket.instances[0]?.serverMessage({ type: "room_changed" }));
+    await waitFor(() => expect(contextReads).toBe(2));
+
+    fireEvent.click(screen.getByRole("button", { name: "Run required baseline" }));
+    expect(await screen.findByText("Authoritative plan P2")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Run required baseline" })).toBeEnabled();
+
+    await act(async () => {
+      olderRefresh.resolve(apiResponse(initial));
+      await olderRefresh.promise;
+    });
+    expect(screen.getByText("Authoritative plan P2")).toBeVisible();
+  });
+
+  it("clears a failed briefing request while the next approved fingerprint loads and succeeds", async () => {
+    const firstApproval = approval(1, 3);
+    const nextApproval = approval(2, 4, "approval-artifact-2");
+    const firstApproved = context({
+      planRevision: 3,
+      forklift9: true,
+      verified: true,
+      status: "approved",
+      conflicts: [],
+      artifact: rehearsal(1, 3, []),
+      approval: firstApproval,
+    });
+    const nextApproved = context({
+      worldRevision: 2,
+      planRevision: 4,
+      planWorldRevision: 2,
+      forklift9: true,
+      verified: true,
+      rerouted: true,
+      status: "approved",
+      conflicts: [],
+      artifact: rehearsal(2, 4, [], "rehearsal-artifact-2"),
+      approval: nextApproval,
+    });
+    const nextBriefing = deferred<Response>();
+    let contextReads = 0;
+    let briefingReads = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.includes("/context")) {
+        contextReads += 1;
+        return apiResponse(contextReads === 1 ? firstApproved : nextApproved);
+      }
+      if (path.endsWith("/briefing/read")) {
+        briefingReads += 1;
+        if (briefingReads === 1) {
+          return apiResponse({ ok: false, error: { code: "temporary_briefing_failure" } }, 503);
+        }
+        return nextBriefing.promise;
+      }
+      return apiResponse({ ok: false, error: { code: "not_found" } }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Briefing" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("temporary_briefing_failure");
+
+    act(() => MockWebSocket.instances[0]?.serverMessage({ type: "room_changed" }));
+    expect(await screen.findByText(nextApproval.id)).toBeVisible();
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(screen.getByText("Loading the approved server briefing…")).toBeVisible();
+
+    await act(async () => {
+      nextBriefing.resolve(
+        apiResponse({
+          ok: true,
+          operation_id: "briefing-read-2",
+          result: {
+            title: "Fresh approved briefing",
+            fingerprint: {
+              world_revision: 2,
+              plan_revision: 4,
+              plan_digest: digest,
+            },
+            shift_window: "Night shift",
+            objective: "Fresh approved objective",
+            assignments: ["Dana Cole — oversee Dock 5"],
+            verified_assumptions: ["Replacement kit verified"],
+            approval: "Approved by Dana Cole.",
+            rendered_text: "Fresh approved briefing",
+          },
+        }),
+      );
+      await nextBriefing.promise;
+    });
+    expect(await screen.findByText("Fresh approved objective")).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("sends exact server revisions through baseline, human repair, verification, and agent review", async () => {
+    const blockedArtifact = rehearsal(1, 1, initialConflicts);
+    const afterFirstBaseline = context({ artifact: blockedArtifact });
+    const afterForklift = context({
+      planRevision: 2,
+      forklift9: true,
+      conflicts: [initialConflicts[1] as ShiftConflict],
+    });
+    const afterVerification = context({
+      planRevision: 3,
+      forklift9: true,
+      verified: true,
+      status: "rehearsal_required",
+      conflicts: [],
+    });
+    const acceptedArtifact = rehearsal(1, 3, [], "rehearsal-artifact-2");
+    const ready = context({
+      planRevision: 3,
+      forklift9: true,
+      verified: true,
+      status: "ready",
+      conflicts: [],
+      artifact: acceptedArtifact,
+    });
+    const requested = context({
+      planRevision: 3,
+      forklift9: true,
+      verified: true,
+      status: "ready",
+      conflicts: [],
+      artifact: acceptedArtifact,
+      approvalRequest: requestedReview,
+    });
+    let current = context();
+    let rehearsalRuns = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.includes("/context")) return apiResponse(current);
+      if (path.endsWith("/simulations/run")) {
+        rehearsalRuns += 1;
+        current = rehearsalRuns === 1 ? afterFirstBaseline : ready;
+        return apiResponse(mutation(current));
+      }
+      if (path.endsWith("/human/plan/replace")) {
+        current = afterForklift;
+        return apiResponse(mutation(current));
+      }
+      if (path.endsWith("/human/assumptions/verify")) {
+        current = afterVerification;
+        return apiResponse(mutation(current));
+      }
+      if (path.endsWith("/approval-requests/request")) {
+        current = requested;
+        return apiResponse(mutation(current, requestedReview));
+      }
+      return apiResponse({ ok: false, error: { code: "not_found" } }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Run required baseline" }));
+    expect(await screen.findByTestId("rehearsal-artifact")).toHaveTextContent("Blocked2");
+
+    fireEvent.click(screen.getByRole("button", { name: "Dana Cole: assign Forklift 9" }));
+    await waitFor(() => expect(screen.getByText(/resolved with Forklift 9/)).toBeVisible());
+    const replaceCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).endsWith("/human/plan/replace"),
+    );
+    expect(replaceCall).toBeDefined();
+    expect(bodyOf(replaceCall as unknown[])).toMatchObject({
+      expected_world_revision: 1,
+      expected_plan_revision: 1,
+      plan: {
+        tasks: expect.arrayContaining([
+          expect.objectContaining({ task_id: "stage-dock-3", asset_ids: ["forklift-9"] }),
+        ]),
+      },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Dana Cole: verify replacement kit" }));
+    await waitFor(() => expect(screen.getByText(/verified by Dana Cole/)).toBeVisible());
+    const verifyCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).endsWith("/human/assumptions/verify"),
+    );
+    expect(bodyOf(verifyCall as unknown[])).toMatchObject({
+      expected_world_revision: 1,
+      expected_plan_revision: 2,
+      assumption_id: "replacement-kit-on-site",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Run required baseline" }));
+    expect(await screen.findByText("Ready for human review")).toBeVisible();
+    fireEvent.change(screen.getByLabelText(/Review note/), {
+      target: { value: `  ${"n".repeat(500)}  ` },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Agent requests human review" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /close Dock 3/i })).toBeVisible(),
+    );
+    const reviewProof = screen.getByLabelText("Exact approval review fingerprint");
+    expect(reviewProof).toHaveTextContent("W1 / P3");
+    expect(reviewProof).toHaveTextContent(digest);
+    expect(reviewProof).toHaveTextContent(requestedReview.rehearsal_artifact_id);
+    expect(reviewProof).toHaveTextContent(requestedReview.id);
+
+    const requestCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).endsWith("/approval-requests/request"),
+    );
+    expect(bodyOf(requestCall as unknown[])).toMatchObject({
+      expected_world_revision: 1,
+      expected_plan_revision: 3,
+      plan_digest: digest,
+      note: "n".repeat(500),
+    });
+  });
+
+  it("focuses the concrete stale gate and proves the rejected approval leaves approval unchanged", async () => {
+    const acceptedArtifact = rehearsal(1, 3, [], "rehearsal-artifact-2");
+    const requested = context({
+      planRevision: 3,
+      forklift9: true,
+      verified: true,
+      status: "ready",
+      conflicts: [],
+      artifact: acceptedArtifact,
+      approvalRequest: requestedReview,
+    });
+    const stale = context({
+      worldRevision: 2,
+      planRevision: 3,
+      planWorldRevision: 1,
+      forklift9: true,
+      verified: true,
+      status: "stale",
+      conflicts: [],
+      dock3Closed: true,
+    });
+    const reconciled = context({
+      worldRevision: 2,
+      planRevision: 4,
+      planWorldRevision: 2,
+      forklift9: true,
+      verified: true,
+      rerouted: true,
+      status: "rehearsal_required",
+      conflicts: [],
+    });
+    let current = requested;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.includes("/context")) return apiResponse(current);
+      if (path.endsWith("/demo/dock-3/close")) {
+        current = stale;
+        return apiResponse(mutation(stale));
+      }
+      if (path.endsWith("/human/approvals/grant")) {
+        return apiResponse(
+          {
+            ok: false,
+            operation_id: "stale-attempt",
+            error: {
+              code: "plan_stale",
+              plan_world_revision: 1,
+              current_world_revision: 2,
+            },
+            context: {
+              world_revision: 2,
+              plan_revision: 3,
+              plan_world_revision: 1,
+              assessment_status: "stale",
+            },
+          },
+          409,
+        );
+      }
+      if (path.endsWith("/human/plan/replace")) {
+        current = reconciled;
+        return apiResponse(mutation(reconciled));
+      }
+      return apiResponse({ ok: false, error: { code: "not_found" } }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /close Dock 3/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Dana Cole: attempt prior review approval" }),
+    );
+
+    const gateHeading = await screen.findByRole("heading", { name: "Approval rejected" });
+    const gate = gateHeading.closest("section");
+    await waitFor(() => expect(gate).toHaveFocus());
+    expect(screen.getByText("No approval was recorded.")).toBeVisible();
     expect(
-      screen.getByRole("heading", {
-        name: "A clean operational briefing requires human approval",
-      }),
+      screen.getByText(/Stage outbound wave at Dock 3; Dispatch 16 pallets from Dock 3/),
     ).toBeVisible();
+    expect(gate).toHaveTextContent("Closed · unreachable");
+    expect(screen.getByText("None (approval unchanged)")).toBeVisible();
 
-    clickButton(/^Activity$/);
-    expect(screen.getByRole("heading", { name: "Shift activity" })).toBeVisible();
-    expect(screen.getByText("Atlas · planning agent")).toBeVisible();
+    const approvalCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).endsWith("/human/approvals/grant"),
+    );
+    expect(bodyOf(approvalCall as unknown[])).toMatchObject({
+      expected_world_revision: 2,
+      expected_plan_revision: 3,
+      request_id: requestedReview.id,
+      plan_digest: requestedReview.plan_digest,
+    });
 
-    clickButton(/^Rehearsal$/);
-    expect(screen.getByRole("heading", { name: "Shift timeline" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Reconcile the plan to Dock 5" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Run required baseline" })).toHaveFocus(),
+    );
+    const reconcileCall = fetchMock.mock.calls
+      .filter(([input]) => String(input).endsWith("/human/plan/replace"))
+      .at(-1);
+    expect(bodyOf(reconcileCall as unknown[])).toMatchObject({
+      expected_world_revision: 2,
+      expected_plan_revision: 3,
+      plan: {
+        tasks: expect.arrayContaining([
+          expect.objectContaining({ task_id: "stage-dock-3", zone_id: "dock-5" }),
+          expect.objectContaining({ task_id: "dispatch-dock-3", zone_id: "dock-5" }),
+        ]),
+      },
+    });
   });
 });
