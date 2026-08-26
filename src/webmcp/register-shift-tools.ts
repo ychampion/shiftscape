@@ -66,7 +66,7 @@ export const SHIFT_TOOL_METADATA = {
     name: "propose_shift_plan",
     title: "Propose shift plan",
     description:
-      "Create a draft plan against exact world and plan revisions. Server-owned critical assumption and checkpoint definitions, plus protected task zone, asset, skill, dependency, and checkpoint requirements, must be retained. This drafts only: it cannot approve, dispatch, or actuate work.",
+      "Create a draft plan against exact world and plan revisions. Server-owned safety and demand operations, their dependency closure, minimum work and quantity, approved zones, linked same-zone handoffs, capabilities, critical assumptions, and checkpoints must be retained. This drafts only: it cannot approve, dispatch, or actuate work.",
     inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.propose_shift_plan,
     annotations: mutationAnnotations,
   },
@@ -74,7 +74,7 @@ export const SHIFT_TOOL_METADATA = {
     name: "revise_shift_plan",
     title: "Revise shift plan",
     description:
-      "Create a child plan revision from bounded structured changes. Stale preconditions or removal, demotion, redefinition, and relationship weakening of server-owned safety obligations are rejected without changing decision state.",
+      "Create a child plan revision from bounded structured changes. Stale preconditions or weakening of server-owned safety, demand, prerequisite, capability, quantity, approved-zone, linked-handoff, assumption, or checkpoint obligations are rejected without changing decision state.",
     inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.revise_shift_plan,
     annotations: mutationAnnotations,
   },
@@ -106,7 +106,7 @@ export const SHIFT_TOOL_METADATA = {
     name: "undo_last_plan_change",
     title: "Undo latest plan change",
     description:
-      "Compensate a named latest reversible plan change by creating a new revision; history is never rewritten.",
+      "Compensate the named latest reversible change only when it is this agent's draft revision and agent_undo_allowed is true. Evidence, verification, checkpoints, human changes, and history cannot be erased.",
     inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.undo_last_plan_change,
     annotations: mutationAnnotations,
   },

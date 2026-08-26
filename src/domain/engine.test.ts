@@ -1,18 +1,24 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  cedarPointAuthorityPolicy,
   cedarPointDock3Closure,
   cedarPointInitialPlan,
   cedarPointPlanningAgent,
   cedarPointRehearsalPolicy,
   cedarPointSupervisor,
+  cedarPointSystemActor,
   cedarPointWorld,
   createCedarPointDemoEngine,
   createCedarPointReadyDraft,
   reconcileCedarPointPlan,
 } from "../demo/cedarPoint.js";
 import { detectConflicts } from "./conflicts.js";
-import { ShiftEngine } from "./engine.js";
+import { formatBriefingTimestamp, ShiftEngine } from "./engine.js";
+import {
+  describeProtectedTaskObligations,
+  findProtectedPlanObligationViolations,
+} from "./protected-obligations.js";
 import { PlanSnapshotSchema, WorldSnapshotSchema } from "./schemas.js";
 import type { DomainResult } from "./engine.js";
 
@@ -28,6 +34,10 @@ function expectFailure<T>(result: DomainResult<T>, code: string): void {
   if (!result.ok) {
     expect(result.error.code).toBe(code);
   }
+}
+
+function hydrateCedarPoint(input: unknown) {
+  return ShiftEngine.hydrate(input, cedarPointAuthorityPolicy);
 }
 
 function createReadyEngine(): ShiftEngine {
@@ -158,6 +168,23 @@ describe("ShiftEngine revision safety", () => {
     expect(Object.isFrozen(engine.exportState())).toBe(true);
   });
 
+  it("rejects an unsupported shift timezone at the schema boundary", () => {
+    const parsed = WorldSnapshotSchema.safeParse({
+      ...cedarPointWorld,
+      shift: { ...cedarPointWorld.shift, timezone: "Mars/Olympus_Mons" },
+    });
+
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.issues).toContainEqual(
+        expect.objectContaining({
+          path: ["shift", "timezone"],
+          message: "timezone must identify a supported IANA time zone.",
+        }),
+      );
+    }
+  });
+
   it("rejects plan revisions that weaken server-owned safety obligations with zero writes", () => {
     const unsafePlans = [
       {
@@ -235,6 +262,42 @@ describe("ShiftEngine revision safety", () => {
         plan: PlanSnapshotSchema.parse({
           ...cedarPointInitialPlan,
           tasks: cedarPointInitialPlan.tasks.filter((task) => task.id !== "replace-b17"),
+        }),
+      },
+      {
+        expectedViolation: {
+          kind: "task",
+          taskId: "replace-b17",
+          issue: "modified",
+          field: "title",
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          tasks: cedarPointInitialPlan.tasks.map((task) =>
+            task.id === "replace-b17" ? { ...task, title: "Prepare break-room coffee" } : task,
+          ),
+        }),
+      },
+      {
+        expectedViolation: {
+          kind: "task",
+          taskId: "replace-b17",
+          issue: "modified",
+          field: "minimum_duration",
+          minimumDurationMinutes: 80,
+          actualDurationMinutes: 1,
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          tasks: cedarPointInitialPlan.tasks.map((task) =>
+            task.id === "replace-b17"
+              ? {
+                  ...task,
+                  startAt: "2026-09-15T23:15:00-04:00",
+                  endAt: "2026-09-15T23:16:00-04:00",
+                }
+              : task,
+          ),
         }),
       },
       {
@@ -333,6 +396,222 @@ describe("ShiftEngine revision safety", () => {
     }
   });
 
+  it("rejects ghost demand fulfillment and protected dependency shells with zero writes", () => {
+    const engine = createCedarPointDemoEngine();
+    const before = JSON.stringify(engine.exportState());
+    const ghostPlan = PlanSnapshotSchema.parse({
+      ...engine.plan.snapshot,
+      tasks: [
+        ...engine.plan.snapshot.tasks.filter((task) => task.requiredCheckpointIds.length > 0),
+        {
+          id: "dispatch-all-48",
+          title: "Dispatch all 48 pallets",
+          startAt: "2026-09-16T01:00:00-04:00",
+          endAt: "2026-09-16T01:01:00-04:00",
+          assigneeIds: [],
+          assetIds: [],
+          requiredSkills: [],
+          requiredCheckpointIds: [],
+          dependsOnTaskIds: [],
+          demandId: "outbound-48",
+          quantity: 48,
+        },
+      ],
+    });
+
+    const result = engine.replacePlan({
+      expectedWorldRevision: 1,
+      expectedPlanRevision: 1,
+      actor: cedarPointPlanningAgent,
+      occurredAt: "2026-09-15T22:12:00-04:00",
+      plan: ghostPlan,
+      reason: "Attempt to satisfy demand with caller-declared quantity and no credible work.",
+    });
+
+    expectFailure(result, "protected_obligation_violation");
+    if (!result.ok && result.error.code === "protected_obligation_violation") {
+      expect(result.error.violations).toEqual(
+        expect.arrayContaining(
+          [
+            "stage-dock-2",
+            "stage-dock-3",
+            "dispatch-dock-2",
+            "dispatch-dock-3",
+            "dispatch-dock-5",
+          ].map((taskId) => ({ kind: "task", taskId, issue: "missing" })),
+        ),
+      );
+    }
+    expect(JSON.stringify(engine.exportState())).toBe(before);
+  });
+
+  it("retains fulfillment semantics across demand tasks and their dependency closure", () => {
+    const withTask = (
+      taskId: string,
+      update: (task: (typeof cedarPointInitialPlan.tasks)[number]) => object,
+    ) =>
+      PlanSnapshotSchema.parse({
+        ...cedarPointInitialPlan,
+        tasks: cedarPointInitialPlan.tasks.map((task) =>
+          task.id === taskId ? update(task) : task,
+        ),
+      });
+    const cases = [
+      {
+        expected: {
+          kind: "task",
+          taskId: "dispatch-dock-3",
+          issue: "modified",
+          field: "title",
+        },
+        plan: withTask("dispatch-dock-3", (task) => ({ ...task, title: "Prepare coffee" })),
+      },
+      {
+        expected: {
+          kind: "task",
+          taskId: "dispatch-dock-3",
+          issue: "modified",
+          field: "minimum_duration",
+          minimumDurationMinutes: 25,
+          actualDurationMinutes: 1,
+        },
+        plan: withTask("dispatch-dock-3", (task) => ({
+          ...task,
+          endAt: "2026-09-16T01:06:00-04:00",
+        })),
+      },
+      {
+        expected: {
+          kind: "task",
+          taskId: "dispatch-dock-3",
+          issue: "modified",
+          field: "zone_assignment",
+        },
+        plan: withTask("dispatch-dock-3", (task) => {
+          const { zoneId, ...withoutZone } = task;
+          expect(zoneId).toBeDefined();
+          return withoutZone;
+        }),
+      },
+      {
+        expected: {
+          kind: "task",
+          taskId: "dispatch-dock-3",
+          issue: "modified",
+          field: "allowed_zone",
+          allowedZoneIds: ["dock-2", "dock-3", "dock-5"],
+          actualZoneId: "sorter-bay",
+        },
+        plan: withTask("dispatch-dock-3", (task) => ({ ...task, zoneId: "sorter-bay" })),
+      },
+      {
+        expected: {
+          kind: "task_relationship",
+          taskId: "dispatch-dock-3",
+          relationship: "zone_colocation",
+          requiredValue: "stage-dock-3",
+          issue: "relationship_missing",
+        },
+        plan: withTask("dispatch-dock-3", (task) => ({ ...task, zoneId: "dock-2" })),
+      },
+      {
+        expected: {
+          kind: "task",
+          taskId: "dispatch-dock-3",
+          issue: "modified",
+          field: "assignee",
+        },
+        plan: withTask("dispatch-dock-3", (task) => ({ ...task, assigneeIds: [] })),
+      },
+      {
+        expected: {
+          kind: "task_relationship",
+          taskId: "dispatch-dock-3",
+          relationship: "asset_kind",
+          requiredValue: "forklift",
+          issue: "relationship_missing",
+        },
+        plan: withTask("dispatch-dock-3", (task) => ({
+          ...task,
+          assetIds: ["sorter-b17"],
+        })),
+      },
+      {
+        expected: {
+          kind: "task_relationship",
+          taskId: "dispatch-dock-3",
+          relationship: "skill",
+          requiredValue: "forklift",
+          issue: "relationship_missing",
+        },
+        plan: withTask("dispatch-dock-3", (task) => ({ ...task, requiredSkills: [] })),
+      },
+      {
+        expected: {
+          kind: "task_relationship",
+          taskId: "dispatch-dock-3",
+          relationship: "dependency",
+          requiredValue: "stage-dock-3",
+          issue: "relationship_missing",
+        },
+        plan: withTask("dispatch-dock-3", (task) => ({ ...task, dependsOnTaskIds: [] })),
+      },
+      {
+        expected: {
+          kind: "task",
+          taskId: "dispatch-dock-3",
+          issue: "modified",
+          field: "demand_id",
+        },
+        plan: withTask("dispatch-dock-3", (task) => ({ ...task, demandId: "other-demand" })),
+      },
+      {
+        expected: {
+          kind: "task",
+          taskId: "dispatch-dock-3",
+          issue: "modified",
+          field: "minimum_quantity",
+          minimumQuantity: 16,
+          actualQuantity: 1,
+        },
+        plan: withTask("dispatch-dock-3", (task) => ({ ...task, quantity: 1 })),
+      },
+      {
+        expected: {
+          kind: "task",
+          taskId: "stage-dock-3",
+          issue: "modified",
+          field: "minimum_duration",
+          minimumDurationMinutes: 40,
+          actualDurationMinutes: 1,
+        },
+        plan: withTask("stage-dock-3", (task) => ({
+          ...task,
+          endAt: "2026-09-15T22:41:00-04:00",
+        })),
+      },
+    ] as const;
+
+    for (const [index, testCase] of cases.entries()) {
+      const engine = createCedarPointDemoEngine();
+      const before = JSON.stringify(engine.exportState());
+      const result = engine.replacePlan({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 1,
+        actor: cedarPointPlanningAgent,
+        occurredAt: `2026-09-15T22:${String(index + 20).padStart(2, "0")}:00-04:00`,
+        plan: testCase.plan,
+        reason: "Attempt to weaken a server-owned fulfillment obligation.",
+      });
+
+      expectFailure(result, "protected_obligation_violation");
+      if (!result.ok && result.error.code === "protected_obligation_violation") {
+        expect(result.error.violations).toContainEqual(testCase.expected);
+      }
+      expect(JSON.stringify(engine.exportState())).toBe(before);
+    }
+  });
+
   it("allows scheduling, assignee, and unprotected reroute changes", () => {
     const engine = createCedarPointDemoEngine();
     const readyDraft = createCedarPointReadyDraft(engine.plan.snapshot);
@@ -342,7 +621,6 @@ describe("ShiftEngine revision safety", () => {
         if (task.id === "stage-dock-3") {
           return {
             ...task,
-            title: "Stage second outbound wave at Dock 5",
             zoneId: "dock-5",
             assigneeIds: ["staff-05"],
           };
@@ -350,7 +628,6 @@ describe("ShiftEngine revision safety", () => {
         if (task.id === "dispatch-dock-3") {
           return {
             ...task,
-            title: "Dispatch rerouted 16 pallets from Dock 5",
             zoneId: "dock-5",
           };
         }
@@ -392,6 +669,179 @@ describe("ShiftEngine revision safety", () => {
     expect(engine.plan.revision).toBe(2);
   });
 
+  it("rejects plan replacements that forge verification or checkpoint provenance", () => {
+    const cases = [
+      {
+        expected: {
+          resource: "assumption",
+          id: "replacement-kit-on-site",
+          issue: "lifecycle_changed",
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          assumptions: cedarPointInitialPlan.assumptions.map((assumption) =>
+            assumption.id === "replacement-kit-on-site"
+              ? {
+                  ...assumption,
+                  status: "verified",
+                  verification: {
+                    verifiedAt: "2026-09-15T22:09:00-04:00",
+                    verifiedBy: {
+                      id: "fabricated-supervisor",
+                      name: "Fabricated supervisor",
+                      kind: "human",
+                    },
+                    evidence: "Caller-authored verification must not cross the domain boundary.",
+                  },
+                }
+              : assumption,
+          ),
+        }),
+      },
+      {
+        expected: {
+          resource: "checkpoint",
+          id: "maintenance-safety-brief",
+          issue: "lifecycle_changed",
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          checkpoints: cedarPointInitialPlan.checkpoints.map((checkpoint) =>
+            checkpoint.id === "maintenance-safety-brief"
+              ? {
+                  ...checkpoint,
+                  status: "completed",
+                  completedAt: "2026-09-15T22:09:00-04:00",
+                  completedBy: {
+                    id: "fabricated-supervisor",
+                    name: "Fabricated supervisor",
+                    kind: "human",
+                  },
+                  evidence: "Caller-authored completion must not cross the domain boundary.",
+                }
+              : checkpoint,
+          ),
+        }),
+      },
+    ] as const;
+
+    for (const [index, testCase] of cases.entries()) {
+      const engine = createCedarPointDemoEngine();
+      const before = JSON.stringify(engine.exportState());
+      const result = engine.replacePlan({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 1,
+        actor: cedarPointPlanningAgent,
+        occurredAt: `2026-09-15T22:${String(index + 10).padStart(2, "0")}:00-04:00`,
+        plan: testCase.plan,
+        reason: "Attempt to forge a human-controlled lifecycle transition.",
+      });
+
+      expectFailure(result, "plan_lifecycle_violation");
+      if (!result.ok && result.error.code === "plan_lifecycle_violation") {
+        expect(result.error.violations).toContainEqual(testCase.expected);
+      }
+      expect(JSON.stringify(engine.exportState())).toBe(before);
+    }
+  });
+
+  it("prevents verified or completed provenance from being carried onto new meaning", () => {
+    const engine = createCedarPointDemoEngine();
+    const extendedPlan = PlanSnapshotSchema.parse({
+      ...engine.plan.snapshot,
+      assumptions: [
+        ...engine.plan.snapshot.assumptions,
+        {
+          id: "dock-5-route-clear",
+          text: "The Dock 5 overflow route is clear.",
+          critical: false,
+          status: "unverified",
+          evidence: [],
+        },
+      ],
+      checkpoints: [
+        ...engine.plan.snapshot.checkpoints,
+        {
+          id: "dock-5-handoff-brief",
+          label: "Dock 5 handoff brief",
+          status: "pending",
+        },
+      ],
+    });
+    unwrap(
+      engine.replacePlan({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 1,
+        actor: cedarPointPlanningAgent,
+        occurredAt: "2026-09-15T22:12:00-04:00",
+        plan: extendedPlan,
+        reason: "Add explicit Dock 5 review records.",
+      }),
+    );
+    unwrap(
+      engine.verifyAssumption({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 2,
+        actor: cedarPointSupervisor,
+        occurredAt: "2026-09-15T22:13:00-04:00",
+        assumptionId: "dock-5-route-clear",
+        evidence: "Dana walked the marked overflow route.",
+      }),
+    );
+    unwrap(
+      engine.completeCheckpoint({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 3,
+        actor: cedarPointSupervisor,
+        occurredAt: "2026-09-15T22:14:00-04:00",
+        checkpointId: "dock-5-handoff-brief",
+        evidence: "Dana briefed the Dock 5 handoff owners.",
+      }),
+    );
+    const before = JSON.stringify(engine.exportState());
+    const laundered = PlanSnapshotSchema.parse({
+      ...engine.plan.snapshot,
+      assumptions: engine.plan.snapshot.assumptions.map((assumption) =>
+        assumption.id === "dock-5-route-clear"
+          ? { ...assumption, text: "The sorter bay is clear.", critical: true }
+          : assumption,
+      ),
+      checkpoints: engine.plan.snapshot.checkpoints.map((checkpoint) =>
+        checkpoint.id === "dock-5-handoff-brief"
+          ? { ...checkpoint, label: "Authorize sorter restart" }
+          : checkpoint,
+      ),
+    });
+
+    const result = engine.replacePlan({
+      expectedWorldRevision: 1,
+      expectedPlanRevision: 4,
+      actor: cedarPointPlanningAgent,
+      occurredAt: "2026-09-15T22:15:00-04:00",
+      plan: laundered,
+      reason: "Attempt to reuse old human provenance for different claims.",
+    });
+
+    expectFailure(result, "plan_lifecycle_violation");
+    if (!result.ok && result.error.code === "plan_lifecycle_violation") {
+      expect(result.error.violations).toEqual(
+        expect.arrayContaining([
+          {
+            resource: "assumption",
+            id: "dock-5-route-clear",
+            issue: "meaning_changed_with_provenance",
+          },
+          {
+            resource: "checkpoint",
+            id: "dock-5-handoff-brief",
+            issue: "meaning_changed_with_provenance",
+          },
+        ]),
+      );
+    }
+    expect(JSON.stringify(engine.exportState())).toBe(before);
+  });
+
   it("rejects persisted plan history that bypasses protected obligations", async () => {
     const engine = createCedarPointDemoEngine();
     unwrap(
@@ -405,21 +855,506 @@ describe("ShiftEngine revision safety", () => {
       }),
     );
     const tampered = JSON.parse(JSON.stringify(engine.exportState())) as {
-      planHistory: { snapshot: { assumptions: unknown[] } }[];
+      planHistory: {
+        snapshot: {
+          assumptions: unknown[];
+          tasks: { id: string; title: string; endAt: string; zoneId?: string }[];
+        };
+      }[];
     };
     const secondPlan = tampered.planHistory[1];
     if (!secondPlan) throw new Error("Expected a second plan revision.");
     secondPlan.snapshot.assumptions = [];
 
-    const hydrated = await ShiftEngine.hydrate(tampered);
+    const hydrated = await hydrateCedarPoint(tampered);
 
     expectFailure(hydrated, "validation_failed");
     if (!hydrated.ok && hydrated.error.code === "validation_failed") {
       expect(hydrated.error.issues).toContainEqual({
         path: ["planHistory", 1, "snapshot"],
-        message: "Plan revision violates server-owned safety obligations.",
+        message: "Plan revision violates server-owned safety or demand obligations.",
       });
     }
+
+    for (const mutate of [
+      (state: typeof tampered) => {
+        const task = state.planHistory[1]?.snapshot.tasks.find(
+          (candidate) => candidate.id === "replace-b17",
+        );
+        if (!task) throw new Error("Expected the protected replacement task.");
+        task.title = "Prepare break-room coffee";
+      },
+      (state: typeof tampered) => {
+        const task = state.planHistory[1]?.snapshot.tasks.find(
+          (candidate) => candidate.id === "replace-b17",
+        );
+        if (!task) throw new Error("Expected the protected replacement task.");
+        task.endAt = "2026-09-15T23:16:00-04:00";
+      },
+      (state: typeof tampered) => {
+        const task = state.planHistory[1]?.snapshot.tasks.find(
+          (candidate) => candidate.id === "dispatch-dock-3",
+        );
+        if (!task) throw new Error("Expected the protected dispatch task.");
+        task.zoneId = "sorter-bay";
+      },
+    ]) {
+      const unsafeState = JSON.parse(JSON.stringify(engine.exportState())) as typeof tampered;
+      mutate(unsafeState);
+      expectFailure(await hydrateCedarPoint(unsafeState), "validation_failed");
+    }
+  });
+
+  it("rejects persisted lifecycle changes without their exact human-controlled activity", async () => {
+    const engine = createCedarPointDemoEngine();
+    unwrap(
+      engine.replacePlan({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 1,
+        actor: cedarPointPlanningAgent,
+        occurredAt: "2026-09-15T22:10:00-04:00",
+        plan: createCedarPointReadyDraft(engine.plan.snapshot),
+        reason: "Create a valid draft revision before provenance tampering.",
+      }),
+    );
+    const tampered = JSON.parse(JSON.stringify(engine.exportState())) as {
+      planHistory: {
+        snapshot: {
+          assumptions: Record<string, unknown>[];
+          checkpoints: Record<string, unknown>[];
+        };
+      }[];
+    };
+    const forgedPlan = tampered.planHistory[1]?.snapshot;
+    const assumption = forgedPlan?.assumptions.find(
+      (candidate) => candidate.id === "replacement-kit-on-site",
+    );
+    const checkpoint = forgedPlan?.checkpoints.find(
+      (candidate) => candidate.id === "maintenance-safety-brief",
+    );
+    if (!assumption || !checkpoint) throw new Error("Expected protected lifecycle records.");
+    Object.assign(assumption, {
+      status: "verified",
+      verification: {
+        verifiedAt: "2026-09-15T22:10:00-04:00",
+        verifiedBy: cedarPointSupervisor,
+        evidence: "Forged verification in persisted plan history.",
+      },
+    });
+    Object.assign(checkpoint, {
+      status: "completed",
+      completedAt: "2026-09-15T22:10:00-04:00",
+      completedBy: cedarPointSupervisor,
+      evidence: "Forged completion in persisted plan history.",
+    });
+
+    const hydrated = await hydrateCedarPoint(tampered);
+
+    expectFailure(hydrated, "validation_failed");
+    if (!hydrated.ok && hydrated.error.code === "validation_failed") {
+      expect(hydrated.error.issues).toContainEqual({
+        path: ["planHistory", 1, "snapshot"],
+        message:
+          "Plan lifecycle changes must match their exact dedicated activity and human provenance.",
+      });
+    }
+  });
+
+  it("rejects persisted plan revisions that launder provenance onto changed meaning", async () => {
+    const engine = createCedarPointDemoEngine();
+    const extendedPlan = PlanSnapshotSchema.parse({
+      ...engine.plan.snapshot,
+      assumptions: [
+        ...engine.plan.snapshot.assumptions,
+        {
+          id: "yard-route-clear",
+          text: "The marked yard route is clear.",
+          critical: false,
+          status: "unverified",
+          evidence: [],
+        },
+      ],
+      checkpoints: [
+        ...engine.plan.snapshot.checkpoints,
+        { id: "yard-route-brief", label: "Yard route handoff brief", status: "pending" },
+      ],
+    });
+    unwrap(
+      engine.replacePlan({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 1,
+        actor: cedarPointPlanningAgent,
+        occurredAt: "2026-09-15T22:12:00-04:00",
+        plan: extendedPlan,
+        reason: "Add yard review records.",
+      }),
+    );
+    unwrap(
+      engine.verifyAssumption({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 2,
+        actor: cedarPointSupervisor,
+        occurredAt: "2026-09-15T22:13:00-04:00",
+        assumptionId: "yard-route-clear",
+        evidence: "Dana walked the marked yard route.",
+      }),
+    );
+    unwrap(
+      engine.completeCheckpoint({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 3,
+        actor: cedarPointSupervisor,
+        occurredAt: "2026-09-15T22:14:00-04:00",
+        checkpointId: "yard-route-brief",
+        evidence: "Dana briefed the yard handoff owners.",
+      }),
+    );
+    unwrap(
+      engine.replacePlan({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 4,
+        actor: cedarPointPlanningAgent,
+        occurredAt: "2026-09-15T22:15:00-04:00",
+        plan: engine.plan.snapshot,
+        reason: "Append a valid plan revision before persistence tampering.",
+      }),
+    );
+    const tampered = JSON.parse(JSON.stringify(engine.exportState())) as {
+      planHistory: {
+        snapshot: {
+          assumptions: { id: string; text: string }[];
+          checkpoints: { id: string; label: string }[];
+        };
+      }[];
+    };
+    const latest = tampered.planHistory[4]?.snapshot;
+    const assumption = latest?.assumptions.find((item) => item.id === "yard-route-clear");
+    const checkpoint = latest?.checkpoints.find((item) => item.id === "yard-route-brief");
+    if (!assumption || !checkpoint) throw new Error("Expected persisted review records.");
+    assumption.text = "The sorter restart is safe.";
+    checkpoint.label = "Authorize sorter restart";
+
+    const hydrated = await hydrateCedarPoint(tampered);
+
+    expectFailure(hydrated, "validation_failed");
+    if (!hydrated.ok && hydrated.error.code === "validation_failed") {
+      expect(hydrated.error.issues).toContainEqual({
+        path: ["planHistory", 4, "snapshot"],
+        message:
+          "Plan lifecycle changes must match their exact dedicated activity and human provenance.",
+      });
+    }
+  });
+
+  it("rejects commands from actors outside the server-owned authority policy without writing", () => {
+    const engine = createCedarPointDemoEngine();
+    const before = engine.exportState();
+
+    const result = engine.replacePlan({
+      expectedWorldRevision: 1,
+      expectedPlanRevision: 1,
+      actor: { id: "agent-untrusted", name: "Untrusted planner", kind: "agent" },
+      occurredAt: "2026-09-15T22:16:00-04:00",
+      plan: createCedarPointReadyDraft(engine.plan.snapshot),
+      reason: "Attempt a draft without room authority.",
+    });
+
+    expectFailure(result, "actor_not_authorized");
+    expect(engine.exportState()).toEqual(before);
+  });
+
+  it("rejects unauthorized evidence, verification, and checkpoint actors in seed plans", () => {
+    const fabricatedActor = {
+      id: "human-fabricated-reviewer",
+      name: "Fabricated reviewer",
+      kind: "human" as const,
+    };
+    const assumptionIndex = cedarPointInitialPlan.assumptions.findIndex(
+      (assumption) => assumption.id === "replacement-kit-on-site",
+    );
+    const checkpointIndex = cedarPointInitialPlan.checkpoints.findIndex(
+      (checkpoint) => checkpoint.id === "maintenance-safety-brief",
+    );
+    const cases = [
+      {
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          assumptions: cedarPointInitialPlan.assumptions.map((assumption) =>
+            assumption.id === "replacement-kit-on-site"
+              ? {
+                  ...assumption,
+                  evidence: [
+                    {
+                      id: "fabricated-seed-evidence",
+                      summary: "Fabricated baseline evidence.",
+                      attachedAt: "2026-09-15T21:40:00-04:00",
+                      attachedBy: fabricatedActor,
+                    },
+                  ],
+                }
+              : assumption,
+          ),
+        }),
+        path: ["plan", "assumptions", assumptionIndex, "evidence", 0, "attachedBy"],
+      },
+      {
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          assumptions: cedarPointInitialPlan.assumptions.map((assumption) =>
+            assumption.id === "replacement-kit-on-site"
+              ? {
+                  ...assumption,
+                  status: "verified",
+                  verification: {
+                    verifiedAt: "2026-09-15T21:41:00-04:00",
+                    verifiedBy: fabricatedActor,
+                    evidence: "Fabricated baseline verification.",
+                  },
+                }
+              : assumption,
+          ),
+        }),
+        path: ["plan", "assumptions", assumptionIndex, "verification", "verifiedBy"],
+      },
+      {
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          checkpoints: cedarPointInitialPlan.checkpoints.map((checkpoint) =>
+            checkpoint.id === "maintenance-safety-brief"
+              ? {
+                  ...checkpoint,
+                  status: "completed",
+                  completedAt: "2026-09-15T21:42:00-04:00",
+                  completedBy: fabricatedActor,
+                  evidence: "Fabricated baseline checkpoint completion.",
+                }
+              : checkpoint,
+          ),
+        }),
+        path: ["plan", "checkpoints", checkpointIndex, "completedBy"],
+      },
+    ] as const;
+
+    for (const testCase of cases) {
+      const result = ShiftEngine.create({
+        world: cedarPointWorld,
+        plan: testCase.plan,
+        authorityPolicy: cedarPointAuthorityPolicy,
+        rehearsalPolicy: cedarPointRehearsalPolicy,
+        actor: cedarPointPlanningAgent,
+        occurredAt: "2026-09-15T21:45:00-04:00",
+      });
+
+      expectFailure(result, "validation_failed");
+      if (!result.ok && result.error.code === "validation_failed") {
+        expect(result.error.issues).toContainEqual({
+          path: testCase.path,
+          message: "Seed lifecycle actor must match the server-owned authority policy exactly.",
+        });
+      }
+    }
+  });
+
+  it("rejects fabricated persisted actor provenance even when all linked records agree", async () => {
+    const engine = createReadyEngine();
+    const tampered = JSON.parse(JSON.stringify(engine.exportState())) as {
+      planHistory: {
+        createdBy: Record<string, unknown>;
+        snapshot: {
+          assumptions: {
+            id: string;
+            verification?: { verifiedBy: Record<string, unknown> };
+          }[];
+        };
+      }[];
+      activityLedger: { actor: Record<string, unknown> }[];
+    };
+    const fabricatedActor = {
+      id: "human-fabricated-reviewer",
+      name: "Fabricated reviewer",
+      kind: "human",
+    };
+    const verifiedPlan = tampered.planHistory[2];
+    const verification = verifiedPlan?.snapshot.assumptions.find(
+      (assumption) => assumption.id === "replacement-kit-on-site",
+    )?.verification;
+    const verificationActivity = tampered.activityLedger[2];
+    if (!verifiedPlan || !verification || !verificationActivity) {
+      throw new Error("Expected the verified plan provenance records.");
+    }
+    verifiedPlan.createdBy = fabricatedActor;
+    verification.verifiedBy = fabricatedActor;
+    verificationActivity.actor = fabricatedActor;
+
+    const hydrated = await hydrateCedarPoint(tampered);
+
+    expectFailure(hydrated, "validation_failed");
+    if (!hydrated.ok && hydrated.error.code === "validation_failed") {
+      expect(hydrated.error.issues).toContainEqual({
+        path: ["planHistory", 2, "createdBy"],
+        message: "Persisted actor must match the server-owned authority policy exactly.",
+      });
+    }
+  });
+
+  it("rejects lifecycle provenance moved to a different assumption", async () => {
+    const engine = createCedarPointDemoEngine();
+    const extendedPlan = PlanSnapshotSchema.parse({
+      ...engine.plan.snapshot,
+      assumptions: [
+        ...engine.plan.snapshot.assumptions,
+        {
+          id: "secondary-route-clear",
+          text: "The secondary yard route is clear.",
+          critical: false,
+          status: "unverified",
+          evidence: [],
+        },
+      ],
+    });
+    unwrap(
+      engine.replacePlan({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 1,
+        actor: cedarPointPlanningAgent,
+        occurredAt: "2026-09-15T22:17:00-04:00",
+        plan: extendedPlan,
+        reason: "Add a secondary route assumption.",
+      }),
+    );
+    unwrap(
+      engine.verifyAssumption({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 2,
+        actor: cedarPointSupervisor,
+        occurredAt: "2026-09-15T22:18:00-04:00",
+        assumptionId: "secondary-route-clear",
+        evidence: "Dana inspected the secondary yard route.",
+      }),
+    );
+    const tampered = JSON.parse(JSON.stringify(engine.exportState())) as {
+      planHistory: {
+        snapshot: { assumptions: Record<string, unknown>[] };
+      }[];
+    };
+    const priorAssumptions = tampered.planHistory[1]?.snapshot.assumptions;
+    const changedAssumptions = tampered.planHistory[2]?.snapshot.assumptions;
+    const priorSecondary = priorAssumptions?.find(
+      (assumption) => assumption.id === "secondary-route-clear",
+    );
+    const verifiedSecondaryIndex = changedAssumptions?.findIndex(
+      (assumption) => assumption.id === "secondary-route-clear",
+    );
+    const verifiedSecondary =
+      verifiedSecondaryIndex === undefined || verifiedSecondaryIndex < 0
+        ? undefined
+        : changedAssumptions?.[verifiedSecondaryIndex];
+    const protectedAssumption = changedAssumptions?.find(
+      (assumption) => assumption.id === "replacement-kit-on-site",
+    );
+    if (
+      !priorSecondary ||
+      verifiedSecondaryIndex === undefined ||
+      verifiedSecondaryIndex < 0 ||
+      !verifiedSecondary ||
+      !protectedAssumption
+    ) {
+      throw new Error("Expected both persisted assumptions.");
+    }
+    const verification = verifiedSecondary.verification;
+    if (!verification) throw new Error("Expected the legitimate verification provenance.");
+    changedAssumptions?.splice(verifiedSecondaryIndex, 1, priorSecondary);
+    Object.assign(protectedAssumption, { status: "verified", verification });
+
+    const hydrated = await hydrateCedarPoint(tampered);
+
+    expectFailure(hydrated, "validation_failed");
+    if (!hydrated.ok && hydrated.error.code === "validation_failed") {
+      expect(hydrated.error.issues).toContainEqual({
+        path: ["planHistory", 2, "snapshot"],
+        message:
+          "Plan lifecycle changes must match their exact dedicated activity and human provenance.",
+      });
+    }
+  });
+
+  it("rejects standalone lifecycle audit claims without a plan transition", async () => {
+    const engine = createCedarPointDemoEngine();
+    const tampered = JSON.parse(JSON.stringify(engine.exportState())) as {
+      activityLedger: Record<string, unknown>[];
+    };
+    tampered.activityLedger.push({
+      id: "activity-2",
+      sequence: 2,
+      occurredAt: "2026-09-15T22:19:00-04:00",
+      actor: cedarPointSupervisor,
+      type: "assumption_verified",
+      summary: "Claimed verification without a plan transition.",
+      worldRevision: 1,
+      planRevision: 1,
+      lifecycleSubject: {
+        kind: "assumption_verification",
+        assumptionId: "replacement-kit-on-site",
+      },
+    });
+
+    const hydrated = await hydrateCedarPoint(tampered);
+
+    expectFailure(hydrated, "validation_failed");
+    if (!hydrated.ok && hydrated.error.code === "validation_failed") {
+      expect(hydrated.error.issues).toContainEqual({
+        path: ["activityLedger", 1, "reversibleChange"],
+        message: "Every plan-changing activity must carry reversible revision metadata.",
+      });
+    }
+  });
+
+  it("propagates approved safety zones through transitive prerequisite tasks", () => {
+    const safetyBaseline = PlanSnapshotSchema.parse({
+      ...cedarPointInitialPlan,
+      tasks: cedarPointInitialPlan.tasks.map((task) =>
+        task.id === "lockout-b17" ? { ...task, requiredCheckpointIds: [] } : task,
+      ),
+    });
+    const candidate = PlanSnapshotSchema.parse({
+      ...safetyBaseline,
+      tasks: safetyBaseline.tasks.map((task) =>
+        task.id === "lockout-b17" ? { ...task, zoneId: "dock-2" } : task,
+      ),
+    });
+    const obligation = describeProtectedTaskObligations(safetyBaseline, cedarPointWorld).find(
+      (item) => item.taskId === "lockout-b17",
+    );
+
+    expect(obligation).toMatchObject({
+      reasons: ["dependency"],
+      allowedZoneIds: ["sorter-bay"],
+    });
+    expect(
+      findProtectedPlanObligationViolations(safetyBaseline, candidate, cedarPointWorld),
+    ).toContainEqual({
+      kind: "task",
+      taskId: "lockout-b17",
+      issue: "modified",
+      field: "allowed_zone",
+      allowedZoneIds: ["sorter-bay"],
+      actualZoneId: "dock-2",
+    });
+
+    const splitZoneBaseline = PlanSnapshotSchema.parse({
+      ...safetyBaseline,
+      tasks: safetyBaseline.tasks.map((task) =>
+        task.id === "lockout-b17" ? { ...task, zoneId: "dock-2" } : task,
+      ),
+    });
+    const splitZoneObligation = describeProtectedTaskObligations(
+      splitZoneBaseline,
+      cedarPointWorld,
+    ).find((item) => item.taskId === "lockout-b17");
+    expect(splitZoneObligation?.allowedZoneIds).toEqual(["dock-2", "sorter-bay"]);
+    expect(
+      findProtectedPlanObligationViolations(splitZoneBaseline, splitZoneBaseline, cedarPointWorld),
+    ).toEqual([]);
   });
 });
 
@@ -460,6 +1395,7 @@ describe("conflict detection", () => {
       ShiftEngine.create({
         world,
         plan,
+        authorityPolicy: cedarPointAuthorityPolicy,
         rehearsalPolicy: cedarPointRehearsalPolicy,
         actor: cedarPointPlanningAgent,
         occurredAt: "2026-09-15T21:45:00-04:00",
@@ -525,6 +1461,7 @@ describe("conflict detection", () => {
       ShiftEngine.create({
         world: cedarPointWorld,
         plan: underfilled,
+        authorityPolicy: cedarPointAuthorityPolicy,
         rehearsalPolicy: cedarPointRehearsalPolicy,
         actor: cedarPointPlanningAgent,
         occurredAt: "2026-09-15T21:45:00-04:00",
@@ -548,6 +1485,7 @@ describe("conflict detection", () => {
       ShiftEngine.create({
         world: cedarPointWorld,
         plan: overfilled,
+        authorityPolicy: cedarPointAuthorityPolicy,
         rehearsalPolicy: cedarPointRehearsalPolicy,
         actor: cedarPointPlanningAgent,
         occurredAt: "2026-09-15T21:45:00-04:00",
@@ -665,6 +1603,7 @@ describe("human verification and approval", () => {
       ShiftEngine.create({
         world: cedarPointWorld,
         plan: cedarPointInitialPlan,
+        authorityPolicy: cedarPointAuthorityPolicy,
         rehearsalPolicy: delayedPolicy,
         actor: cedarPointPlanningAgent,
         occurredAt: "2026-09-15T21:45:00-04:00",
@@ -1092,11 +2031,100 @@ describe("assumption evidence provenance", () => {
     if (!evidence) throw new Error("Expected persisted assumption evidence.");
     evidence.sourceUri = "data:text/plain,unsafe";
 
-    expectFailure(await ShiftEngine.hydrate(tampered), "validation_failed");
+    expectFailure(await hydrateCedarPoint(tampered), "validation_failed");
+  });
+
+  it("caps evidence before mutation and keeps the exported room state hydratable", async () => {
+    const engine = createCedarPointDemoEngine();
+
+    for (let index = 0; index < 20; index += 1) {
+      unwrap(
+        engine.attachAssumptionEvidence({
+          expectedWorldRevision: 1,
+          expectedPlanRevision: index + 1,
+          actor: cedarPointPlanningAgent,
+          occurredAt: `2026-09-15T22:${String(index).padStart(2, "0")}:00-04:00`,
+          assumptionId: "replacement-kit-on-site",
+          evidence: {
+            id: `bounded-evidence-${index}`,
+            summary: `Bounded evidence item ${index}.`,
+          },
+        }),
+      );
+    }
+
+    const before = engine.exportState();
+    const overflow = engine.attachAssumptionEvidence({
+      expectedWorldRevision: 1,
+      expectedPlanRevision: 21,
+      actor: cedarPointPlanningAgent,
+      occurredAt: "2026-09-15T22:20:00-04:00",
+      assumptionId: "replacement-kit-on-site",
+      evidence: {
+        id: "bounded-evidence-overflow",
+        summary: "This twenty-first item must be rejected before state mutation.",
+      },
+    });
+
+    expectFailure(overflow, "invalid_operation");
+    expect(engine.exportState()).toEqual(before);
+    expect((await hydrateCedarPoint(engine.exportState())).ok).toBe(true);
+  });
+
+  it("bounds derived revision labels when an assumption uses the maximum text length", async () => {
+    const created = ShiftEngine.create({
+      world: cedarPointWorld,
+      plan: PlanSnapshotSchema.parse({
+        ...cedarPointInitialPlan,
+        assumptions: cedarPointInitialPlan.assumptions.map((assumption) => ({
+          ...assumption,
+          text: "A".repeat(400),
+        })),
+      }),
+      authorityPolicy: cedarPointAuthorityPolicy,
+      rehearsalPolicy: cedarPointRehearsalPolicy,
+      actor: cedarPointPlanningAgent,
+      occurredAt: "2026-09-15T21:45:00-04:00",
+    });
+    const engine = unwrap(created);
+
+    unwrap(
+      engine.attachAssumptionEvidence({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 1,
+        actor: cedarPointPlanningAgent,
+        occurredAt: "2026-09-15T21:51:00-04:00",
+        assumptionId: "replacement-kit-on-site",
+        evidence: { id: "long-label-evidence", summary: "Physical inventory record." },
+      }),
+    );
+
+    expect(engine.plan.reason.length).toBeLessThanOrEqual(240);
+    expect(engine.activityLedger.at(-1)?.summary.length).toBeLessThanOrEqual(400);
+    expect(engine.activityLedger.at(-1)?.reversibleChange?.label.length).toBeLessThanOrEqual(240);
+    expect((await hydrateCedarPoint(engine.exportState())).ok).toBe(true);
   });
 });
 
 describe("briefing, world changes, reconciliation, and undo", () => {
+  it("formats equivalent instants and DST boundaries in the declared shift timezone", () => {
+    expect(formatBriefingTimestamp("2026-09-16T02:00:00Z", "America/New_York")).toBe(
+      "Sep 15, 2026, 10:00 PM GMT-4",
+    );
+    expect(formatBriefingTimestamp("2026-09-15T22:00:00-04:00", "America/New_York")).toBe(
+      "Sep 15, 2026, 10:00 PM GMT-4",
+    );
+    expect(formatBriefingTimestamp("2026-11-01T05:30:00Z", "America/New_York")).toBe(
+      "Nov 1, 2026, 1:30 AM GMT-4",
+    );
+    expect(formatBriefingTimestamp("2026-11-01T06:30:00Z", "America/New_York")).toBe(
+      "Nov 1, 2026, 1:30 AM GMT-5",
+    );
+    expect(formatBriefingTimestamp("2026-11-01T07:30:00Z", "America/New_York")).toBe(
+      "Nov 1, 2026, 2:30 AM GMT-5",
+    );
+  });
+
   it("invalidates an approved briefing after Dock 3 closes and reconciles to the new world", async () => {
     const engine = await createApprovedEngine();
     const command = { expectedWorldRevision: 1, expectedPlanRevision: 3 };
@@ -1107,6 +2135,19 @@ describe("briefing, world changes, reconciliation, and undo", () => {
     expect(first.approval).toContain("cedar-point-baseline-policy v1");
     expect(first.approval).toContain("rehearsal-artifact-1");
     expect(first.objective).toBe(engine.plan.snapshot.objective);
+    expect(first.shiftWindow).toBe(
+      "Sep 15, 2026, 10:00 PM GMT-4–Sep 16, 2026, 6:00 AM GMT-4 (America/New_York)",
+    );
+    expect(first.assignments[0]?.taskId).toBe("stage-dock-2");
+    expect(first.assignments[0]?.text).toContain(
+      "Sep 15, 2026, 10:20 PM GMT-4–Sep 15, 2026, 11:00 PM GMT-4",
+    );
+    expect(first.assignments.map((assignment) => assignment.text).join(" ")).toContain(
+      "Replace sorter belt B-17",
+    );
+    expect(first.assignments.map((assignment) => assignment.text).join(" ")).not.toMatch(
+      /\d{4}-\d{2}-\d{2}T/,
+    );
 
     const changed = unwrap(
       engine.applyWorldEvent({
@@ -1161,11 +2202,16 @@ describe("briefing, world changes, reconciliation, and undo", () => {
       }),
     );
 
+    expect(engine.getLatestReversiblePlanChange()).toMatchObject({
+      activityId: "activity-2",
+      agentUndoAllowed: true,
+    });
+
     const undone = unwrap(
       engine.undoLatest({
         expectedWorldRevision: 1,
         expectedPlanRevision: 2,
-        actor: cedarPointSupervisor,
+        actor: cedarPointPlanningAgent,
         occurredAt: "2026-09-15T21:53:00-04:00",
         targetChangeId: "activity-2",
       }),
@@ -1182,6 +2228,160 @@ describe("briefing, world changes, reconciliation, and undo", () => {
     expect(engine.plan.snapshot.tasks[1]?.assetIds).toEqual(["forklift-7"]);
     expect(engine.activityLedger).toHaveLength(3);
     expect(engine.activityLedger[2]?.compensatesActivityId).toBe("activity-2");
+  });
+
+  it("prevents agent undo from reversing evidence or restoring superseded human verification", () => {
+    const engine = createReadyEngine();
+    unwrap(
+      engine.attachAssumptionEvidence({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 3,
+        actor: cedarPointPlanningAgent,
+        occurredAt: "2026-09-15T22:05:00-04:00",
+        assumptionId: "replacement-kit-on-site",
+        evidence: {
+          id: "post-verification-evidence",
+          summary: "A later kit count requires a fresh operator verification.",
+        },
+      }),
+    );
+    expect(engine.getLatestReversiblePlanChange()).toMatchObject({
+      activityId: "activity-4",
+      agentUndoAllowed: false,
+    });
+    const before = engine.exportState();
+
+    const rejected = engine.undoLatest({
+      expectedWorldRevision: 1,
+      expectedPlanRevision: 4,
+      actor: cedarPointPlanningAgent,
+      occurredAt: "2026-09-15T22:06:00-04:00",
+      targetChangeId: "activity-4",
+    });
+
+    expectFailure(rejected, "undo_not_permitted");
+    expect(engine.exportState()).toEqual(before);
+    expect(engine.plan.snapshot.assumptions[0]).toMatchObject({
+      status: "unverified",
+      evidence: [{ id: "post-verification-evidence" }],
+    });
+
+    const systemRejected = engine.undoLatest({
+      expectedWorldRevision: 1,
+      expectedPlanRevision: 4,
+      actor: cedarPointSystemActor,
+      occurredAt: "2026-09-15T22:06:30-04:00",
+      targetChangeId: "activity-4",
+    });
+    expectFailure(systemRejected, "undo_not_permitted");
+    if (!systemRejected.ok && systemRejected.error.code === "undo_not_permitted") {
+      expect(systemRejected.error.actorKind).toBe("system");
+    }
+    expect(engine.exportState()).toEqual(before);
+
+    unwrap(
+      engine.undoLatest({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 4,
+        actor: cedarPointSupervisor,
+        occurredAt: "2026-09-15T22:07:00-04:00",
+        targetChangeId: "activity-4",
+      }),
+    );
+    expect(engine.plan.snapshot.assumptions[0]).toMatchObject({ status: "verified", evidence: [] });
+  });
+
+  it("rejects persisted agent compensation that impersonates an operator undo", async () => {
+    const engine = createReadyEngine();
+    unwrap(
+      engine.undoLatest({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 3,
+        actor: cedarPointSupervisor,
+        occurredAt: "2026-09-15T22:04:00-04:00",
+        targetChangeId: "activity-3",
+      }),
+    );
+    const tampered = JSON.parse(JSON.stringify(engine.exportState())) as {
+      planHistory: { createdBy: unknown }[];
+      activityLedger: { actor: unknown }[];
+    };
+    const undoPlan = tampered.planHistory[3];
+    const undoActivity = tampered.activityLedger[3];
+    if (!undoPlan || !undoActivity) throw new Error("Expected a persisted operator undo.");
+    undoPlan.createdBy = cedarPointPlanningAgent;
+    undoActivity.actor = cedarPointPlanningAgent;
+
+    const hydrated = await hydrateCedarPoint(tampered);
+
+    expectFailure(hydrated, "validation_failed");
+    if (!hydrated.ok && hydrated.error.code === "validation_failed") {
+      expect(hydrated.error.issues).toContainEqual({
+        path: ["activityLedger", 3, "actor"],
+        message:
+          "An agent compensation may target only that same agent's immediately prior draft revision.",
+      });
+    }
+  });
+
+  it("rejects persisted system compensation that impersonates an operator undo", async () => {
+    const engine = createReadyEngine();
+    unwrap(
+      engine.undoLatest({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 3,
+        actor: cedarPointSupervisor,
+        occurredAt: "2026-09-15T22:04:00-04:00",
+        targetChangeId: "activity-3",
+      }),
+    );
+    const tampered = JSON.parse(JSON.stringify(engine.exportState())) as {
+      planHistory: { createdBy: unknown }[];
+      activityLedger: { actor: unknown }[];
+    };
+    const undoPlan = tampered.planHistory[3];
+    const undoActivity = tampered.activityLedger[3];
+    if (!undoPlan || !undoActivity) throw new Error("Expected a persisted operator undo.");
+    undoPlan.createdBy = cedarPointSystemActor;
+    undoActivity.actor = cedarPointSystemActor;
+
+    const hydrated = await hydrateCedarPoint(tampered);
+
+    expectFailure(hydrated, "validation_failed");
+    if (!hydrated.ok && hydrated.error.code === "validation_failed") {
+      expect(hydrated.error.issues).toContainEqual({
+        path: ["activityLedger", 3, "actor"],
+        message: "A system actor cannot apply a compensating plan revision.",
+      });
+    }
+  });
+
+  it("keeps maximum-length undo labels within the persisted state contract", async () => {
+    const engine = createCedarPointDemoEngine();
+    unwrap(
+      engine.replacePlan({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 1,
+        actor: cedarPointPlanningAgent,
+        occurredAt: "2026-09-15T21:52:00-04:00",
+        plan: createCedarPointReadyDraft(engine.plan.snapshot),
+        reason: "R".repeat(240),
+      }),
+    );
+    unwrap(
+      engine.undoLatest({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 2,
+        actor: cedarPointSupervisor,
+        occurredAt: "2026-09-15T21:53:00-04:00",
+        targetChangeId: "activity-2",
+      }),
+    );
+
+    expect(engine.plan.reason.length).toBeLessThanOrEqual(240);
+    expect(engine.activityLedger.at(-1)?.summary.length).toBeLessThanOrEqual(400);
+    expect(engine.activityLedger.at(-1)?.reversibleChange?.label.length).toBeLessThanOrEqual(240);
+    expect((await hydrateCedarPoint(engine.exportState())).ok).toBe(true);
   });
 
   it("rejects exact-target undo when the active plan basis is stale and makes zero writes", () => {
@@ -1248,7 +2448,7 @@ describe("briefing, world changes, reconciliation, and undo", () => {
     const badFromChange = badFrom.activityLedger[1]?.reversibleChange;
     if (!badFromChange) throw new Error("Expected reversible activity metadata.");
     badFromChange.fromRevision = 2;
-    expectFailure(await ShiftEngine.hydrate(badFrom), "validation_failed");
+    expectFailure(await hydrateCedarPoint(badFrom), "validation_failed");
 
     const badTo = JSON.parse(JSON.stringify(engine.exportState())) as MutableReversibleState;
     const badToActivity = badTo.activityLedger[1];
@@ -1257,7 +2457,7 @@ describe("briefing, world changes, reconciliation, and undo", () => {
     }
     badToActivity.reversibleChange.toRevision = 1;
     badToActivity.planRevision = 1;
-    expectFailure(await ShiftEngine.hydrate(badTo), "validation_failed");
+    expectFailure(await hydrateCedarPoint(badTo), "validation_failed");
   });
 
   it("rejects duplicate compensation targets during hydration", async () => {
@@ -1298,7 +2498,7 @@ describe("briefing, world changes, reconciliation, and undo", () => {
     if (!laterActivity) throw new Error("Expected a later plan activity.");
     laterActivity.compensatesActivityId = "activity-2";
 
-    expectFailure(await ShiftEngine.hydrate(tampered), "validation_failed");
+    expectFailure(await hydrateCedarPoint(tampered), "validation_failed");
   });
 
   it("round-trips all state and preserves undo behavior", async () => {
@@ -1313,10 +2513,10 @@ describe("briefing, world changes, reconciliation, and undo", () => {
     );
     unwrap(reconcileCedarPointPlan(engine, cedarPointPlanningAgent, "2026-09-15T22:48:00-04:00"));
     const serialized = JSON.parse(JSON.stringify(engine.exportState())) as unknown;
-    const hydrated = unwrap(await ShiftEngine.hydrate(serialized));
+    const hydrated = unwrap(await hydrateCedarPoint(serialized));
 
     expect(hydrated.exportState()).toEqual(engine.exportState());
-    expect(hydrated.exportState().version).toBe(2);
+    expect(hydrated.exportState().version).toBe(3);
     expect(hydrated.rehearsalPolicy).toEqual(cedarPointRehearsalPolicy);
     expect(hydrated.rehearsalHistory).toHaveLength(1);
     expect(hydrated.rehearsalHistory[0]).toMatchObject({
@@ -1336,7 +2536,7 @@ describe("briefing, world changes, reconciliation, and undo", () => {
     const persistedRequest = tampered.approvalRequests[0];
     if (!persistedRequest) throw new Error("Expected a persisted approval request.");
     persistedRequest.planDigest = "0".repeat(64);
-    expectFailure(await ShiftEngine.hydrate(tampered), "validation_failed");
+    expectFailure(await hydrateCedarPoint(tampered), "validation_failed");
 
     const tamperedRehearsal = JSON.parse(JSON.stringify(engine.exportState())) as {
       rehearsalHistory: { metrics: { lateMinutes: number } }[];
@@ -1344,7 +2544,7 @@ describe("briefing, world changes, reconciliation, and undo", () => {
     const persistedRehearsal = tamperedRehearsal.rehearsalHistory[0];
     if (!persistedRehearsal) throw new Error("Expected a persisted rehearsal artifact.");
     persistedRehearsal.metrics.lateMinutes += 1;
-    expectFailure(await ShiftEngine.hydrate(tamperedRehearsal), "validation_failed");
+    expectFailure(await hydrateCedarPoint(tamperedRehearsal), "validation_failed");
 
     const beforeLedgerLength = hydrated.activityLedger.length;
     const latest = hydrated.getLatestReversiblePlanChange();

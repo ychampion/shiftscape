@@ -3,7 +3,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { RequestShiftApprovalInput, ShiftApi, ShiftToolResult } from "./contracts";
-import { registerShiftTools, SHIFT_TOOL_NAMES } from "./register-shift-tools";
+import { registerShiftTools, SHIFT_TOOL_METADATA, SHIFT_TOOL_NAMES } from "./register-shift-tools";
 import { SHIFT_TOOL_INPUT_SCHEMAS } from "./schemas";
 import { ProposePlanBodySchema, RevisePlanBodySchema } from "../../worker/room-schemas";
 
@@ -86,16 +86,26 @@ describe("registerShiftTools", () => {
     expect(registrations.map(({ tool }) => tool.name)).not.toContain("grant_shift_approval");
   });
 
-  it("advertises the server-owned safety semantics on both plan mutation tools", async () => {
+  it("advertises the complete server-owned planning contract on both plan mutation tools", async () => {
     const { modelContext, registrations } = createModelContext();
     const registration = registerShiftTools(createApi(), { modelContext });
     await registration.ready;
 
     expect(getTool(registrations, "propose_shift_plan").description).toContain(
-      "Server-owned critical assumption and checkpoint definitions",
+      "Server-owned safety and demand operations",
+    );
+    expect(getTool(registrations, "propose_shift_plan").description).toContain(
+      "dependency closure",
+    );
+    expect(getTool(registrations, "propose_shift_plan").description).toContain(
+      "minimum work and quantity",
+    );
+    expect(getTool(registrations, "propose_shift_plan").description).toContain("approved zones");
+    expect(getTool(registrations, "propose_shift_plan").description).toContain(
+      "linked same-zone handoffs",
     );
     expect(getTool(registrations, "revise_shift_plan").description).toContain(
-      "relationship weakening",
+      "safety, demand, prerequisite, capability, quantity, approved-zone, linked-handoff",
     );
   });
 
@@ -161,6 +171,15 @@ describe("registerShiftTools", () => {
         ]),
       );
     }
+  });
+
+  it("advertises the agent undo boundary in static tool metadata", () => {
+    expect(SHIFT_TOOL_METADATA.undo_last_plan_change.description).toContain(
+      "agent_undo_allowed is true",
+    );
+    expect(SHIFT_TOOL_METADATA.undo_last_plan_change.description).toContain(
+      "Evidence, verification, checkpoints, human changes, and history cannot be erased",
+    );
   });
 
   it("keeps WebMCP plan reasons aligned with the Worker 240-character boundary", () => {

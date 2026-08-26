@@ -7,6 +7,11 @@ and keeps the complete human workflow available when the API is absent.
 The adapter contains no business logic. Each tool calls the same validated room API used
 by the UI.
 
+When plan context is requested, `protected_task_obligations` is projected separately from
+the mutable plan. It names the server-authored operation label, protection reason, minimum
+work and quantity, allowed operating zones, linked same-zone handoffs, capability floor,
+checkpoints, and dependency edges used by both the domain guard and the human UI.
+
 ## Tool surface
 
 | Tool                     | Effect                                                                                                                              |
@@ -17,9 +22,9 @@ by the UI.
 | `inspect_conflicts`      | Run deterministic conflict checks against exact world and plan revisions.                                                           |
 | `run_shift_simulation`   | Record a deterministic rehearsal for an exact fingerprint and bounded scenario/seed. Only the room baseline can authorize approval. |
 | `attach_shift_evidence`  | Attach bounded evidence to an assumption; it remains pending operator verification.                                                 |
-| `undo_last_plan_change`  | Compensate the named latest reversible change by creating a new revision.                                                           |
+| `undo_last_plan_change`  | Compensate the named latest agent-authored draft only when `agent_undo_allowed` is true.                                            |
 | `request_shift_approval` | Recompute gates and open exact operator review; it cannot approve.                                                                  |
-| `read_approved_briefing` | Return the briefing only while its approved fingerprint remains current.                                                            |
+| `read_approved_briefing` | Return the briefing only while its approved fingerprint remains current; structured assignments retain stable task IDs.             |
 
 There is deliberately no agent-callable `approve_shift_plan` or assumption-verification
 tool.
@@ -56,6 +61,20 @@ activity unchanged. Successful mutations return their operation ID, typed result
 refreshed room context. Exact retries return the stored response; a reused operation ID
 with another payload is rejected.
 
+Draft mutations also preserve server-owned critical assumptions, checkpoint definitions,
+safety and demand operation labels, their transitive prerequisite closure, baseline minimum
+durations and quantities, approved fulfillment zones, linked handoff colocation, and
+required capability relationships. A structurally valid proposal that weakens those
+obligations is rejected without creating a plan revision.
+
+Full-plan drafts also cannot change assumption evidence or verification state, complete a
+checkpoint, remove lifecycle provenance, or carry old provenance onto changed text or
+labels. Those changes require dedicated operator or evidence commands. Hydration
+independently checks that every persisted lifecycle change matches the exact activity type,
+structured assumption/checkpoint subject, server-authorized actor, and timestamp, so a
+caller cannot forge a human-controlled state by submitting a syntactically valid plan
+snapshot or moving legitimate provenance to another resource.
+
 ## Rehearsal authority
 
 `run_shift_simulation` accepts a bounded scenario and seed so agents can explore useful
@@ -66,6 +85,15 @@ approval baseline.
 `baseline_eligible` means that a run exactly matches the room's server-defined scenario and
 seed. It must also pass with no blockers before it can satisfy `request_shift_approval` or
 the operator approval gate. Arbitrary or adversarial what-if runs remain ineligible.
+
+## Undo authority
+
+Room context names the latest uncompensated plan change and exposes
+`agent_undo_allowed`. The WebMCP undo tool succeeds only when that named change is a draft
+revision authored by the same planning agent. A later evidence attachment, operator
+verification, completed checkpoint, operator plan change, or compensation closes that
+agent path. The operator may still create an explicit compensating revision from the UI;
+neither path deletes history.
 
 ## Registration lifecycle
 
@@ -88,6 +116,9 @@ the operator approval gate. Arbitrary or adversarial what-if runs remain ineligi
 
 WebMCP annotations are advisory. None of these hints replace server validation, exact
 revision checks, baseline-policy enforcement, or the absence of an approval tool.
+
+Approved briefing assignments are objects with `task_id` and display `text`, rather than
+position-only strings. Consumers must join server-protected obligations by `task_id`.
 
 ## Testing
 

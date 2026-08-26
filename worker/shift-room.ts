@@ -2,13 +2,16 @@ import { DurableObject } from "cloudflare:workers";
 import { ZodError, type z } from "zod";
 
 import {
+  cedarPointAuthorityPolicy,
   cedarPointDock3Closure,
   cedarPointPlanningAgent,
+  cedarPointSystemActor,
   cedarPointSupervisor,
   createCedarPointDemoEngine,
 } from "../src/demo/cedarPoint.js";
 import { digestPlanRevision, ShiftEngine, type DomainResult } from "../src/domain/engine.js";
 import { sha256Hex } from "../src/domain/immutability.js";
+import { describeProtectedTaskObligations } from "../src/domain/protected-obligations.js";
 import type { EngineState } from "../src/domain/schemas.js";
 import type { ApiError, RoomInvocation, RoomRpcResponse } from "./contracts.js";
 import { applyPlanChanges, mapPlanProposal, mapSimulationScenario } from "./domain-adapter.js";
@@ -51,12 +54,6 @@ interface MutationMetadata {
 type OperationBody = { readonly operation_id: string };
 type CommandResult<T> = DomainResult<T> | { readonly ok: false; readonly error: ApiError };
 
-const systemActor = {
-  id: "system-cedar-point-fixture",
-  name: "Cedar Point condition feed",
-  kind: "system" as const,
-};
-
 const allContextSections = ["activity", "assumptions", "gates", "plan", "world"] as const;
 
 function statusForError(error: ApiError): number {
@@ -65,6 +62,8 @@ function statusForError(error: ApiError): number {
       return 404;
     case "human_approval_required":
     case "human_verification_required":
+    case "undo_not_permitted":
+    case "actor_not_authorized":
       return 403;
     case "revision_conflict":
     case "plan_stale":
@@ -79,6 +78,7 @@ function statusForError(error: ApiError): number {
       return 428;
     case "validation_failed":
     case "invalid_operation":
+    case "plan_lifecycle_violation":
     case "protected_obligation_violation":
     case "plan_not_ready":
     case "no_reversible_change":
@@ -249,7 +249,7 @@ export class ShiftRoom extends DurableObject<Env> {
     }
 
     const serialized: unknown = JSON.parse(row.state_json);
-    const hydrated = await ShiftEngine.hydrate(serialized);
+    const hydrated = await ShiftEngine.hydrate(serialized, cedarPointAuthorityPolicy);
     if (!hydrated.ok) {
       throw new Error(`Persisted room state failed hydration: ${hydrated.error.code}`);
     }
@@ -295,6 +295,8 @@ export class ShiftRoom extends DurableObject<Env> {
           artifact.planRevision === engine.plan.revision,
       );
     const worldUnchanged = input.known_world_revision === engine.world.revision;
+    const baselinePlan = engine.planHistory[0]?.snapshot;
+    const baselineWorld = engine.worldHistory[0]?.snapshot;
 
     return toJsonObject({
       ok: true,
@@ -310,7 +312,15 @@ export class ShiftRoom extends DurableObject<Env> {
           ? { worldUnchanged: true }
           : { world: engine.world }
         : {}),
-      ...(sections.has("plan") ? { plan: engine.plan } : {}),
+      ...(sections.has("plan")
+        ? {
+            plan: engine.plan,
+            protectedTaskObligations:
+              baselinePlan && baselineWorld
+                ? describeProtectedTaskObligations(baselinePlan, baselineWorld)
+                : [],
+          }
+        : {}),
       ...(sections.has("assumptions") ? { assumptions: engine.plan.snapshot.assumptions } : {}),
       ...(sections.has("gates")
         ? {
@@ -430,6 +440,32 @@ export class ShiftRoom extends DurableObject<Env> {
 
     const state = engine.exportState();
     const stateChanged = JSON.stringify(state) !== beforeState;
+    if (stateChanged) {
+      const validated = await ShiftEngine.hydrate(state, cedarPointAuthorityPolicy);
+      if (!validated.ok) {
+        console.error(
+          JSON.stringify({
+            event: "invalid_state_transition_rejected",
+            errorCode: validated.error.code,
+          }),
+        );
+        const response: RoomRpcResponse = {
+          status: 500,
+          body: toJsonObject({
+            ok: false,
+            operationId,
+            error: {
+              code: "internal_state_invalid",
+              message: "The room refused an invalid state transition before persistence.",
+            },
+          }),
+        };
+        this.ctx.storage.transactionSync(() => {
+          this.insertOperation(operationId, payloadHash, response, occurredAt);
+        });
+        return response;
+      }
+    }
     const context = await this.projectContext(invocation.roomId, engine);
     const response: RoomRpcResponse = {
       status: 200,
@@ -772,7 +808,7 @@ export class ShiftRoom extends DurableObject<Env> {
             if (stale) return { ok: false, error: stale };
             return engine.applyWorldEvent({
               expectedWorldRevision: input.expected_world_revision,
-              actor: systemActor,
+              actor: cedarPointSystemActor,
               occurredAt: meta.occurredAt,
               event: cedarPointDock3Closure,
             });

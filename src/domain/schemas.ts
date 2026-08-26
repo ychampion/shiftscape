@@ -13,6 +13,7 @@ export type DeepReadonly<T> = T extends (...args: never[]) => unknown
 const boundedText = (maximum: number) => z.string().trim().min(1).max(maximum);
 const boundedList = <T extends z.ZodType>(item: T, maximum: number) => z.array(item).max(maximum);
 const ApprovalNoteSchema = z.string().trim().max(500);
+export const MAX_ASSUMPTION_EVIDENCE = 20;
 
 export const HttpsUrlSchema = z
   .url()
@@ -39,6 +40,17 @@ export const IdentifierSchema = z
   .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 export const TimestampSchema = z.iso.datetime({ offset: true });
 export const RevisionSchema = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
+export const TimeZoneSchema = boundedText(80).refine(
+  (value) => {
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: value }).format(0);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  { message: "timezone must identify a supported IANA time zone." },
+);
 
 export const ActorSchema = z
   .object({
@@ -49,6 +61,23 @@ export const ActorSchema = z
   .strict();
 
 export const HumanActorSchema = ActorSchema.extend({ kind: z.literal("human") }).strict();
+
+export const AuthorityPolicySchema = z
+  .object({
+    id: IdentifierSchema,
+    version: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+    actors: boundedList(ActorSchema, 32).min(1),
+  })
+  .strict()
+  .superRefine((policy, context) => {
+    for (const index of duplicateIdIndices(policy.actors)) {
+      context.addIssue({
+        code: "custom",
+        message: "Authorized actor identities must be unique.",
+        path: ["actors", index, "id"],
+      });
+    }
+  });
 
 export const TimeWindowSchema = z
   .object({
@@ -109,7 +138,7 @@ export const ShiftSchema = z
     id: IdentifierSchema,
     name: boundedText(160),
     siteName: boundedText(160),
-    timezone: boundedText(80),
+    timezone: TimeZoneSchema,
     startAt: TimestampSchema,
     endAt: TimestampSchema,
     people: boundedList(PersonSchema, 500).min(1),
@@ -189,7 +218,7 @@ export const UnverifiedAssumptionSchema = z
     text: boundedText(400),
     critical: z.boolean(),
     status: z.literal("unverified"),
-    evidence: boundedList(AssumptionEvidenceSchema, 20),
+    evidence: boundedList(AssumptionEvidenceSchema, MAX_ASSUMPTION_EVIDENCE),
   })
   .strict();
 
@@ -199,7 +228,7 @@ export const VerifiedAssumptionSchema = z
     text: boundedText(400),
     critical: z.boolean(),
     status: z.literal("verified"),
-    evidence: boundedList(AssumptionEvidenceSchema, 20),
+    evidence: boundedList(AssumptionEvidenceSchema, MAX_ASSUMPTION_EVIDENCE),
     verification: z
       .object({
         verifiedAt: TimestampSchema,
@@ -518,6 +547,28 @@ export const ActivityTypeSchema = z.enum([
   "undo_applied",
 ]);
 
+export const LifecycleSubjectSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("assumption_evidence"),
+      assumptionId: IdentifierSchema,
+      evidenceId: IdentifierSchema,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("assumption_verification"),
+      assumptionId: IdentifierSchema,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("checkpoint_completion"),
+      checkpointId: IdentifierSchema,
+    })
+    .strict(),
+]);
+
 export const ActivityEntrySchema = z
   .object({
     id: IdentifierSchema,
@@ -531,6 +582,7 @@ export const ActivityEntrySchema = z
     rehearsalArtifactId: IdentifierSchema.optional(),
     reversibleChange: ReversibleChangeSchema.optional(),
     compensatesActivityId: IdentifierSchema.optional(),
+    lifecycleSubject: LifecycleSubjectSchema.optional(),
   })
   .strict()
   .superRefine((entry, context) => {
@@ -541,6 +593,20 @@ export const ActivityEntrySchema = z
       "checkpoint_completed",
       "undo_applied",
     ]);
+    if (reversibleTypes.has(entry.type) && !entry.reversibleChange) {
+      context.addIssue({
+        code: "custom",
+        message: "Every plan-changing activity must carry reversible revision metadata.",
+        path: ["reversibleChange"],
+      });
+    }
+    if (reversibleTypes.has(entry.type) && entry.planRevision === undefined) {
+      context.addIssue({
+        code: "custom",
+        message: "Every plan-changing activity must reference its resulting plan revision.",
+        path: ["planRevision"],
+      });
+    }
     if (entry.reversibleChange && !reversibleTypes.has(entry.type)) {
       context.addIssue({
         code: "custom",
@@ -579,6 +645,31 @@ export const ActivityEntrySchema = z
         path: ["compensatesActivityId"],
       });
     }
+    const expectedLifecycleSubjectKind =
+      entry.type === "assumption_evidence_attached"
+        ? "assumption_evidence"
+        : entry.type === "assumption_verified"
+          ? "assumption_verification"
+          : entry.type === "checkpoint_completed"
+            ? "checkpoint_completion"
+            : undefined;
+    if (
+      expectedLifecycleSubjectKind !== undefined &&
+      entry.lifecycleSubject?.kind !== expectedLifecycleSubjectKind
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "Lifecycle activity must identify its exact changed resource.",
+        path: ["lifecycleSubject"],
+      });
+    }
+    if (expectedLifecycleSubjectKind === undefined && entry.lifecycleSubject !== undefined) {
+      context.addIssue({
+        code: "custom",
+        message: "Only lifecycle activity may identify a lifecycle subject.",
+        path: ["lifecycleSubject"],
+      });
+    }
   });
 
 export const ApprovalRequestSchema = z
@@ -612,6 +703,259 @@ function sameStructuredValue(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+export type PlanLifecycleViolation = DeepReadonly<{
+  resource: "assumption" | "checkpoint";
+  id: string;
+  issue:
+    | "lifecycle_changed"
+    | "meaning_changed_with_provenance"
+    | "non_default_added"
+    | "provenance_removed";
+}>;
+
+type PlanSnapshotValue = DeepReadonly<z.infer<typeof PlanSnapshotSchema>>;
+type AssumptionValue = DeepReadonly<z.infer<typeof AssumptionSchema>>;
+type CheckpointValue = DeepReadonly<z.infer<typeof CheckpointSchema>>;
+type ActivityEntryValue = DeepReadonly<z.infer<typeof ActivityEntrySchema>>;
+
+function assumptionLifecycle(assumption: AssumptionValue): unknown {
+  return assumption.status === "verified"
+    ? {
+        status: assumption.status,
+        evidence: assumption.evidence,
+        verification: assumption.verification,
+      }
+    : { status: assumption.status, evidence: assumption.evidence };
+}
+
+function checkpointLifecycle(checkpoint: CheckpointValue): unknown {
+  return checkpoint.status === "completed"
+    ? {
+        status: checkpoint.status,
+        completedAt: checkpoint.completedAt,
+        completedBy: checkpoint.completedBy,
+        evidence: checkpoint.evidence,
+      }
+    : { status: checkpoint.status };
+}
+
+export function findDirectPlanLifecycleViolations(
+  previous: PlanSnapshotValue,
+  next: PlanSnapshotValue,
+): readonly PlanLifecycleViolation[] {
+  const violations: PlanLifecycleViolation[] = [];
+  const previousAssumptions = new Map(previous.assumptions.map((item) => [item.id, item]));
+  const nextAssumptions = new Map(next.assumptions.map((item) => [item.id, item]));
+  const previousCheckpoints = new Map(previous.checkpoints.map((item) => [item.id, item]));
+  const nextCheckpoints = new Map(next.checkpoints.map((item) => [item.id, item]));
+
+  for (const assumption of next.assumptions) {
+    const prior = previousAssumptions.get(assumption.id);
+    if (prior) {
+      if (!sameStructuredValue(assumptionLifecycle(prior), assumptionLifecycle(assumption))) {
+        violations.push({
+          resource: "assumption",
+          id: assumption.id,
+          issue: "lifecycle_changed",
+        });
+      }
+      if (
+        (prior.text !== assumption.text || prior.critical !== assumption.critical) &&
+        (prior.status === "verified" || prior.evidence.length > 0)
+      ) {
+        violations.push({
+          resource: "assumption",
+          id: assumption.id,
+          issue: "meaning_changed_with_provenance",
+        });
+      }
+    } else if (assumption.status !== "unverified" || assumption.evidence.length > 0) {
+      violations.push({
+        resource: "assumption",
+        id: assumption.id,
+        issue: "non_default_added",
+      });
+    }
+  }
+  for (const assumption of previous.assumptions) {
+    if (
+      !nextAssumptions.has(assumption.id) &&
+      (assumption.status === "verified" || assumption.evidence.length > 0)
+    ) {
+      violations.push({
+        resource: "assumption",
+        id: assumption.id,
+        issue: "provenance_removed",
+      });
+    }
+  }
+
+  for (const checkpoint of next.checkpoints) {
+    const prior = previousCheckpoints.get(checkpoint.id);
+    if (prior) {
+      if (!sameStructuredValue(checkpointLifecycle(prior), checkpointLifecycle(checkpoint))) {
+        violations.push({
+          resource: "checkpoint",
+          id: checkpoint.id,
+          issue: "lifecycle_changed",
+        });
+      }
+      if (prior.label !== checkpoint.label && prior.status === "completed") {
+        violations.push({
+          resource: "checkpoint",
+          id: checkpoint.id,
+          issue: "meaning_changed_with_provenance",
+        });
+      }
+    } else if (checkpoint.status !== "pending") {
+      violations.push({
+        resource: "checkpoint",
+        id: checkpoint.id,
+        issue: "non_default_added",
+      });
+    }
+  }
+  for (const checkpoint of previous.checkpoints) {
+    if (!nextCheckpoints.has(checkpoint.id) && checkpoint.status === "completed") {
+      violations.push({
+        resource: "checkpoint",
+        id: checkpoint.id,
+        issue: "provenance_removed",
+      });
+    }
+  }
+
+  return violations;
+}
+
+function planStructure(snapshot: PlanSnapshotValue): unknown {
+  return {
+    id: snapshot.id,
+    title: snapshot.title,
+    objective: snapshot.objective,
+    tasks: snapshot.tasks,
+    assumptions: snapshot.assumptions.map(({ id, text, critical }) => ({ id, text, critical })),
+    checkpoints: snapshot.checkpoints.map(({ id, label }) => ({ id, label })),
+  };
+}
+
+function hasValidEvidenceAttachment(
+  previous: AssumptionValue,
+  next: AssumptionValue,
+  activity: ActivityEntryValue,
+): boolean {
+  if (next.status !== "unverified" || next.evidence.length !== previous.evidence.length + 1) {
+    return false;
+  }
+  const priorEvidence = next.evidence.slice(0, previous.evidence.length);
+  const attached = next.evidence.at(-1);
+  return (
+    activity.lifecycleSubject?.kind === "assumption_evidence" &&
+    sameStructuredValue(priorEvidence, previous.evidence) &&
+    attached !== undefined &&
+    attached.id === activity.lifecycleSubject.evidenceId &&
+    attached.attachedAt === activity.occurredAt &&
+    sameStructuredValue(attached.attachedBy, activity.actor)
+  );
+}
+
+function hasValidAssumptionVerification(
+  previous: AssumptionValue,
+  next: AssumptionValue,
+  activity: ActivityEntryValue,
+): boolean {
+  return (
+    activity.lifecycleSubject?.kind === "assumption_verification" &&
+    previous.status === "unverified" &&
+    next.status === "verified" &&
+    activity.actor.kind === "human" &&
+    sameStructuredValue(next.evidence, previous.evidence) &&
+    next.verification.verifiedAt === activity.occurredAt &&
+    sameStructuredValue(next.verification.verifiedBy, activity.actor)
+  );
+}
+
+function hasValidCheckpointCompletion(
+  previous: CheckpointValue,
+  next: CheckpointValue,
+  activity: ActivityEntryValue,
+): boolean {
+  return (
+    activity.lifecycleSubject?.kind === "checkpoint_completion" &&
+    previous.status === "pending" &&
+    next.status === "completed" &&
+    activity.actor.kind === "human" &&
+    next.completedAt === activity.occurredAt &&
+    sameStructuredValue(next.completedBy, activity.actor)
+  );
+}
+
+function hasValidPlanLifecycleTransition(
+  previous: PlanSnapshotValue,
+  next: PlanSnapshotValue,
+  activity: ActivityEntryValue,
+): boolean {
+  if (activity.type === "undo_applied") return true;
+  if (activity.type === "plan_revised") {
+    return findDirectPlanLifecycleViolations(previous, next).length === 0;
+  }
+  if (!sameStructuredValue(planStructure(previous), planStructure(next))) return false;
+
+  const previousAssumptions = new Map(previous.assumptions.map((item) => [item.id, item]));
+  const nextAssumptions = new Map(next.assumptions.map((item) => [item.id, item]));
+  const previousCheckpoints = new Map(previous.checkpoints.map((item) => [item.id, item]));
+  const nextCheckpoints = new Map(next.checkpoints.map((item) => [item.id, item]));
+  const changedAssumptionIds = previous.assumptions
+    .filter((item) => {
+      const candidate = nextAssumptions.get(item.id);
+      return (
+        candidate && !sameStructuredValue(assumptionLifecycle(item), assumptionLifecycle(candidate))
+      );
+    })
+    .map((item) => item.id);
+  const changedCheckpointIds = previous.checkpoints
+    .filter((item) => {
+      const candidate = nextCheckpoints.get(item.id);
+      return (
+        candidate && !sameStructuredValue(checkpointLifecycle(item), checkpointLifecycle(candidate))
+      );
+    })
+    .map((item) => item.id);
+
+  if (activity.type === "assumption_evidence_attached" || activity.type === "assumption_verified") {
+    if (changedAssumptionIds.length !== 1 || changedCheckpointIds.length !== 0) return false;
+    const id = changedAssumptionIds[0];
+    const prior = id ? previousAssumptions.get(id) : undefined;
+    const candidate = id ? nextAssumptions.get(id) : undefined;
+    if (!prior || !candidate) return false;
+    const subjectAssumptionId =
+      activity.lifecycleSubject?.kind === "assumption_evidence" ||
+      activity.lifecycleSubject?.kind === "assumption_verification"
+        ? activity.lifecycleSubject.assumptionId
+        : undefined;
+    if (subjectAssumptionId !== id) return false;
+    return activity.type === "assumption_evidence_attached"
+      ? hasValidEvidenceAttachment(prior, candidate, activity)
+      : hasValidAssumptionVerification(prior, candidate, activity);
+  }
+
+  if (activity.type === "checkpoint_completed") {
+    if (changedCheckpointIds.length !== 1 || changedAssumptionIds.length !== 0) return false;
+    const id = changedCheckpointIds[0];
+    const prior = id ? previousCheckpoints.get(id) : undefined;
+    const candidate = id ? nextCheckpoints.get(id) : undefined;
+    return Boolean(
+      prior &&
+      candidate &&
+      activity.lifecycleSubject?.kind === "checkpoint_completion" &&
+      activity.lifecycleSubject.checkpointId === id &&
+      hasValidCheckpointCompletion(prior, candidate, activity),
+    );
+  }
+
+  return false;
+}
+
 function hasAcceptedRehearsalMetrics(artifact: z.infer<typeof RehearsalArtifactSchema>): boolean {
   return (
     artifact.metrics.blockingConflicts === 0 &&
@@ -623,7 +967,8 @@ function hasAcceptedRehearsalMetrics(artifact: z.infer<typeof RehearsalArtifactS
 
 export const EngineStateSchema = z
   .object({
-    version: z.literal(2),
+    version: z.literal(3),
+    authorityPolicy: AuthorityPolicySchema,
     rehearsalPolicy: RehearsalPolicySchema,
     worldHistory: boundedList(WorldRevisionSchema, 10_000).min(1),
     planHistory: boundedList(PlanRevisionSchema, 10_000).min(1),
@@ -634,6 +979,22 @@ export const EngineStateSchema = z
   })
   .strict()
   .superRefine((state, context) => {
+    const authorizedActorsById = new Map(
+      state.authorityPolicy.actors.map((actor) => [actor.id, actor]),
+    );
+    const requireAuthorizedActor = (
+      actor: DeepReadonly<z.infer<typeof ActorSchema>>,
+      path: readonly (string | number)[],
+    ) => {
+      const authorized = authorizedActorsById.get(actor.id);
+      if (!authorized || !sameStructuredValue(authorized, actor)) {
+        context.addIssue({
+          code: "custom",
+          message: "Persisted actor must match the server-owned authority policy exactly.",
+          path: [...path],
+        });
+      }
+    };
     const worldRevisions = new Set(state.worldHistory.map((revision) => revision.revision));
     const plansByRevision = new Map(
       state.planHistory.map((revision) => [revision.revision, revision]),
@@ -649,7 +1010,9 @@ export const EngineStateSchema = z
     const rehearsalActivityCounts = new Map<string, number>();
     const compensationCounts = new Map<string, number>();
     const baselinePlan = state.planHistory[0]?.snapshot;
+    const baselineWorld = state.worldHistory[0]?.snapshot;
     state.worldHistory.forEach((revision, index) => {
+      requireAuthorizedActor(revision.createdBy, ["worldHistory", index, "createdBy"]);
       if (revision.revision !== index + 1) {
         context.addIssue({
           code: "custom",
@@ -659,6 +1022,44 @@ export const EngineStateSchema = z
       }
     });
     state.planHistory.forEach((revision, index) => {
+      requireAuthorizedActor(revision.createdBy, ["planHistory", index, "createdBy"]);
+      revision.snapshot.assumptions.forEach((assumption, assumptionIndex) => {
+        assumption.evidence.forEach((evidence, evidenceIndex) => {
+          requireAuthorizedActor(evidence.attachedBy, [
+            "planHistory",
+            index,
+            "snapshot",
+            "assumptions",
+            assumptionIndex,
+            "evidence",
+            evidenceIndex,
+            "attachedBy",
+          ]);
+        });
+        if (assumption.status === "verified") {
+          requireAuthorizedActor(assumption.verification.verifiedBy, [
+            "planHistory",
+            index,
+            "snapshot",
+            "assumptions",
+            assumptionIndex,
+            "verification",
+            "verifiedBy",
+          ]);
+        }
+      });
+      revision.snapshot.checkpoints.forEach((checkpoint, checkpointIndex) => {
+        if (checkpoint.status === "completed") {
+          requireAuthorizedActor(checkpoint.completedBy, [
+            "planHistory",
+            index,
+            "snapshot",
+            "checkpoints",
+            checkpointIndex,
+            "completedBy",
+          ]);
+        }
+      });
       if (revision.revision !== index + 1) {
         context.addIssue({
           code: "custom",
@@ -673,15 +1074,16 @@ export const EngineStateSchema = z
           path: ["planHistory", index, "worldRevision"],
         });
       }
-      if (baselinePlan && index > 0) {
+      if (baselinePlan && baselineWorld && index > 0) {
         const protectedViolations = findProtectedPlanObligationViolations(
           baselinePlan,
           revision.snapshot,
+          baselineWorld,
         );
         if (protectedViolations.length > 0) {
           context.addIssue({
             code: "custom",
-            message: "Plan revision violates server-owned safety obligations.",
+            message: "Plan revision violates server-owned safety or demand obligations.",
             path: ["planHistory", index, "snapshot"],
             params: { violations: protectedViolations },
           });
@@ -689,6 +1091,7 @@ export const EngineStateSchema = z
       }
     });
     state.activityLedger.forEach((entry, index) => {
+      requireAuthorizedActor(entry.actor, ["activityLedger", index, "actor"]);
       if (entry.sequence !== index + 1 || entry.id !== `activity-${index + 1}`) {
         context.addIssue({
           code: "custom",
@@ -788,6 +1191,26 @@ export const EngineStateSchema = z
           const targetSource = targetChange
             ? plansByRevision.get(targetChange.fromRevision)
             : undefined;
+          if (entry.actor.kind === "system") {
+            context.addIssue({
+              code: "custom",
+              message: "A system actor cannot apply a compensating plan revision.",
+              path: ["activityLedger", index, "actor"],
+            });
+          }
+          if (
+            entry.actor.kind === "agent" &&
+            (target?.type !== "plan_revised" ||
+              target.actor.kind !== "agent" ||
+              target.actor.id !== entry.actor.id)
+          ) {
+            context.addIssue({
+              code: "custom",
+              message:
+                "An agent compensation may target only that same agent's immediately prior draft revision.",
+              path: ["activityLedger", index, "actor"],
+            });
+          }
           if (
             !targetChange ||
             !compensationChange ||
@@ -812,6 +1235,24 @@ export const EngineStateSchema = z
           code: "custom",
           message: "Every appended plan revision must have one exact reversible activity.",
           path: ["planHistory", planRevision - 1],
+        });
+      }
+      const activityIndex = activityIndices[0];
+      const activity =
+        activityIndex === undefined ? undefined : state.activityLedger[activityIndex];
+      const previousPlan = state.planHistory[planRevision - 2];
+      const nextPlan = state.planHistory[planRevision - 1];
+      if (
+        activity &&
+        previousPlan &&
+        nextPlan &&
+        !hasValidPlanLifecycleTransition(previousPlan.snapshot, nextPlan.snapshot, activity)
+      ) {
+        context.addIssue({
+          code: "custom",
+          message:
+            "Plan lifecycle changes must match their exact dedicated activity and human provenance.",
+          path: ["planHistory", planRevision - 1, "snapshot"],
         });
       }
       const priorIndices = reversibleActivitiesByToRevision.get(planRevision - 1) ?? [];
@@ -841,6 +1282,7 @@ export const EngineStateSchema = z
       }
     }
     state.rehearsalHistory.forEach((artifact, index) => {
+      requireAuthorizedActor(artifact.actor, ["rehearsalHistory", index, "actor"]);
       if (artifact.id !== `rehearsal-artifact-${index + 1}`) {
         context.addIssue({
           code: "custom",
@@ -895,6 +1337,7 @@ export const EngineStateSchema = z
       }
     });
     state.approvalRequests.forEach((request, index) => {
+      requireAuthorizedActor(request.requestedBy, ["approvalRequests", index, "requestedBy"]);
       if (request.id !== `approval-request-${index + 1}`) {
         context.addIssue({
           code: "custom",
@@ -921,6 +1364,7 @@ export const EngineStateSchema = z
       }
     });
     for (const [index, approval] of state.approvals.entries()) {
+      requireAuthorizedActor(approval.approvedBy, ["approvals", index, "approvedBy"]);
       if (approval.id !== `approval-${index + 1}`) {
         context.addIssue({
           code: "custom",
@@ -1000,11 +1444,63 @@ export const EngineSeedSchema = z
   .object({
     world: WorldSnapshotSchema,
     plan: PlanSnapshotSchema,
+    authorityPolicy: AuthorityPolicySchema,
     rehearsalPolicy: RehearsalPolicySchema,
     actor: ActorSchema,
     occurredAt: TimestampSchema,
   })
-  .strict();
+  .strict()
+  .superRefine((seed, context) => {
+    const authorizedActorsById = new Map(
+      seed.authorityPolicy.actors.map((actor) => [actor.id, actor]),
+    );
+    const requireAuthorizedActor = (
+      actor: DeepReadonly<z.infer<typeof ActorSchema>>,
+      path: readonly (string | number)[],
+      message = "Seed lifecycle actor must match the server-owned authority policy exactly.",
+    ) => {
+      const authorized = authorizedActorsById.get(actor.id);
+      if (!authorized || !sameStructuredValue(authorized, actor)) {
+        context.addIssue({ code: "custom", message, path: [...path] });
+      }
+    };
+    requireAuthorizedActor(
+      seed.actor,
+      ["actor"],
+      "Initial actor must match the server-owned authority policy exactly.",
+    );
+    seed.plan.assumptions.forEach((assumption, assumptionIndex) => {
+      assumption.evidence.forEach((evidence, evidenceIndex) => {
+        requireAuthorizedActor(evidence.attachedBy, [
+          "plan",
+          "assumptions",
+          assumptionIndex,
+          "evidence",
+          evidenceIndex,
+          "attachedBy",
+        ]);
+      });
+      if (assumption.status === "verified") {
+        requireAuthorizedActor(assumption.verification.verifiedBy, [
+          "plan",
+          "assumptions",
+          assumptionIndex,
+          "verification",
+          "verifiedBy",
+        ]);
+      }
+    });
+    seed.plan.checkpoints.forEach((checkpoint, checkpointIndex) => {
+      if (checkpoint.status === "completed") {
+        requireAuthorizedActor(checkpoint.completedBy, [
+          "plan",
+          "checkpoints",
+          checkpointIndex,
+          "completedBy",
+        ]);
+      }
+    });
+  });
 
 export const ApplyWorldEventCommandSchema = ExpectedWorldSchema.extend({
   ...MutationMetadataFields,
@@ -1075,6 +1571,13 @@ export const BriefingCommandSchema = ExpectedWorldSchema.extend({
   ...ExpectedPlanFields,
 }).strict();
 
+export const BriefingAssignmentSchema = z
+  .object({
+    taskId: IdentifierSchema,
+    text: boundedText(500),
+  })
+  .strict();
+
 export const BriefingSchema = z
   .object({
     title: boundedText(200),
@@ -1087,7 +1590,7 @@ export const BriefingSchema = z
       .strict(),
     shiftWindow: boundedText(240),
     objective: boundedText(400),
-    assignments: boundedList(boundedText(500), 300),
+    assignments: boundedList(BriefingAssignmentSchema, 300),
     verifiedAssumptions: boundedList(boundedText(500), 100),
     approval: boundedText(300),
     renderedText: boundedText(200_000),
@@ -1096,6 +1599,7 @@ export const BriefingSchema = z
 
 export type Actor = DeepReadonly<z.infer<typeof ActorSchema>>;
 export type HumanActor = DeepReadonly<z.infer<typeof HumanActorSchema>>;
+export type AuthorityPolicy = DeepReadonly<z.infer<typeof AuthorityPolicySchema>>;
 export type Person = DeepReadonly<z.infer<typeof PersonSchema>>;
 export type Asset = DeepReadonly<z.infer<typeof AssetSchema>>;
 export type Zone = DeepReadonly<z.infer<typeof ZoneSchema>>;
@@ -1112,6 +1616,7 @@ export type PlanRevision = DeepReadonly<z.infer<typeof PlanRevisionSchema>>;
 export type ConflictCode = z.infer<typeof ConflictCodeSchema>;
 export type Conflict = DeepReadonly<z.infer<typeof ConflictSchema>>;
 export type ActivityEntry = DeepReadonly<z.infer<typeof ActivityEntrySchema>>;
+export type LifecycleSubject = DeepReadonly<z.infer<typeof LifecycleSubjectSchema>>;
 export type ApprovalRequest = DeepReadonly<z.infer<typeof ApprovalRequestSchema>>;
 export type ApprovalArtifact = DeepReadonly<z.infer<typeof ApprovalArtifactSchema>>;
 export type EngineState = DeepReadonly<z.infer<typeof EngineStateSchema>>;

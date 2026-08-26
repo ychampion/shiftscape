@@ -9,12 +9,15 @@ import {
   AttachAssumptionEvidenceCommandSchema,
   ApprovalArtifactSchema,
   ApprovalRequestSchema,
+  AuthorityPolicySchema,
   BriefingCommandSchema,
   BriefingSchema,
   CompleteCheckpointCommandSchema,
   EngineSeedSchema,
   EngineStateSchema,
+  findDirectPlanLifecycleViolations,
   GrantApprovalCommandSchema,
+  MAX_ASSUMPTION_EVIDENCE,
   RehearsalArtifactSchema,
   RehearseCommandSchema,
   ReplacePlanCommandSchema,
@@ -25,6 +28,7 @@ import {
 import type {
   ActivityEntry,
   Actor,
+  AuthorityPolicy,
   ApprovalArtifact,
   ApprovalRequest,
   ApplyWorldEventCommand,
@@ -40,8 +44,10 @@ import type {
   EngineState,
   EngineStateInput,
   GrantApprovalCommand,
+  LifecycleSubject,
   PlanRevision,
   PlanSnapshot,
+  PlanLifecycleViolation,
   RehearsalArtifact,
   RehearsalPolicy,
   RehearsalResult,
@@ -75,6 +81,15 @@ export type DomainFailure =
       code: "protected_obligation_violation";
       violations: readonly ProtectedPlanObligationViolation[];
     }>
+  | DeepReadonly<{
+      code: "plan_lifecycle_violation";
+      violations: readonly PlanLifecycleViolation[];
+    }>
+  | DeepReadonly<{
+      code: "actor_not_authorized";
+      actorId: string;
+      actorKind: Actor["kind"];
+    }>
   | DeepReadonly<{ code: "human_verification_required"; actorKind: Actor["kind"] }>
   | DeepReadonly<{ code: "human_approval_required"; actorKind: Actor["kind"] }>
   | DeepReadonly<{ code: "plan_not_ready"; conflicts: readonly Conflict[] }>
@@ -88,6 +103,11 @@ export type DomainFailure =
   | DeepReadonly<{ code: "approval_required" }>
   | DeepReadonly<{ code: "already_approved"; approvalId: string }>
   | DeepReadonly<{ code: "no_reversible_change" }>
+  | DeepReadonly<{
+      code: "undo_not_permitted";
+      actorKind: "agent" | "system";
+      targetChangeId: string;
+    }>
   | DeepReadonly<{
       code: "target_change_mismatch";
       targetChangeId: string;
@@ -131,6 +151,7 @@ export type ReversiblePlanChange = DeepReadonly<{
   label: string;
   fromRevision: number;
   toRevision: number;
+  agentUndoAllowed: boolean;
 }>;
 
 function success<T>(value: T): DomainResult<T> {
@@ -230,6 +251,19 @@ function truncateText(value: string, maximum: number): string {
   return value.length <= maximum ? value : `${value.slice(0, maximum - 1)}…`;
 }
 
+export function formatBriefingTimestamp(value: string, timeZone: string): string {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+    timeZoneName: "shortOffset",
+  }).format(new Date(value));
+}
+
 function createRandom(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -327,6 +361,7 @@ function applyEvent(snapshot: WorldSnapshot, event: WorldEvent): DomainResult<Wo
 }
 
 export class ShiftEngine {
+  readonly #authorityPolicy: AuthorityPolicy;
   readonly #rehearsalPolicy: RehearsalPolicy;
   readonly #worldHistory: WorldRevision[];
   readonly #planHistory: PlanRevision[];
@@ -337,6 +372,7 @@ export class ShiftEngine {
 
   private constructor(source: EngineSeed | EngineStateInput) {
     if ("version" in source) {
+      this.#authorityPolicy = deepFreeze(source.authorityPolicy);
       this.#rehearsalPolicy = deepFreeze(source.rehearsalPolicy);
       this.#worldHistory = source.worldHistory.map((revision) => deepFreeze(revision));
       this.#planHistory = source.planHistory.map((revision) => deepFreeze(revision));
@@ -348,6 +384,7 @@ export class ShiftEngine {
     }
 
     const seed = source;
+    this.#authorityPolicy = deepFreeze(seed.authorityPolicy);
     this.#rehearsalPolicy = deepFreeze(seed.rehearsalPolicy);
     const world = deepFreeze({
       revision: 1,
@@ -388,9 +425,30 @@ export class ShiftEngine {
     return parsed.ok ? success(new ShiftEngine(parsed.value)) : parsed;
   }
 
-  static async hydrate(input: unknown): Promise<DomainResult<ShiftEngine>> {
+  static async hydrate(
+    input: unknown,
+    expectedAuthorityPolicyInput: unknown,
+  ): Promise<DomainResult<ShiftEngine>> {
+    const expectedAuthorityPolicy = parseBoundary(
+      AuthorityPolicySchema,
+      expectedAuthorityPolicyInput,
+    );
+    if (!expectedAuthorityPolicy.ok) return expectedAuthorityPolicy;
     const parsed = parseBoundary(EngineStateSchema, input);
     if (!parsed.ok) return parsed;
+    if (
+      canonicalJson(parsed.value.authorityPolicy) !== canonicalJson(expectedAuthorityPolicy.value)
+    ) {
+      return failure({
+        code: "validation_failed",
+        issues: [
+          {
+            path: ["authorityPolicy"],
+            message: "Persisted authority policy does not match the server-owned policy.",
+          },
+        ],
+      });
+    }
 
     const worldsByRevision = new Map(
       parsed.value.worldHistory.map((world) => [world.revision, world]),
@@ -451,6 +509,10 @@ export class ShiftEngine {
     return this.#rehearsalPolicy;
   }
 
+  get authorityPolicy(): AuthorityPolicy {
+    return this.#authorityPolicy;
+  }
+
   get worldHistory(): readonly WorldRevision[] {
     return deepFreeze([...this.#worldHistory]);
   }
@@ -477,7 +539,8 @@ export class ShiftEngine {
 
   exportState(): EngineState {
     return deepFreeze({
-      version: 2 as const,
+      version: 3 as const,
+      authorityPolicy: this.#authorityPolicy,
       rehearsalPolicy: this.#rehearsalPolicy,
       worldHistory: [...this.#worldHistory],
       planHistory: [...this.#planHistory],
@@ -520,6 +583,7 @@ export class ShiftEngine {
       label: entry.reversibleChange.label,
       fromRevision: entry.reversibleChange.fromRevision,
       toRevision: entry.reversibleChange.toRevision,
+      agentUndoAllowed: entry.type === "plan_revised" && entry.actor.kind === "agent",
     });
   }
 
@@ -553,6 +617,19 @@ export class ShiftEngine {
         code: "plan_stale",
         planWorldRevision: this.plan.worldRevision,
         currentWorldRevision: this.world.revision,
+      });
+    }
+
+    return undefined;
+  }
+
+  private guardAuthorizedActor(actor: Actor): DomainFailure | undefined {
+    const authorized = this.#authorityPolicy.actors.find((candidate) => candidate.id === actor.id);
+    if (!authorized || authorized.name !== actor.name || authorized.kind !== actor.kind) {
+      return deepFreeze({
+        code: "actor_not_authorized",
+        actorId: actor.id,
+        actorKind: actor.kind,
       });
     }
 
@@ -654,6 +731,8 @@ export class ShiftEngine {
     const parsed = parseBoundary(ApplyWorldEventCommandSchema, input);
     if (!parsed.ok) return parsed;
     const command: ApplyWorldEventCommand = parsed.value;
+    const unauthorized = this.guardAuthorizedActor(command.actor);
+    if (unauthorized) return failure(unauthorized);
     const stale = this.guardRevisions(command.expectedWorldRevision);
     if (stale) return failure(stale);
 
@@ -687,6 +766,8 @@ export class ShiftEngine {
     const parsed = parseBoundary(ReplacePlanCommandSchema, input);
     if (!parsed.ok) return parsed;
     const command: ReplacePlanCommand = parsed.value;
+    const unauthorized = this.guardAuthorizedActor(command.actor);
+    if (unauthorized) return failure(unauthorized);
     const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
     if (stale) return failure(stale);
 
@@ -694,11 +775,22 @@ export class ShiftEngine {
     if (!baseline) {
       return failure({ code: "invalid_operation", message: "Initial plan baseline is missing." });
     }
-    const protectedViolations = findProtectedPlanObligationViolations(baseline, command.plan);
+    const protectedViolations = findProtectedPlanObligationViolations(
+      baseline,
+      command.plan,
+      this.world.snapshot,
+    );
     if (protectedViolations.length > 0) {
       return failure({
         code: "protected_obligation_violation",
         violations: protectedViolations,
+      });
+    }
+    const lifecycleViolations = findDirectPlanLifecycleViolations(this.plan.snapshot, command.plan);
+    if (lifecycleViolations.length > 0) {
+      return failure({
+        code: "plan_lifecycle_violation",
+        violations: lifecycleViolations,
       });
     }
 
@@ -736,6 +828,8 @@ export class ShiftEngine {
     const parsed = parseBoundary(AttachAssumptionEvidenceCommandSchema, input);
     if (!parsed.ok) return parsed;
     const command: AttachAssumptionEvidenceCommand = parsed.value;
+    const unauthorized = this.guardAuthorizedActor(command.actor);
+    if (unauthorized) return failure(unauthorized);
     const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
     if (stale) return failure(stale);
     const stalePlan = this.guardFreshPlan();
@@ -751,6 +845,12 @@ export class ShiftEngine {
       return failure({
         code: "invalid_operation",
         message: `Assumption evidence ${command.evidence.id} already exists.`,
+      });
+    }
+    if (target.evidence.length >= MAX_ASSUMPTION_EVIDENCE) {
+      return failure({
+        code: "invalid_operation",
+        message: `An assumption may retain at most ${MAX_ASSUMPTION_EVIDENCE} evidence items.`,
       });
     }
 
@@ -777,6 +877,11 @@ export class ShiftEngine {
       command,
       { ...this.plan.snapshot, assumptions },
       "assumption_evidence_attached",
+      {
+        kind: "assumption_evidence",
+        assumptionId: command.assumptionId,
+        evidenceId: command.evidence.id,
+      },
       `Attached evidence to assumption: ${target.text}`,
     );
   }
@@ -785,6 +890,8 @@ export class ShiftEngine {
     const parsed = parseBoundary(VerifyAssumptionCommandSchema, input);
     if (!parsed.ok) return parsed;
     const command: VerifyAssumptionCommand = parsed.value;
+    const unauthorized = this.guardAuthorizedActor(command.actor);
+    if (unauthorized) return failure(unauthorized);
     const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
     if (stale) return failure(stale);
     const stalePlan = this.guardFreshPlan();
@@ -827,6 +934,7 @@ export class ShiftEngine {
       command,
       { ...this.plan.snapshot, assumptions },
       "assumption_verified",
+      { kind: "assumption_verification", assumptionId: command.assumptionId },
       `Verified assumption: ${target.text}`,
     );
   }
@@ -835,6 +943,8 @@ export class ShiftEngine {
     const parsed = parseBoundary(CompleteCheckpointCommandSchema, input);
     if (!parsed.ok) return parsed;
     const command: CompleteCheckpointCommand = parsed.value;
+    const unauthorized = this.guardAuthorizedActor(command.actor);
+    if (unauthorized) return failure(unauthorized);
     const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
     if (stale) return failure(stale);
     const stalePlan = this.guardFreshPlan();
@@ -873,6 +983,7 @@ export class ShiftEngine {
       command,
       { ...this.plan.snapshot, checkpoints },
       "checkpoint_completed",
+      { kind: "checkpoint_completion", checkpointId: command.checkpointId },
       `Completed checkpoint: ${target.label}`,
     );
   }
@@ -881,30 +992,33 @@ export class ShiftEngine {
     command: Pick<VerifyAssumptionCommand, "actor" | "occurredAt">,
     snapshot: PlanSnapshot,
     type: "assumption_evidence_attached" | "assumption_verified" | "checkpoint_completed",
+    lifecycleSubject: LifecycleSubject,
     summary: string,
   ): DomainResult<PlanRevision> {
     const before = this.plan.revision;
     const revision = before + 1;
+    const revisionLabel = truncateText(summary, 240);
     const next = deepFreeze({
       revision,
       worldRevision: this.world.revision,
       snapshot,
       createdAt: command.occurredAt,
       createdBy: command.actor,
-      reason: summary,
+      reason: revisionLabel,
     });
     const activity = this.makeActivity({
       occurredAt: command.occurredAt,
       actor: command.actor,
       type,
-      summary,
+      summary: truncateText(summary, 400),
       worldRevision: this.world.revision,
       planRevision: revision,
+      lifecycleSubject,
       reversibleChange: {
         kind: "plan",
         fromRevision: before,
         toRevision: revision,
-        label: summary,
+        label: revisionLabel,
       },
     });
 
@@ -917,6 +1031,8 @@ export class ShiftEngine {
     const parsed = parseBoundary(RequestApprovalCommandSchema, input);
     if (!parsed.ok) return parsed;
     const command: RequestApprovalCommand = parsed.value;
+    const unauthorized = this.guardAuthorizedActor(command.actor);
+    if (unauthorized) return failure(unauthorized);
     const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
     if (stale) return failure(stale);
     const stalePlan = this.guardFreshPlan();
@@ -964,6 +1080,8 @@ export class ShiftEngine {
     const parsed = parseBoundary(GrantApprovalCommandSchema, input);
     if (!parsed.ok) return parsed;
     const command: GrantApprovalCommand = parsed.value;
+    const unauthorized = this.guardAuthorizedActor(command.actor);
+    if (unauthorized) return failure(unauthorized);
     const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
     if (stale) return failure(stale);
     if (command.actor.kind !== "human") {
@@ -1050,6 +1168,8 @@ export class ShiftEngine {
     const parsed = parseBoundary(RehearseCommandSchema, input);
     if (!parsed.ok) return parsed;
     const command: RehearseCommand = parsed.value;
+    const unauthorized = this.guardAuthorizedActor(command.actor);
+    if (unauthorized) return failure(unauthorized);
     const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
     if (stale) return failure(stale);
     const stalePlan = this.guardFreshPlan();
@@ -1276,6 +1396,7 @@ export class ShiftEngine {
     if (changed) return failure(changed);
     if (approval.planDigest !== digest) return failure({ code: "approval_required" });
 
+    const shift = this.world.snapshot.shift;
     const people = new Map(
       this.world.snapshot.shift.people.map((person) => [person.id, person.name]),
     );
@@ -1290,10 +1411,13 @@ export class ShiftEngine {
         task.assigneeIds.map((id) => people.get(id) ?? id).join(", ") || "unassigned";
       const assetNames = task.assetIds.map((id) => assets.get(id) ?? id).join(", ") || "no asset";
       const zoneName = task.zoneId ? (zones.get(task.zoneId) ?? task.zoneId) : "no zone";
-      return truncateText(
-        `${task.startAt}–${task.endAt}: ${task.title}; ${personNames}; ${assetNames}; ${zoneName}.`,
-        500,
-      );
+      return {
+        taskId: task.id,
+        text: truncateText(
+          `${formatBriefingTimestamp(task.startAt, shift.timezone)}–${formatBriefingTimestamp(task.endAt, shift.timezone)}: ${task.title}; ${personNames}; ${assetNames}; ${zoneName}.`,
+          500,
+        ),
+      };
     });
     const verifiedAssumptions = this.plan.snapshot.assumptions
       .filter((assumption) => assumption.status === "verified")
@@ -1304,9 +1428,8 @@ export class ShiftEngine {
         ),
       )
       .sort();
-    const shift = this.world.snapshot.shift;
     const title = `${shift.siteName} — ${this.plan.snapshot.title}`;
-    const shiftWindow = `${shift.startAt} to ${shift.endAt} (${shift.timezone})`;
+    const shiftWindow = `${formatBriefingTimestamp(shift.startAt, shift.timezone)}–${formatBriefingTimestamp(shift.endAt, shift.timezone)} (${shift.timezone})`;
     const objective = this.plan.snapshot.objective;
     const approvalText = `Approved by ${approval.approvedBy.name} at ${approval.approvedAt} after ${rehearsal.id} under policy ${rehearsal.rehearsalPolicyId} v${rehearsal.rehearsalPolicyVersion}.`;
     const renderedText = [
@@ -1314,7 +1437,7 @@ export class ShiftEngine {
       `Shift: ${shiftWindow}`,
       `Objective: ${objective}`,
       "Assignments:",
-      ...assignments.map((assignment) => `- ${assignment}`),
+      ...assignments.map((assignment) => `- ${assignment.text}`),
       "Verified assumptions:",
       ...(verifiedAssumptions.length > 0
         ? verifiedAssumptions.map((assumption) => `- ${assumption}`)
@@ -1344,6 +1467,8 @@ export class ShiftEngine {
     const parsed = parseBoundary(UndoLatestCommandSchema, input);
     if (!parsed.ok) return parsed;
     const command: UndoLatestCommand = parsed.value;
+    const unauthorized = this.guardAuthorizedActor(command.actor);
+    if (unauthorized) return failure(unauthorized);
     const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
     if (stale) return failure(stale);
     const stalePlan = this.guardFreshPlan();
@@ -1365,6 +1490,25 @@ export class ShiftEngine {
         latestReversibleChangeId: target.id,
       });
     }
+    if (command.actor.kind === "system") {
+      return failure({
+        code: "undo_not_permitted",
+        actorKind: "system",
+        targetChangeId: target.id,
+      });
+    }
+    if (
+      command.actor.kind === "agent" &&
+      (target.type !== "plan_revised" ||
+        target.actor.kind !== "agent" ||
+        target.actor.id !== command.actor.id)
+    ) {
+      return failure({
+        code: "undo_not_permitted",
+        actorKind: "agent",
+        targetChangeId: target.id,
+      });
+    }
 
     const change = target.reversibleChange;
     const source = this.#planHistory.find((revision) => revision.revision === change.fromRevision);
@@ -1376,26 +1520,30 @@ export class ShiftEngine {
     }
     const before = this.plan.revision;
     const revision = before + 1;
+    const undoLabel = truncateText(`Undo: ${change.label}`, 240);
     const next = deepFreeze({
       revision,
       worldRevision: this.world.revision,
       snapshot: source.snapshot,
       createdAt: command.occurredAt,
       createdBy: command.actor,
-      reason: `Undo: ${change.label}`,
+      reason: undoLabel,
     });
     const activity = this.makeActivity({
       occurredAt: command.occurredAt,
       actor: command.actor,
       type: "undo_applied",
-      summary: `Undid "${change.label}" by restoring plan content as revision ${revision}.`,
+      summary: truncateText(
+        `Undid "${change.label}" by restoring plan content as revision ${revision}.`,
+        400,
+      ),
       worldRevision: this.world.revision,
       planRevision: revision,
       reversibleChange: {
         kind: "plan",
         fromRevision: before,
         toRevision: revision,
-        label: `Undo: ${change.label}`,
+        label: undoLabel,
       },
       compensatesActivityId: target.id,
     });

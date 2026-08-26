@@ -170,7 +170,7 @@ function plan(
       tasks: [
         {
           id: "stage-dock-2",
-          title: "Stage outbound wave at Dock 2",
+          title: "Stage outbound wave 1",
           start_at: "2026-09-15T22:20:00-04:00",
           end_at: "2026-09-15T23:00:00-04:00",
           zone_id: "dock-2",
@@ -182,9 +182,7 @@ function plan(
         },
         {
           id: "stage-dock-3",
-          title: options.rerouted
-            ? "Stage second outbound wave at Dock 5 overflow lane"
-            : "Stage outbound wave at Dock 3",
+          title: "Stage outbound wave 2",
           start_at: "2026-09-15T22:40:00-04:00",
           end_at: "2026-09-15T23:20:00-04:00",
           zone_id: stageZone,
@@ -196,9 +194,7 @@ function plan(
         },
         {
           id: "dispatch-dock-3",
-          title: options.rerouted
-            ? "Dispatch rerouted 16 pallets from Dock 5 overflow lane"
-            : "Dispatch 16 pallets from Dock 3",
+          title: "Dispatch outbound wave 2",
           start_at: "2026-09-16T00:30:00-04:00",
           end_at: "2026-09-16T01:15:00-04:00",
           zone_id: stageZone,
@@ -350,6 +346,22 @@ function context(
     },
     world: world(worldRevision, options.dock3Closed),
     plan: currentPlan,
+    protected_task_obligations: currentPlan.snapshot.tasks.map((task) => ({
+      task_id: task.id,
+      baseline_title: task.title,
+      reasons: task.id.startsWith("dispatch-") ? (["demand"] as const) : (["dependency"] as const),
+      minimum_duration_minutes: Math.round(
+        (Date.parse(task.end_at) - Date.parse(task.start_at)) / 60_000,
+      ),
+      allowed_zone_ids: task.zone_id ? [task.zone_id] : [],
+      colocated_with_task_ids: [],
+      required_asset_kinds: [],
+      required_skills: task.required_skills,
+      required_checkpoint_ids: task.required_checkpoint_ids,
+      depends_on_task_ids: task.depends_on_task_ids,
+      requires_zone: task.zone_id !== undefined,
+      requires_assignee: task.assignee_ids.length > 0,
+    })),
     assumptions: currentPlan.snapshot.assumptions,
     ...(options.artifact === undefined ? {} : { latest_rehearsal_artifact: options.artifact }),
     ...(options.approvalRequest === undefined ? {} : { approval_request: options.approvalRequest }),
@@ -446,11 +458,59 @@ describe("authoritative shift room UI", () => {
     expect(screen.getByText(/Forklift 7 is double-booked/)).toBeVisible();
     expect(screen.getByText(/replacement-kit-on-site assumption is unverified/)).toBeVisible();
     expect(screen.getByText("48 pallets")).toBeVisible();
+    expect(screen.getByText(/Task stage-dock-2/)).toBeInTheDocument();
+    expect(screen.getAllByText(/protected requirements currently met/)).toHaveLength(3);
+    expect(screen.getAllByText("Required prerequisite")).toHaveLength(2);
+    expect(screen.getByText("Audit contract for Stage outbound wave 1")).toBeVisible();
+    expect(screen.getByText("Audit contract for Stage outbound wave 2")).toBeVisible();
+    const controlsHeading = screen.getByRole("heading", { name: "Decision controls" });
+    const planHeading = screen.getByRole("heading", {
+      name: "B-17 replacement and 48-pallet outbound plan",
+    });
+    expect(
+      controlsHeading.compareDocumentPosition(planHeading) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).not.toBe(0);
     expect(screen.getByRole("button", { name: "Run required baseline" })).toBeEnabled();
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining("/api/rooms/component-room/context"),
       expect.objectContaining({ method: "GET" }),
     );
+  });
+
+  it("does not infer server protection from an agent-authored checkpoint field", async () => {
+    const base = context();
+    const firstTask = base.plan?.snapshot.tasks[0];
+    if (!base.plan || !firstTask) throw new Error("Expected the component plan fixture.");
+    const injected: RoomContext = {
+      ...base,
+      plan: {
+        ...base.plan,
+        snapshot: {
+          ...base.plan.snapshot,
+          tasks: [
+            ...base.plan.snapshot.tasks,
+            {
+              ...firstTask,
+              id: "agent-decorated-task",
+              title: "Agent-decorated checkpoint task",
+              required_checkpoint_ids: ["maintenance-brief"],
+            },
+          ],
+        },
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => apiResponse(injected)),
+    );
+
+    render(<App />);
+
+    const heading = await screen.findByRole("heading", { name: "Agent-decorated checkpoint task" });
+    const task = heading.closest("li");
+    expect(task).not.toBeNull();
+    expect(task).toHaveTextContent("Additional draft task");
+    expect(task).not.toHaveTextContent("Server-protected baseline work");
   });
 
   it("does not let an older room refresh overwrite a newer mutation context", async () => {
@@ -540,7 +600,7 @@ describe("authoritative shift room UI", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("temporary_briefing_failure");
 
     act(() => MockWebSocket.instances[0]?.serverMessage({ type: "room_changed" }));
-    expect(await screen.findByText(nextApproval.id)).toBeVisible();
+    expect(await screen.findByText("Approved by Dana Cole · W2 / P4")).toBeVisible();
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     expect(screen.getByText("Loading the approved server briefing…")).toBeVisible();
 
@@ -558,7 +618,7 @@ describe("authoritative shift room UI", () => {
             },
             shift_window: "Night shift",
             objective: "Fresh approved objective",
-            assignments: ["Dana Cole — oversee Dock 5"],
+            assignments: [{ task_id: "dispatch-dock-5", text: "Dana Cole — oversee Dock 5" }],
             verified_assumptions: ["Replacement kit verified"],
             approval: "Approved by Dana Cole.",
             rendered_text: "Fresh approved briefing",
@@ -666,7 +726,7 @@ describe("authoritative shift room UI", () => {
     fireEvent.change(screen.getByLabelText(/Review note/), {
       target: { value: `  ${"n".repeat(500)}  ` },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Agent requests human review" }));
+    fireEvent.click(screen.getByRole("button", { name: "Simulate agent review request" }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: /close Dock 3/i })).toBeVisible(),
     );
@@ -756,6 +816,9 @@ describe("authoritative shift room UI", () => {
     render(<App />);
 
     fireEvent.click(await screen.findByRole("button", { name: /close Dock 3/i }));
+    expect(
+      await screen.findAllByText("Requires a reachable operating zone — unmet: Dock 3 is closed"),
+    ).toHaveLength(2);
     fireEvent.click(
       await screen.findByRole("button", { name: "Dana Cole: attempt prior review approval" }),
     );
@@ -764,11 +827,12 @@ describe("authoritative shift room UI", () => {
     const gate = gateHeading.closest("section");
     await waitFor(() => expect(gate).toHaveFocus());
     expect(screen.getByText("No approval was recorded.")).toBeVisible();
-    expect(
-      screen.getByText(/Stage outbound wave at Dock 3; Dispatch 16 pallets from Dock 3/),
-    ).toBeVisible();
+    expect(screen.getByText(/Stage outbound wave 2; Dispatch outbound wave 2/)).toBeVisible();
     expect(gate).toHaveTextContent("Closed · unreachable");
-    expect(screen.getByText("None (approval unchanged)")).toBeVisible();
+    expect(gate).toHaveTextContent("Approval artifact");
+    expect(gate).toHaveTextContent("None");
+    expect(gate).toHaveTextContent("Decision state");
+    expect(gate).toHaveTextContent("Unchanged");
 
     const approvalCall = fetchMock.mock.calls.find(([input]) =>
       String(input).endsWith("/human/approvals/grant"),

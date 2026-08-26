@@ -64,8 +64,9 @@ unchanged plan digest are still insufficient after the world changes.
 
 The server-generated briefing displays the exact world/plan fingerprint, SHA-256 plan
 digest, accepted rehearsal artifact, approval artifact, assignments, and verified
-assumptions. It remains explicitly labeled as a planning and rehearsal aid with no
-dispatch or equipment actuation.
+assumptions. Every structured assignment retains its stable task ID so the interface
+cannot attach a safety label by array position. The briefing remains explicitly labeled
+as a planning and rehearsal aid with no dispatch or equipment actuation.
 
 ## Inspect collaboration and compensation
 

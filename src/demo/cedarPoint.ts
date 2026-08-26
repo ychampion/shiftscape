@@ -3,6 +3,7 @@ import { deepFreeze } from "../domain/immutability.js";
 import { PlanSnapshotSchema, WorldSnapshotSchema } from "../domain/schemas.js";
 import type {
   Actor,
+  AuthorityPolicy,
   PlanSnapshot,
   RehearsalPolicy,
   WorldEvent,
@@ -27,6 +28,18 @@ export const cedarPointPlanningAgent = {
   name: "Shift Planner Agent",
   kind: "agent" as const,
 };
+
+export const cedarPointSystemActor = {
+  id: "system-cedar-point-fixture",
+  name: "Cedar Point condition feed",
+  kind: "system" as const,
+};
+
+export const cedarPointAuthorityPolicy: AuthorityPolicy = deepFreeze({
+  id: "cedar-point-room-authority",
+  version: 1,
+  actors: [cedarPointPlanningAgent, cedarPointSupervisor, cedarPointSystemActor],
+});
 
 export const cedarPointRehearsalPolicy: RehearsalPolicy = deepFreeze({
   id: "cedar-point-baseline-policy",
@@ -179,7 +192,7 @@ export const cedarPointInitialPlan: PlanSnapshot = deepFreeze(
     tasks: [
       {
         id: "stage-dock-2",
-        title: "Stage first outbound wave at Dock 2",
+        title: "Stage outbound wave 1",
         startAt: "2026-09-15T22:20:00-04:00",
         endAt: "2026-09-15T23:00:00-04:00",
         zoneId: "dock-2",
@@ -191,7 +204,7 @@ export const cedarPointInitialPlan: PlanSnapshot = deepFreeze(
       },
       {
         id: "stage-dock-3",
-        title: "Stage second outbound wave at Dock 3",
+        title: "Stage outbound wave 2",
         startAt: "2026-09-15T22:40:00-04:00",
         endAt: "2026-09-15T23:20:00-04:00",
         zoneId: "dock-3",
@@ -239,7 +252,7 @@ export const cedarPointInitialPlan: PlanSnapshot = deepFreeze(
       },
       {
         id: "dispatch-dock-2",
-        title: "Dispatch 16 pallets from Dock 2",
+        title: "Dispatch outbound wave 1",
         startAt: "2026-09-16T01:05:00-04:00",
         endAt: "2026-09-16T01:30:00-04:00",
         zoneId: "dock-2",
@@ -253,7 +266,7 @@ export const cedarPointInitialPlan: PlanSnapshot = deepFreeze(
       },
       {
         id: "dispatch-dock-3",
-        title: "Dispatch 16 pallets from Dock 3",
+        title: "Dispatch outbound wave 2",
         startAt: "2026-09-16T01:05:00-04:00",
         endAt: "2026-09-16T01:30:00-04:00",
         zoneId: "dock-3",
@@ -267,7 +280,7 @@ export const cedarPointInitialPlan: PlanSnapshot = deepFreeze(
       },
       {
         id: "dispatch-dock-5",
-        title: "Dispatch final 16 pallets from Dock 5",
+        title: "Dispatch outbound wave 3",
         startAt: "2026-09-16T01:30:00-04:00",
         endAt: "2026-09-16T01:55:00-04:00",
         zoneId: "dock-5",
@@ -325,6 +338,7 @@ export function createCedarPointDemoEngine(): ShiftEngine {
   const created = ShiftEngine.create({
     world: cedarPointWorld,
     plan: cedarPointInitialPlan,
+    authorityPolicy: cedarPointAuthorityPolicy,
     rehearsalPolicy: cedarPointRehearsalPolicy,
     actor: cedarPointPlanningAgent,
     occurredAt: "2026-09-15T21:45:00-04:00",
@@ -343,7 +357,6 @@ export function reconcileCedarPointPlan(engine: ShiftEngine, actor: Actor, occur
       if (task.id === "stage-dock-3") {
         return {
           ...task,
-          title: "Stage second outbound wave at Dock 5 overflow lane",
           zoneId: "dock-5",
           assetIds: ["forklift-9"],
         };
@@ -351,7 +364,6 @@ export function reconcileCedarPointPlan(engine: ShiftEngine, actor: Actor, occur
       if (task.id === "dispatch-dock-3") {
         return {
           ...task,
-          title: "Dispatch rerouted 16 pallets from Dock 5 overflow lane",
           zoneId: "dock-5",
         };
       }

@@ -573,8 +573,19 @@ main {
 
 .workspace-grid {
   display: grid;
+  grid-template-areas:
+    "controls"
+    "plan";
   gap: 1rem;
   margin-top: 1rem;
+}
+
+.plan-panel {
+  grid-area: plan;
+}
+
+.control-rail {
+  grid-area: controls;
 }
 
 .panel,
@@ -661,7 +672,7 @@ main {
   list-style: none;
 }
 
-.task-list li {
+.task-list > li {
   display: grid;
   grid-template-columns: 4.25rem minmax(0, 1fr);
   gap: 0.8rem;
@@ -672,7 +683,7 @@ main {
 .task-list time {
   color: var(--slate);
   font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
-  font-size: 0.77rem;
+  font-size: 0.875rem;
   font-weight: 850;
 }
 
@@ -687,8 +698,89 @@ main {
 .task-list p {
   margin-bottom: 0;
   color: var(--muted);
-  font-size: 0.78rem;
+  font-size: 0.875rem;
   overflow-wrap: anywhere;
+}
+
+.task-safeguards {
+  padding: 0.65rem;
+  margin-top: 0.55rem;
+  border-left: 0.2rem solid var(--oxide-dark);
+  background: var(--oxide-pale);
+}
+
+.task-list .task-safeguards__summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.6rem;
+  color: var(--ink-deep);
+}
+
+.task-safeguards__summary strong {
+  color: var(--oxide-dark);
+}
+
+.task-list .task-safeguards__status {
+  margin-top: 0.35rem;
+  color: var(--spruce-dark);
+  font-weight: 800;
+}
+
+.task-list .task-safeguards__status--unmet {
+  color: var(--oxide-dark);
+}
+
+.task-list .task-safeguards__requirements {
+  padding-left: 1.15rem;
+  margin-top: 0.35rem;
+  margin-bottom: 0;
+  color: var(--slate);
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+
+.task-safeguards__requirements li + li {
+  margin-top: 0.18rem;
+}
+
+.task-contract {
+  margin-top: 0.4rem;
+  color: var(--slate);
+  font-size: 0.875rem;
+}
+
+.task-contract summary {
+  display: flex;
+  min-height: 2.75rem;
+  width: fit-content;
+  align-items: center;
+  cursor: pointer;
+  font-weight: 800;
+}
+
+.task-contract p {
+  padding-top: 0.2rem;
+  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+
+.task-contract__satisfied {
+  padding-top: 0.6rem;
+  color: var(--slate);
+  font-size: 0.875rem;
+}
+
+.task-contract__satisfied ul {
+  padding-left: 1.15rem;
+  margin: 0.35rem 0 0;
+}
+
+.task-contract__satisfied li + li {
+  margin-top: 0.18rem;
+}
+
+.task-contract--draft {
+  margin-top: 0.55rem;
+  color: var(--slate);
 }
 
 .control-rail {
@@ -722,6 +814,53 @@ main {
   margin-bottom: 0.7rem;
   color: var(--muted);
   font-size: 0.86rem;
+}
+
+.control-step .actor-context {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-bottom: 0.55rem;
+  color: var(--ink-deep);
+  font-size: 0.875rem;
+  font-weight: 750;
+}
+
+.actor-action-groups {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.actor-action-group {
+  padding: 0.65rem;
+  border: 1px solid var(--rule);
+  background: var(--paper);
+}
+
+.actor-badge {
+  display: inline-flex;
+  min-height: 1.75rem;
+  align-items: center;
+  padding: 0.18rem 0.42rem;
+  border: 1px solid currentColor;
+  font-size: 0.75rem;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  line-height: 1;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.actor-badge--room {
+  color: var(--slate);
+}
+
+.actor-badge--human {
+  color: var(--spruce-dark);
+}
+
+.actor-badge--agent {
+  color: var(--oxide-dark);
 }
 
 .control-step label {
@@ -1102,6 +1241,12 @@ main {
   color: var(--muted);
 }
 
+.briefing-fingerprint {
+  margin-top: 0.75rem;
+  color: var(--spruce-dark) !important;
+  font-weight: 850;
+}
+
 .approval-banner {
   display: inline-block;
   margin-bottom: 0.55rem;
@@ -1114,8 +1259,8 @@ main {
 
 .approval-proof {
   display: grid;
-  margin: 1rem 0;
-  border: 1px solid var(--rule);
+  margin: 0;
+  border-top: 1px solid var(--rule);
 }
 
 .approval-proof div {
@@ -1130,6 +1275,22 @@ main {
 
 .approval-proof dd {
   overflow-wrap: anywhere;
+}
+
+.audit-proof {
+  margin-top: 1rem;
+  border: 1px solid var(--rule);
+  background: var(--paper);
+}
+
+.audit-proof > summary {
+  display: flex;
+  min-height: 2.75rem;
+  align-items: center;
+  padding: 0.7rem;
+  cursor: pointer;
+  color: var(--spruce-dark);
+  font-weight: 900;
 }
 
 .briefing-section {
@@ -1148,6 +1309,21 @@ main {
 
 .briefing-section li + li {
   margin-top: 0.45rem;
+}
+
+.briefing-assignments li {
+  padding-bottom: 0.65rem;
+}
+
+.assignment-protection {
+  display: block;
+  width: fit-content;
+  margin-top: 0.35rem;
+  padding: 0.22rem 0.42rem;
+  border: 1px solid var(--oxide-dark);
+  color: var(--oxide-dark);
+  font-size: 0.875rem;
+  font-weight: 850;
 }
 
 .activity-layout {
@@ -1342,10 +1518,13 @@ footer {
     border-left: 1px solid var(--rule-soft);
   }
 
-  .gate-proof,
   .approval-proof,
   .drift-comparison dl {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .gate-proof {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
   .gate-proof div + div {
@@ -1381,6 +1560,7 @@ footer {
   }
 
   .workspace-grid {
+    grid-template-areas: "plan controls";
     grid-template-columns: minmax(0, 1.45fr) minmax(21rem, 0.75fr);
   }
 
@@ -1409,19 +1589,6 @@ footer {
 }
 
 @media (max-width: 31rem) {
-  .header-actions .button {
-    width: 2.75rem;
-    overflow: hidden;
-    padding: 0;
-    color: transparent;
-  }
-
-  .header-actions .button::before {
-    color: var(--muted);
-    content: "↺";
-    font-size: 1.15rem;
-  }
-
   .panel-heading,
   .artifact__header,
   .activity-item__heading {
@@ -1437,7 +1604,7 @@ footer {
     text-align: left;
   }
 
-  .task-list li {
+  .task-list > li {
     grid-template-columns: 3.65rem minmax(0, 1fr);
   }
 

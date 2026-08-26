@@ -258,11 +258,27 @@ export interface ShiftReversibleChange {
   readonly label: string;
 }
 
+export type ShiftLifecycleSubject =
+  | {
+      readonly kind: "assumption_evidence";
+      readonly assumption_id: string;
+      readonly evidence_id: string;
+    }
+  | {
+      readonly kind: "assumption_verification";
+      readonly assumption_id: string;
+    }
+  | {
+      readonly kind: "checkpoint_completion";
+      readonly checkpoint_id: string;
+    };
+
 export interface ShiftLatestReversibleChange {
   readonly activity_id: string;
   readonly label: string;
   readonly from_revision: number;
   readonly to_revision: number;
+  readonly agent_undo_allowed: boolean;
 }
 
 export interface ShiftUndoResult {
@@ -300,6 +316,7 @@ export interface ShiftActivityEntry {
   readonly rehearsal_artifact_id?: string;
   readonly reversible_change?: ShiftReversibleChange;
   readonly compensates_activity_id?: string;
+  readonly lifecycle_subject?: ShiftLifecycleSubject;
 }
 
 export interface ShiftPlanAssessment {
@@ -311,6 +328,42 @@ export interface ShiftPlanAssessment {
   readonly rehearsal_failure_reason?: "missing" | "rejected";
   readonly rehearsal?: RehearsalArtifact;
   readonly approval?: ShiftApprovalArtifact;
+}
+
+export interface ShiftProtectedTaskObligation {
+  readonly task_id: string;
+  readonly baseline_title: string;
+  readonly reasons: readonly ("safety" | "demand" | "dependency")[];
+  readonly minimum_duration_minutes: number;
+  readonly minimum_quantity?: number;
+  readonly allowed_zone_ids: readonly string[];
+  readonly colocated_with_task_ids: readonly string[];
+  readonly required_asset_kinds: readonly string[];
+  readonly required_skills: readonly string[];
+  readonly required_checkpoint_ids: readonly string[];
+  readonly depends_on_task_ids: readonly string[];
+  readonly requires_zone: boolean;
+  readonly requires_assignee: boolean;
+}
+
+export interface ShiftBriefingAssignment {
+  readonly task_id: string;
+  readonly text: string;
+}
+
+export interface ShiftApprovedBriefing {
+  readonly title: string;
+  readonly fingerprint: {
+    readonly world_revision: number;
+    readonly plan_revision: number;
+    readonly plan_digest: string;
+  };
+  readonly shift_window: string;
+  readonly objective: string;
+  readonly assignments: readonly ShiftBriefingAssignment[];
+  readonly verified_assumptions: readonly string[];
+  readonly approval: string;
+  readonly rendered_text: string;
 }
 
 export interface RoomContextHead {
@@ -332,6 +385,7 @@ export interface RoomContext {
   readonly world?: ShiftWorldRevision;
   readonly world_unchanged?: true;
   readonly plan?: ShiftPlanRevision;
+  readonly protected_task_obligations?: readonly ShiftProtectedTaskObligation[];
   readonly assumptions?: readonly ShiftAssumption[];
   readonly latest_reversible_change?: ShiftLatestReversibleChange;
   readonly latest_rehearsal_artifact?: RehearsalArtifact;

@@ -103,13 +103,11 @@ export function reconcileDockClosure(context: RoomContext): ProposeShiftPlanInpu
   let plan = mapPlanProposal(context.plan.snapshot);
   plan = replaceTask(plan, "stage-dock-3", (task) => ({
     ...task,
-    title: "Stage second outbound wave at Dock 5 overflow lane",
     zone_id: "dock-5",
     asset_ids: ["forklift-9"],
   }));
   plan = replaceTask(plan, "dispatch-dock-3", (task) => ({
     ...task,
-    title: "Dispatch rerouted 16 pallets from Dock 5 overflow lane",
     zone_id: "dock-5",
   }));
 

@@ -49,6 +49,7 @@ interface BrowserRoomContext {
     readonly activity_id: string;
     readonly from_revision: number;
     readonly to_revision: number;
+    readonly agent_undo_allowed: boolean;
   };
   readonly activity: readonly { readonly type: string }[];
 }
@@ -194,10 +195,42 @@ async function openRoom(page: Page, room: string): Promise<void> {
   await expect(page.getByRole("status").filter({ hasText: "Realtime" })).toBeVisible();
 }
 
+async function expectResponsiveFrame(page: Page, width: number, height = 900): Promise<void> {
+  await page.setViewportSize({ width, height });
+  const reset = page.getByRole("button", { name: "Reset scenario" });
+  await expect(reset).toBeVisible();
+  await expect(reset).toHaveText("Reset");
+  const target = await reset.boundingBox();
+  expect(target).not.toBeNull();
+  expect(target?.width ?? 0).toBeGreaterThanOrEqual(44);
+  expect(target?.height ?? 0).toBeGreaterThanOrEqual(44);
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+    ),
+  ).toBe(true);
+  const controlsHeading = page.getByRole("heading", { name: "Decision controls" });
+  if (width < 1088 && (await controlsHeading.count()) > 0) {
+    const controls = await controlsHeading.boundingBox();
+    const plan = await page.getByRole("heading", { name: /B-17 replacement/ }).boundingBox();
+    expect(controls).not.toBeNull();
+    expect(plan).not.toBeNull();
+    expect(controls?.y ?? Number.POSITIVE_INFINITY).toBeLessThan(plan?.y ?? 0);
+  }
+}
+
 test("runs the full stale approval recovery through a real Worker room", async ({ page }) => {
   const room = roomId("approval");
   await installModelContext(page);
   await openRoom(page, room);
+
+  const protectedTask = page
+    .getByRole("listitem")
+    .filter({ has: page.getByRole("heading", { name: "Replace sorter belt B-17" }) });
+  await expect(protectedTask).toContainText("Safety-critical baseline");
+  await expect(protectedTask).toContainText("maintenance-safety-brief");
+  await expect(protectedTask).toContainText("maintenance-electrical");
+  await expect(page.getByText("Audit contract for Replace sorter belt B-17")).toBeVisible();
 
   await expect
     .poll(() => page.evaluate(() => Object.keys(window.__shiftTools).sort()))
@@ -278,6 +311,9 @@ test("runs the full stale approval recovery through a real Worker room", async (
   const artifact = page.getByTestId("rehearsal-artifact");
   await expect(artifact).toContainText("Required baseline");
   await expect(page.getByText("Ready for human review")).toBeVisible();
+  const agentReviewGroup = page.getByRole("region", { name: "Agent review request" });
+  await expect(agentReviewGroup).toContainText("May request review, never approve it");
+  await expect(page.getByRole("button", { name: "Simulate agent review request" })).toBeVisible();
 
   const ready = await roomContext(page, room);
   const requestResult = await executeTool(page, "request_shift_approval", {
@@ -288,6 +324,9 @@ test("runs the full stale approval recovery through a real Worker room", async (
     note: "Browser agent requests Dana Cole's review; the tool does not approve.",
   });
   expect(requestResult).toMatchObject({ ok: true });
+  await expect(page.getByRole("region", { name: "Human review decisions" })).toContainText(
+    "Operator-only world changes and decisions",
+  );
   await expect(page.getByRole("button", { name: /close Dock 3/i })).toBeVisible();
   const requested = await roomContext(page, room);
   const approvalRequest = requested.approval_request;
@@ -311,8 +350,14 @@ test("runs the full stale approval recovery through a real Worker room", async (
   await expect(staleGate.getByRole("heading", { name: "Approval rejected" })).toBeVisible();
   await expect(staleGate.getByText("No approval was recorded.")).toBeVisible();
   await expect(staleGate).toContainText("Closed · unreachable");
-  await expect(staleGate).toContainText("Stage second outbound wave at Dock 3");
-  await expect(staleGate).toContainText("None (approval unchanged)");
+  await expect(staleGate).toContainText("Stage outbound wave 2");
+  await expect(staleGate).toContainText("Approval artifact");
+  await expect(staleGate).toContainText("None");
+  await expect(staleGate).toContainText("Decision state");
+  await expect(staleGate).toContainText("Unchanged");
+  await expect(
+    page.getByText("Requires a reachable operating zone — unmet: Dock 3 is closed"),
+  ).toHaveCount(2);
   await expect(page.locator("[aria-live='polite']")).toHaveText(
     "Approval rejected. No approval was recorded.",
   );
@@ -323,6 +368,13 @@ test("runs the full stale approval recovery through a real Worker room", async (
   expect(afterRejectedApproval.approval).toBeUndefined();
   expect(afterRejectedApproval.activity).toHaveLength(afterClosure.activity.length);
   await page.screenshot({ path: "test-results/stale-approval-gate.png", fullPage: true });
+  await expectResponsiveFrame(page, 375, 812);
+  const safeguardTextSize = await protectedTask
+    .locator(".task-safeguards__status")
+    .evaluate((node) => Number.parseFloat(getComputedStyle(node).fontSize));
+  expect(safeguardTextSize).toBeGreaterThanOrEqual(14);
+  await page.screenshot({ path: "test-results/stale-approval-gate-mobile.png", fullPage: true });
+  await expectResponsiveFrame(page, 1280);
 
   const stageDock3 = afterRejectedApproval.plan?.snapshot.tasks.find(
     (task) => task.id === "stage-dock-3",
@@ -340,7 +392,6 @@ test("runs the full stale approval recovery through a real Worker room", async (
       {
         kind: "upsert_task",
         task: taskInput(stageDock3, {
-          title: "Stage second outbound wave at Dock 5 overflow lane",
           zone_id: "dock-5",
           asset_ids: ["forklift-9"],
         }),
@@ -348,7 +399,6 @@ test("runs the full stale approval recovery through a real Worker room", async (
       {
         kind: "upsert_task",
         task: taskInput(dispatchDock3, {
-          title: "Dispatch rerouted 16 pallets from Dock 5 overflow lane",
           zone_id: "dock-5",
         }),
       },
@@ -358,7 +408,7 @@ test("runs the full stale approval recovery through a real Worker room", async (
     ok: true,
     context: { world_revision: 2, plan_revision: 5, assessment: { status: "rehearsal_required" } },
   });
-  await expect(page.getByText("Stage second outbound wave at Dock 5 overflow lane")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Stage outbound wave 2" })).toBeVisible();
 
   const reconciled = await roomContext(page, room);
   const reconciledBaseline = await executeTool(page, "run_shift_simulation", {
@@ -400,10 +450,14 @@ test("runs the full stale approval recovery through a real Worker room", async (
   await expect(
     page.getByRole("heading", { name: /B-17 replacement and 48-pallet outbound plan/ }),
   ).toBeVisible();
-  await expect(page.getByText(/Approved by Dana Cole/)).toBeVisible();
-  await expect(page.getByText(/Dock 5 overflow lane/).first()).toBeVisible();
+  await expect(page.locator(".briefing-fingerprint")).toContainText("Approved by Dana Cole");
+  await expect(page.getByText(/Dock 5/).first()).toBeVisible();
   await expect(page.getByText(/cleared for operations/i)).toHaveCount(0);
   await page.screenshot({ path: "test-results/approved-briefing.png", fullPage: true });
+  await expectResponsiveFrame(page, 375, 812);
+  await expect(page.getByText(/server-protected/).first()).toBeVisible();
+  await expect(page.getByText(/Audit proof · W2 \/ P5/)).toBeVisible();
+  await page.screenshot({ path: "test-results/approved-briefing-mobile.png", fullPage: true });
 
   const approved = await roomContext(page, room);
   const briefingResult = await executeTool(page, "read_approved_briefing", {
@@ -420,6 +474,12 @@ test("runs the full stale approval recovery through a real Worker room", async (
         plan_digest: approved.plan_digest,
       },
       approval: expect.stringContaining("Approved by Dana Cole"),
+      assignments: expect.arrayContaining([
+        expect.objectContaining({
+          task_id: "lockout-b17",
+          text: expect.stringContaining("Lock out and isolate sorter belt B-17"),
+        }),
+      ]),
     },
   });
   expect(approved.assessment.status).toBe("approved");
@@ -428,7 +488,7 @@ test("runs the full stale approval recovery through a real Worker room", async (
   expect(approved.approval).toBeDefined();
 });
 
-test("refreshes a second tab, remains usable at 375px, and has no serious axe findings", async ({
+test("refreshes a second tab, stays responsive across target widths, and has no serious axe findings", async ({
   context,
 }) => {
   const room = roomId("realtime");
@@ -441,12 +501,10 @@ test("refreshes a second tab, remains usable at 375px, and has no serious axe fi
   await expect(second.getByText("P2", { exact: true })).toBeVisible();
   await expect(second.getByText(/resolved with Forklift 9/)).toBeVisible();
 
+  for (const width of [375, 414, 768, 1024, 1440]) {
+    await expectResponsiveFrame(second, width, 812);
+  }
   await second.setViewportSize({ width: 375, height: 812 });
-  expect(
-    await second.evaluate(
-      () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
-    ),
-  ).toBe(true);
 
   await second.evaluate(() => {
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
@@ -467,7 +525,7 @@ test("refreshes a second tab, remains usable at 375px, and has no serious axe fi
   await expect(second.getByRole("status").filter({ hasText: "Realtime" })).toBeVisible();
 });
 
-test("undoes the latest human plan change through WebMCP as a compensating revision", async ({
+test("undoes the latest agent-authored draft through WebMCP as a compensating revision", async ({
   page,
 }) => {
   const room = roomId("undo");
@@ -477,11 +535,27 @@ test("undoes the latest human plan change through WebMCP as a compensating revis
     .poll(() => page.evaluate(() => Boolean(window.__shiftTools.undo_last_plan_change)))
     .toBe(true);
 
-  await page.getByRole("button", { name: "Dana Cole: assign Forklift 9" }).click();
+  const initial = await roomContext(page, room);
+  const stagingTask = initial.plan?.snapshot.tasks.find((task) => task.id === "stage-dock-3");
+  if (!stagingTask) throw new Error("Expected the Dock 3 staging task");
+  const revised = await executeTool(page, "revise_shift_plan", {
+    operation_id: operationId("undoable-agent-revision"),
+    expected_world_revision: initial.world_revision,
+    expected_plan_revision: initial.plan_revision,
+    reason: "Move the overlapping staging booking to Forklift 9.",
+    changes: [
+      {
+        kind: "upsert_task",
+        task: taskInput(stagingTask, { asset_ids: ["forklift-9"] }),
+      },
+    ],
+  });
+  expect(revised).toMatchObject({ ok: true, context: { plan_revision: 2 } });
   await expect(page.getByText("P2", { exact: true })).toBeVisible();
   const changed = await roomContext(page, room);
   const reversible = changed.latest_reversible_change;
   if (!reversible) throw new Error("Expected a reversible plan change");
+  expect(reversible.agent_undo_allowed).toBe(true);
   const undone = await executeTool(page, "undo_last_plan_change", {
     operation_id: operationId("undo-plan"),
     expected_world_revision: changed.world_revision,

@@ -1,10 +1,12 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 
 import type { PlanAssessment as DomainPlanAssessment } from "../domain/engine";
+import type { ProtectedTaskObligation as DomainProtectedTaskObligation } from "../domain/protected-obligations";
 import type {
   ActivityEntry as DomainActivityEntry,
   ApprovalArtifact as DomainApprovalArtifact,
   ApprovalRequest as DomainApprovalRequest,
+  Briefing as DomainBriefing,
   Conflict as DomainConflict,
   ConflictCode as DomainConflictCode,
   PlanRevision as DomainPlanRevision,
@@ -26,10 +28,12 @@ import {
   type ShiftActivityType,
   type ShiftApprovalArtifact,
   type ShiftApprovalRequest,
+  type ShiftApprovedBriefing,
   type ShiftConflict,
   type ShiftConflictCode,
   type ShiftPlanAssessment,
   type ShiftPlanRevision,
+  type ShiftProtectedTaskObligation,
   type ShiftWorldRevision,
 } from "./contracts";
 
@@ -89,6 +93,10 @@ describe("Shift API response contracts", () => {
       SnakeCaseProjection<DomainApprovalArtifact>
     >();
     expectTypeOf<ShiftPlanAssessment>().toMatchTypeOf<SnakeCaseProjection<DomainPlanAssessment>>();
+    expectTypeOf<ShiftProtectedTaskObligation>().toMatchTypeOf<
+      SnakeCaseProjection<DomainProtectedTaskObligation>
+    >();
+    expectTypeOf<ShiftApprovedBriefing>().toMatchTypeOf<SnakeCaseProjection<DomainBriefing>>();
     expectTypeOf<ShiftConflictCode>().toEqualTypeOf<DomainConflictCode>();
     expectTypeOf<ShiftActivityType>().toEqualTypeOf<DomainActivityEntry["type"]>();
   });

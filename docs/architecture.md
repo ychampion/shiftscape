@@ -86,15 +86,31 @@ Caller-defined what-if scenarios are persisted for analysis but are never
 baseline-eligible and cannot unlock approval.
 
 The Cedar Point fixture also owns a protected obligation policy. Agent-authored proposals
-must retain the critical replacement-kit assumption, safety checkpoint, and required
-maintenance-task safeguards; these are authorization inputs, not optional plan decoration.
+must retain the critical replacement-kit assumption, safety checkpoint, exact baseline
+operation labels, safety and demand roots, their transitive prerequisites, baseline minimum
+durations and quantities, approved fulfillment zones, linked same-zone handoffs, and
+required capability semantics. The Worker projects these authoritative obligations into
+room context so the UI never infers protection from agent-authored task fields. These are
+authorization inputs, not optional plan decoration.
+
+Plan content and lifecycle authority are separate. Full-plan draft commands may change
+planning structure, but they cannot attach assumption evidence, manufacture human
+verification, complete checkpoints, erase provenance already recorded, or reuse that
+provenance after changing the verified text or completed checkpoint label. Dedicated
+commands append those transitions, and state hydration checks every adjacent plan revision
+against its exact reversible activity, structured assumption/checkpoint subject,
+server-authorized actor, and timestamp before the room can persist it. The Worker's static
+authority policy is also compared with the persisted version during hydration.
 
 ## Operator authority
 
 Agents may read context, draft and revise plans, run rehearsals, inspect conflicts, attach
-evidence, undo a named reversible change, and request approval. The WebMCP surface exposes
-no assumption-verification or approval-granting tool. The operator review surface shows
-the exact revisions, gates, and fingerprint before the Worker records approval.
+evidence, undo their named latest eligible draft, and request approval. Agent undo cannot
+cross a later evidence, human-verification, checkpoint, operator-change, or compensation
+boundary. System actors cannot undo; broad compensation is human-only. The WebMCP surface
+exposes no assumption-verification or approval-granting tool.
+The operator review surface shows the exact revisions, gates, and fingerprint before the
+Worker records approval.
 
 Same-origin operator endpoints are intentionally separate from agent-facing endpoints.
 Because there is no login system yet, anyone with the capability-room URL can operate

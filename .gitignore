@@ -18,9 +18,8 @@ test-results/
 .env.*
 !.env.example
 
-# Local tooling and hackathon workflow state
+# Local tooling state
 .omx/
-.devpost-hackathon-state.json
 .private/
 
 # Editors and operating systems

@@ -34,8 +34,9 @@ explicit throughout the decision.
 
 Shiftscape registers nine domain-specific tools through `document.modelContext`. Agents
 can read context, propose or revise a plan, inspect conflicts, run bounded simulations,
-attach evidence, compensate the room's latest named reversible plan change, request human
-review, and read a current approved briefing.
+attach evidence, compensate the latest eligible agent-authored draft, request human review,
+and read a current approved briefing. Agent undo cannot cross evidence, verification,
+checkpoint, or operator-change boundaries.
 
 There is deliberately no agent-callable approval tool. Verification and approval are
 operator controls, while the Worker rechecks the same revision, digest, conflict, and
@@ -100,13 +101,22 @@ available when `document.modelContext` is absent.
 - Demo data is synthetic and contains no private workforce information.
 - Capability rooms are not user accounts and do not prove human identity.
 - Agent-facing tools cannot verify assumptions or grant approval.
-- Server-owned Cedar Point obligations cannot be removed or demoted by a proposed plan.
+- Server-owned safety and demand operations, plus their prerequisite closure, cannot be
+  removed, relabeled, shortened below baseline work, stripped of required capabilities,
+  reduced below baseline demand quantity, moved outside approved fulfillment zones, or
+  split from a linked same-zone handoff by a proposed plan.
+- Full-plan drafts cannot forge evidence, human verification, or checkpoint completion;
+  persisted lifecycle changes must match their dedicated activity, exact resource subject,
+  and server-authorized actor provenance, and verified meaning cannot be relabeled while
+  retaining old evidence.
 - Every mutation uses exact world and plan revision preconditions.
 - A server-defined passing baseline rehearsal is required before review and approval.
-- Undo appends a compensating plan revision; it never rewrites history.
+- Agent undo is limited to the named latest eligible agent-authored draft. Operator undo
+  appends a compensating revision; neither path rewrites history.
 - Arbitrary what-if simulations remain useful but cannot authorize approval.
 
-Please report security issues privately as described in [SECURITY.md](SECURITY.md).
+Do not post suspected vulnerabilities in public issues. The repository's current reporting
+status and publication gate are documented in [SECURITY.md](SECURITY.md).
 
 ## Development
 

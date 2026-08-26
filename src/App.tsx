@@ -5,10 +5,12 @@ import { isShiftApiFailure, isShiftApiResponse } from "./api/contracts";
 import type {
   RoomContext,
   ShiftActivityEntry,
+  ShiftApprovedBriefing,
   ShiftApiFailure,
   ShiftApprovalRequest,
   ShiftConflict,
   ShiftPlanTask,
+  ShiftProtectedTaskObligation,
 } from "./api/contracts";
 import { HumanShiftApiClient, ShiftApiClient } from "./api/shift-api-client";
 import {
@@ -25,21 +27,6 @@ import { registerShiftTools, SHIFT_TOOL_NAMES } from "./webmcp/register-shift-to
 type WorkspaceView = "rehearsal" | "briefing" | "activity";
 type ConnectionState = "connecting" | "reconnecting" | "realtime" | "offline";
 type WebMcpState = "unsupported" | "registering" | "ready" | "failed";
-
-interface BriefingPayload {
-  readonly title: string;
-  readonly fingerprint: {
-    readonly world_revision: number;
-    readonly plan_revision: number;
-    readonly plan_digest: string;
-  };
-  readonly shift_window: string;
-  readonly objective: string;
-  readonly assignments: readonly string[];
-  readonly verified_assumptions: readonly string[];
-  readonly approval: string;
-  readonly rendered_text: string;
-}
 
 interface StaleReviewIntent {
   readonly request_id: string;
@@ -74,7 +61,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && !Array.isArray(value) && typeof value === "object";
 }
 
-function parseBriefing(value: unknown): BriefingPayload | undefined {
+function parseBriefing(value: unknown): ShiftApprovedBriefing | undefined {
   if (!isRecord(value) || value.ok !== true || !isRecord(value.result)) return undefined;
   const result = value.result;
   if (
@@ -83,7 +70,9 @@ function parseBriefing(value: unknown): BriefingPayload | undefined {
     typeof result.shift_window !== "string" ||
     typeof result.objective !== "string" ||
     !Array.isArray(result.assignments) ||
-    !result.assignments.every((item) => typeof item === "string") ||
+    !result.assignments.every(
+      (item) => isRecord(item) && typeof item.task_id === "string" && typeof item.text === "string",
+    ) ||
     !Array.isArray(result.verified_assumptions) ||
     !result.verified_assumptions.every((item) => typeof item === "string") ||
     typeof result.approval !== "string" ||
@@ -94,7 +83,7 @@ function parseBriefing(value: unknown): BriefingPayload | undefined {
   ) {
     return undefined;
   }
-  return result as unknown as BriefingPayload;
+  return result as unknown as ShiftApprovedBriefing;
 }
 
 function noteField(note: string): { readonly note?: string } {
@@ -124,6 +113,17 @@ function humanSupervisorName(context: RoomContext): string {
     (checkpoint) => checkpoint.status === "completed",
   )?.completed_by.name;
   return context.approval?.approved_by.name ?? verifiedBy ?? completedBy ?? "Human supervisor";
+}
+
+function humanizeIdentifier(value: string): string {
+  const words = value.replace(/[-_]+/g, " ");
+  return `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
+}
+
+function obligationLabel(obligation: ShiftProtectedTaskObligation): string {
+  if (obligation.reasons.includes("safety")) return "Safety-critical baseline";
+  if (obligation.reasons.includes("demand")) return "Demand commitment";
+  return "Required prerequisite";
 }
 
 function StatusBadge({ context }: { readonly context: RoomContext }) {
@@ -223,8 +223,9 @@ function Header({
           className="button button--quiet button--compact"
           onClick={reset}
           disabled={pending !== null}
+          aria-label="Reset scenario"
         >
-          Reset scenario
+          Reset
         </button>
       </div>
     </header>
@@ -384,8 +385,12 @@ function StaleApprovalGate({
           <dd>{error.error.code}</dd>
         </div>
         <div>
-          <dt>Approval-state write</dt>
-          <dd>{context.approval ? context.approval.id : "None (approval unchanged)"}</dd>
+          <dt>Approval artifact</dt>
+          <dd>{context.approval?.id ?? "None"}</dd>
+        </div>
+        <div>
+          <dt>Decision state</dt>
+          <dd>Unchanged</dd>
         </div>
       </dl>
       <ActionButton action={onReconcile} pending={pending} tone="danger">
@@ -398,33 +403,217 @@ function StaleApprovalGate({
 function TaskList({ context }: { readonly context: RoomContext }) {
   const tasks = context.plan?.snapshot.tasks ?? [];
   const people = new Map(
-    context.world?.snapshot.shift.people.map((person) => [person.id, person.name]) ?? [],
+    context.world?.snapshot.shift.people.map((person) => [person.id, person]) ?? [],
   );
   const assets = new Map(
-    context.world?.snapshot.shift.assets.map((asset) => [asset.id, asset.name]) ?? [],
+    context.world?.snapshot.shift.assets.map((asset) => [asset.id, asset]) ?? [],
   );
-  const zones = new Map(
-    context.world?.snapshot.shift.zones.map((zone) => [zone.id, zone.name]) ?? [],
+  const zones = new Map(context.world?.snapshot.shift.zones.map((zone) => [zone.id, zone]) ?? []);
+  const taskTitles = new Map(tasks.map((task) => [task.id, task.title]));
+  const checkpointLabels = new Map(
+    context.plan?.snapshot.checkpoints.map((checkpoint) => [checkpoint.id, checkpoint.label]) ?? [],
+  );
+  const obligations = new Map(
+    context.protected_task_obligations?.map((obligation) => [obligation.task_id, obligation]) ?? [],
   );
   const timeZone = context.world?.snapshot.shift.timezone;
 
   return (
     <ol className="task-list">
-      {tasks.map((task: ShiftPlanTask) => (
-        <li key={task.id}>
-          <time>{formatClockTime(task.start_at, timeZone)}</time>
-          <div>
-            <h3>{task.title}</h3>
-            <p>
-              {task.assignee_ids.map((id) => people.get(id) ?? id).join(", ") || "Unassigned"}
-              {" · "}
-              {task.asset_ids.map((id) => assets.get(id) ?? id).join(", ") || "No asset"}
-              {" · "}
-              {task.zone_id ? (zones.get(task.zone_id) ?? task.zone_id) : "No zone"}
-            </p>
-          </div>
-        </li>
-      ))}
+      {tasks.map((task: ShiftPlanTask) => {
+        const durationMinutes = Math.round(
+          (Date.parse(task.end_at) - Date.parse(task.start_at)) / 60_000,
+        );
+        const obligation = obligations.get(task.id);
+        const assignedPeople = task.assignee_ids.flatMap((id) => {
+          const person = people.get(id);
+          return person ? [person] : [];
+        });
+        const assignedAssets = task.asset_ids.flatMap((id) => {
+          const asset = assets.get(id);
+          return asset ? [asset] : [];
+        });
+        const zone = task.zone_id ? zones.get(task.zone_id) : undefined;
+        const allowedZoneNames =
+          obligation?.allowed_zone_ids.map((id) => zones.get(id)?.name ?? humanizeIdentifier(id)) ??
+          [];
+        const zoneAllowed =
+          !task.zone_id ||
+          (obligation?.allowed_zone_ids.length ?? 0) === 0 ||
+          obligation?.allowed_zone_ids.includes(task.zone_id);
+        const missingOperatorSkills =
+          obligation?.required_skills.filter(
+            (skill) => !assignedPeople.some((person) => person.skills.includes(skill)),
+          ) ?? [];
+        const requiredAssetCounts = new Map<string, number>();
+        const assignedAssetCounts = new Map<string, number>();
+        for (const kind of obligation?.required_asset_kinds ?? []) {
+          requiredAssetCounts.set(kind, (requiredAssetCounts.get(kind) ?? 0) + 1);
+        }
+        for (const asset of assignedAssets) {
+          assignedAssetCounts.set(asset.kind, (assignedAssetCounts.get(asset.kind) ?? 0) + 1);
+        }
+        const missingAssetKinds = [...requiredAssetCounts].filter(
+          ([kind, count]) => (assignedAssetCounts.get(kind) ?? 0) < count,
+        );
+        const requirementSummary = obligation
+          ? [
+              `Requires at least ${obligation.minimum_duration_minutes} min — ${durationMinutes >= obligation.minimum_duration_minutes ? "met" : "unmet"}: ${durationMinutes} min scheduled`,
+              ...(obligation.minimum_quantity === undefined
+                ? []
+                : [
+                    `Requires at least ${obligation.minimum_quantity} demand units — ${(task.quantity ?? 0) >= obligation.minimum_quantity ? "met" : "unmet"}: ${task.quantity ?? 0} assigned`,
+                  ]),
+              ...(obligation.requires_assignee
+                ? [
+                    assignedPeople.length > 0 && missingOperatorSkills.length === 0
+                      ? `Requires a qualified operator — met: ${assignedPeople.map((person) => person.name).join(", ")}`
+                      : `Requires a qualified operator — unmet${missingOperatorSkills.length > 0 ? `: missing ${missingOperatorSkills.map(humanizeIdentifier).join(", ")}` : ": none assigned"}`,
+                  ]
+                : []),
+              ...(obligation.requires_zone
+                ? [
+                    !zone
+                      ? "Requires a reachable operating zone — unmet: none assigned"
+                      : zone.closed
+                        ? `Requires a reachable operating zone — unmet: ${zone.name} is closed`
+                        : !zone.reachable
+                          ? `Requires a reachable operating zone — unmet: ${zone.name} is unreachable`
+                          : !zoneAllowed
+                            ? `Requires an approved operating zone — unmet: ${zone.name} is outside ${allowedZoneNames.join(", ")}`
+                            : `Requires a reachable approved operating zone — met: ${zone.name} is open and reachable`,
+                  ]
+                : []),
+              ...(obligation.colocated_with_task_ids.length === 0
+                ? []
+                : obligation.colocated_with_task_ids.map((taskId) => {
+                    const colocatedTask = tasks.find((candidate) => candidate.id === taskId);
+                    const sameZone =
+                      task.zone_id !== undefined && task.zone_id === colocatedTask?.zone_id;
+                    return `Requires same-zone handoff with ${taskTitles.get(taskId) ?? humanizeIdentifier(taskId)} — ${sameZone ? "met" : "unmet"}: ${sameZone ? zones.get(task.zone_id ?? "")?.name : "zones differ"}`;
+                  })),
+              ...(obligation.required_asset_kinds.length === 0
+                ? []
+                : [
+                    `Requires equipment ${[...requiredAssetCounts]
+                      .map(
+                        ([kind, count]) =>
+                          `${humanizeIdentifier(kind)}${count > 1 ? ` ×${count}` : ""}`,
+                      )
+                      .join(
+                        ", ",
+                      )} — ${missingAssetKinds.length === 0 ? "met" : "unmet"}: ${assignedAssets.map((asset) => asset.name).join(", ") || "none assigned"}`,
+                  ]),
+              ...(obligation.required_skills.length === 0
+                ? []
+                : [
+                    `Requires task skills ${obligation.required_skills.map(humanizeIdentifier).join(", ")} — ${obligation.required_skills.every((skill) => task.required_skills.includes(skill)) ? "met" : "unmet"}`,
+                  ]),
+              ...(obligation.required_checkpoint_ids.length === 0
+                ? []
+                : [
+                    `Requires checkpoint ${obligation.required_checkpoint_ids
+                      .map((id) => checkpointLabels.get(id) ?? humanizeIdentifier(id))
+                      .join(
+                        ", ",
+                      )} — ${obligation.required_checkpoint_ids.every((id) => task.required_checkpoint_ids.includes(id)) ? "met" : "unmet"}`,
+                  ]),
+              ...(obligation.depends_on_task_ids.length === 0
+                ? []
+                : [
+                    `Requires prior task ${obligation.depends_on_task_ids
+                      .map((id) => taskTitles.get(id) ?? humanizeIdentifier(id))
+                      .join(
+                        ", ",
+                      )} — ${obligation.depends_on_task_ids.every((id) => task.depends_on_task_ids.includes(id)) ? "met" : "unmet"}`,
+                  ]),
+            ]
+          : [];
+        const unmetRequirements = requirementSummary.filter((requirement) =>
+          requirement.includes("— unmet"),
+        );
+        const metRequirements = requirementSummary.filter((requirement) =>
+          requirement.includes("— met"),
+        );
+        return (
+          <li key={task.id}>
+            <time>{formatClockTime(task.start_at, timeZone)}</time>
+            <div>
+              <h3>{task.title}</h3>
+              <p>
+                {task.assignee_ids.map((id) => people.get(id)?.name ?? id).join(", ") ||
+                  "Unassigned"}
+                {" · "}
+                {task.asset_ids.map((id) => assets.get(id)?.name ?? id).join(", ") || "No asset"}
+                {" · "}
+                {task.zone_id ? (zones.get(task.zone_id)?.name ?? task.zone_id) : "No zone"}
+              </p>
+              {obligation ? (
+                <div className="task-safeguards">
+                  <p className="task-safeguards__summary">
+                    <strong>{obligationLabel(obligation)}</strong>
+                    <span>Server-protected baseline work</span>
+                  </p>
+                  <p
+                    className={`task-safeguards__status${unmetRequirements.length > 0 ? " task-safeguards__status--unmet" : ""}`}
+                  >
+                    {unmetRequirements.length > 0
+                      ? `${unmetRequirements.length} protected ${unmetRequirements.length === 1 ? "requirement" : "requirements"} currently unmet`
+                      : `All ${metRequirements.length} protected requirements currently met`}
+                  </p>
+                  {unmetRequirements.length > 0 ? (
+                    <ul className="task-safeguards__requirements">
+                      {unmetRequirements.map((requirement) => (
+                        <li key={requirement}>{requirement}</li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  <details className="task-contract">
+                    <summary>Audit contract for {task.title}</summary>
+                    <p>
+                      Task {task.id} · scheduled {durationMinutes} min · immutable label “
+                      {obligation.baseline_title}”
+                      {obligation.required_asset_kinds.length > 0
+                        ? ` · asset kinds ${obligation.required_asset_kinds.join(", ")}`
+                        : ""}
+                      {obligation.allowed_zone_ids.length > 0
+                        ? ` · allowed zone ids ${obligation.allowed_zone_ids.join(", ")}`
+                        : ""}
+                      {obligation.colocated_with_task_ids.length > 0
+                        ? ` · colocated task ids ${obligation.colocated_with_task_ids.join(", ")}`
+                        : ""}
+                      {obligation.required_skills.length > 0
+                        ? ` · skill ids ${obligation.required_skills.join(", ")}`
+                        : ""}
+                      {obligation.required_checkpoint_ids.length > 0
+                        ? ` · checkpoint ids ${obligation.required_checkpoint_ids.join(", ")}`
+                        : ""}
+                      {obligation.depends_on_task_ids.length > 0
+                        ? ` · dependency ids ${obligation.depends_on_task_ids.join(", ")}`
+                        : ""}
+                    </p>
+                    {metRequirements.length > 0 ? (
+                      <div className="task-contract__satisfied">
+                        <strong>Satisfied current requirements</strong>
+                        <ul>
+                          {metRequirements.map((requirement) => (
+                            <li key={requirement}>{requirement}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    ) : null}
+                  </details>
+                </div>
+              ) : (
+                <p className="task-contract task-contract--draft">
+                  <strong>Additional draft task</strong> · {durationMinutes} min scheduled · task{" "}
+                  {task.id}
+                </p>
+              )}
+            </div>
+          </li>
+        );
+      })}
     </ol>
   );
 }
@@ -593,38 +782,12 @@ function RehearsalView({
       ) : null}
 
       <div className="workspace-grid">
-        <section className="panel plan-panel" aria-labelledby="plan-heading">
-          <div className="panel-heading">
-            <div>
-              <p className="eyebrow">Authoritative plan P{context.plan_revision}</p>
-              <h2 id="plan-heading">{context.plan?.snapshot.title ?? "Shift plan unavailable"}</h2>
-            </div>
-            <span className="fingerprint">{context.plan_digest.slice(0, 10)}…</span>
-          </div>
-          <p className="objective">{context.plan?.snapshot.objective}</p>
-          <div className="scenario-facts">
-            <div>
-              <strong>{supervisorName}</strong>
-              <span>Human shift supervisor</span>
-            </div>
-            <div>
-              <strong>{sorterName}</strong>
-              <span>Replacement work</span>
-            </div>
-            <div>
-              <strong>{demand ? `${demand.quantity} pallets` : "Outbound demand"}</strong>
-              <span>{outboundZones ? `Outbound via ${outboundZones}` : "Outbound routing"}</span>
-            </div>
-          </div>
-          <TaskList context={context} />
-        </section>
-
         <aside className="control-rail" aria-labelledby="controls-heading">
           <section className="panel control-panel">
             <div className="panel-heading">
               <div>
                 <p className="eyebrow">Decision gates</p>
-                <h2 id="controls-heading">Operator & agent controls</h2>
+                <h2 id="controls-heading">Decision controls</h2>
               </div>
               <span className="step-counter">Exact revisions required</span>
             </div>
@@ -633,6 +796,10 @@ function RehearsalView({
               <span className="control-step__number">01</span>
               <div>
                 <h3>Run the required server baseline</h3>
+                <p className="actor-context">
+                  <span className="actor-badge actor-badge--room">Room</span>
+                  Deterministic server rehearsal
+                </p>
                 <p>Records current blockers; it does not dispatch or approve work.</p>
                 <ActionButton
                   action={runBaseline}
@@ -650,6 +817,10 @@ function RehearsalView({
               <span className="control-step__number">02</span>
               <div>
                 <h3>Resolve human-owned blockers</h3>
+                <p className="actor-context">
+                  <span className="actor-badge actor-badge--human">Human</span>
+                  Operator-only verification and assignment
+                </p>
                 <p>
                   Forklift 7:{" "}
                   {initialForkliftBlocker ? "double-booked" : "resolved with Forklift 9"}
@@ -680,6 +851,7 @@ function RehearsalView({
               <span className="control-step__number">03</span>
               <div>
                 <h3>Request and record human review</h3>
+                <p>Route the exact current fingerprint without blurring who may decide.</p>
                 <label htmlFor="approval-note">
                   Review note (optional, 500 characters maximum)
                 </label>
@@ -717,26 +889,49 @@ function RehearsalView({
                     </div>
                   </dl>
                 ) : null}
-                <div className="button-stack">
+                <div className="actor-action-groups">
                   {context.assessment.status === "ready" && !context.approval_request ? (
-                    <ActionButton action={requestReview} pending={pending}>
-                      Agent requests human review
-                    </ActionButton>
+                    <section className="actor-action-group" aria-label="Agent review request">
+                      <p className="actor-context">
+                        <span className="actor-badge actor-badge--agent">Agent</span>
+                        May request review, never approve it
+                      </p>
+                      <div className="button-stack">
+                        <ActionButton action={requestReview} pending={pending}>
+                          Simulate agent review request
+                        </ActionButton>
+                      </div>
+                    </section>
                   ) : null}
-                  {context.approval_request && dock3 && !dock3.closed ? (
-                    <ActionButton action={closeDock} pending={pending} tone="danger">
-                      Demo change: close Dock 3
-                    </ActionButton>
-                  ) : null}
-                  {context.assessment.status === "stale" && staleIntent && !staleFailure ? (
-                    <ActionButton action={attemptStaleApproval} pending={pending} tone="danger">
-                      {supervisorName}: attempt prior review approval
-                    </ActionButton>
-                  ) : null}
-                  {context.approval_request && context.assessment.status === "ready" ? (
-                    <ActionButton action={grantApproval} pending={pending}>
-                      {supervisorName}: approve planning aid
-                    </ActionButton>
+                  {(context.approval_request && context.assessment.status === "ready") ||
+                  (context.assessment.status === "stale" && staleIntent && !staleFailure) ? (
+                    <section className="actor-action-group" aria-label="Human review decisions">
+                      <p className="actor-context">
+                        <span className="actor-badge actor-badge--human">Human</span>
+                        Operator-only world changes and decisions
+                      </p>
+                      <div className="button-stack">
+                        {context.approval_request && dock3 && !dock3.closed ? (
+                          <ActionButton action={closeDock} pending={pending} tone="danger">
+                            Demo operator change: close Dock 3
+                          </ActionButton>
+                        ) : null}
+                        {context.assessment.status === "stale" && staleIntent && !staleFailure ? (
+                          <ActionButton
+                            action={attemptStaleApproval}
+                            pending={pending}
+                            tone="danger"
+                          >
+                            {supervisorName}: attempt prior review approval
+                          </ActionButton>
+                        ) : null}
+                        {context.approval_request && context.assessment.status === "ready" ? (
+                          <ActionButton action={grantApproval} pending={pending}>
+                            {supervisorName}: approve planning aid
+                          </ActionButton>
+                        ) : null}
+                      </div>
+                    </section>
                   ) : null}
                 </div>
               </div>
@@ -754,6 +949,32 @@ function RehearsalView({
             <ConflictList conflicts={context.assessment.conflicts} />
           </section>
         </aside>
+
+        <section className="panel plan-panel" aria-labelledby="plan-heading">
+          <div className="panel-heading">
+            <div>
+              <p className="eyebrow">Authoritative plan P{context.plan_revision}</p>
+              <h2 id="plan-heading">{context.plan?.snapshot.title ?? "Shift plan unavailable"}</h2>
+            </div>
+            <span className="fingerprint">{context.plan_digest.slice(0, 10)}…</span>
+          </div>
+          <p className="objective">{context.plan?.snapshot.objective}</p>
+          <div className="scenario-facts">
+            <div>
+              <strong>{supervisorName}</strong>
+              <span>Human shift supervisor</span>
+            </div>
+            <div>
+              <strong>{sorterName}</strong>
+              <span>Replacement work</span>
+            </div>
+            <div>
+              <strong>{demand ? `${demand.quantity} pallets` : "Outbound demand"}</strong>
+              <span>{outboundZones ? `Outbound via ${outboundZones}` : "Outbound routing"}</span>
+            </div>
+          </div>
+          <TaskList context={context} />
+        </section>
       </div>
 
       <section className="panel evidence-panel" aria-labelledby="evidence-heading">
@@ -778,7 +999,7 @@ function BriefingView({
   briefingRef,
 }: {
   readonly context: RoomContext;
-  readonly briefing: BriefingPayload | null;
+  readonly briefing: ShiftApprovedBriefing | null;
   readonly briefingError: ShiftApiFailure | null;
   readonly briefingRef: RefObject<HTMLElement | null>;
 }) {
@@ -805,6 +1026,9 @@ function BriefingView({
     );
   }
 
+  const obligations = new Map(
+    context.protected_task_obligations?.map((obligation) => [obligation.task_id, obligation]) ?? [],
+  );
   return (
     <article
       className="approved-briefing"
@@ -817,36 +1041,11 @@ function BriefingView({
         <h2 id="briefing-title">{briefing?.title ?? context.plan?.snapshot.title}</h2>
         <p className="approval-banner">Approved planning / rehearsal aid only</p>
         <p>No dispatch or equipment actuation is authorized by this artifact.</p>
+        <p className="briefing-fingerprint">
+          Approved by {context.approval.approved_by.name} · W{context.approval.world_revision} / P
+          {context.approval.plan_revision}
+        </p>
       </header>
-
-      <dl className="approval-proof">
-        <div>
-          <dt>Approved by</dt>
-          <dd>{context.approval.approved_by.name}</dd>
-        </div>
-        <div>
-          <dt>Approved at</dt>
-          <dd>{formatShiftTime(context.approval.approved_at)}</dd>
-        </div>
-        <div>
-          <dt>Fingerprint</dt>
-          <dd>
-            W{context.approval.world_revision} / P{context.approval.plan_revision}
-          </dd>
-        </div>
-        <div>
-          <dt>Plan digest</dt>
-          <dd className="digest">{context.approval.plan_digest}</dd>
-        </div>
-        <div>
-          <dt>Rehearsal</dt>
-          <dd>{context.approval.rehearsal_artifact_id}</dd>
-        </div>
-        <div>
-          <dt>Approval artifact</dt>
-          <dd>{context.approval.id}</dd>
-        </div>
-      </dl>
 
       {briefingError ? (
         <p className="inline-error" role="alert">
@@ -859,11 +1058,25 @@ function BriefingView({
             <p>{briefing.objective}</p>
           </section>
           <section className="briefing-section">
+            <h3>Shift window</h3>
+            <p>{briefing.shift_window}</p>
+          </section>
+          <section className="briefing-section">
             <h3>Assignments</h3>
-            <ul>
-              {briefing.assignments.map((assignment) => (
-                <li key={assignment}>{assignment}</li>
-              ))}
+            <ul className="briefing-assignments">
+              {briefing.assignments.map((assignment) => {
+                const obligation = obligations.get(assignment.task_id);
+                return (
+                  <li key={assignment.task_id}>
+                    <span>{assignment.text}</span>
+                    {obligation ? (
+                      <span className="assignment-protection">
+                        {obligationLabel(obligation)} · server-protected
+                      </span>
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
           </section>
           <section className="briefing-section">
@@ -874,11 +1087,45 @@ function BriefingView({
               ))}
             </ul>
           </section>
-          <p className="provenance-line">{briefing.approval}</p>
         </>
       ) : (
         <p role="status">Loading the approved server briefing…</p>
       )}
+
+      <details className="audit-proof">
+        <summary>
+          Audit proof · W{context.approval.world_revision} / P{context.approval.plan_revision}
+        </summary>
+        <dl className="approval-proof">
+          <div>
+            <dt>Approved by</dt>
+            <dd>{context.approval.approved_by.name}</dd>
+          </div>
+          <div>
+            <dt>Approved at</dt>
+            <dd>{formatShiftTime(context.approval.approved_at)}</dd>
+          </div>
+          <div>
+            <dt>Fingerprint</dt>
+            <dd>
+              W{context.approval.world_revision} / P{context.approval.plan_revision}
+            </dd>
+          </div>
+          <div>
+            <dt>Plan digest</dt>
+            <dd className="digest">{context.approval.plan_digest}</dd>
+          </div>
+          <div>
+            <dt>Rehearsal</dt>
+            <dd>{context.approval.rehearsal_artifact_id}</dd>
+          </div>
+          <div>
+            <dt>Approval artifact</dt>
+            <dd>{context.approval.id}</dd>
+          </div>
+        </dl>
+        {briefing ? <p className="provenance-line">{briefing.approval}</p> : null}
+      </details>
     </article>
   );
 }
@@ -993,7 +1240,7 @@ export function App() {
       : "unsupported",
   );
   const [staleIntent, setStaleIntent] = useState<StaleReviewIntent | null>(null);
-  const [briefing, setBriefing] = useState<BriefingPayload | null>(null);
+  const [briefing, setBriefing] = useState<ShiftApprovedBriefing | null>(null);
   const [briefingError, setBriefingError] = useState<BriefingFailureState | null>(null);
   const [copied, setCopied] = useState(false);
   const actionController = useRef<AbortController | null>(null);

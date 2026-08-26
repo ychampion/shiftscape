@@ -48,11 +48,13 @@ pnpm test:e2e
   failed operation record retained for idempotent replay is expected.
 - The WebMCP surface may request review but must not expose approval or evidence
   verification tools. Operator routes are a capability/UI boundary, not proof of identity.
-- Server-owned required assumptions, checkpoints, and maintenance-task safeguards must
-  not become agent-editable plan content.
+- Server-owned required assumptions, checkpoints, protected operation labels, baseline
+  minimum durations and quantities, dependency closure, and capability floors must not
+  become agent-editable plan content.
 - Only the persisted server-defined baseline rehearsal may unlock review or approval;
   caller-defined what-if runs must remain non-authorizing.
-- Undo creates a compensating revision; it never rewrites history.
+- Agent undo may compensate only its named latest eligible draft. Operator undo creates a
+  compensating revision; neither path rewrites history.
 - User-authored content remains plain data and must not be interpolated into tool
   metadata or rendered as HTML.
 

@@ -9,7 +9,8 @@ operator review or overwrite a newer operational reality.
 - The browser UI, WebMCP adapter, and any future API clients are untrusted callers.
 - The Worker and domain command layer validate room scope, origin, input bounds, operation
   identity, and revision preconditions. They derive fixed demo actors and timestamps rather
-  than accepting them from callers.
+  than accepting them from callers, and the engine checks those actors against the room's
+  server-owned authority policy on commands and hydration.
 - Operator notes, task labels, assumptions, evidence summaries, and tool results are
   untrusted content. They are never interpolated into tool metadata or rendered as HTML.
 - WebMCP annotations are advisory hints. They do not replace server-side enforcement.
@@ -43,7 +44,9 @@ authorization, and room membership enforcement in front of these endpoints.
 6. Approval requests do not grant approval.
 7. Replays with the same operation ID and payload are idempotent; a different payload is
    rejected.
-8. Undo names a concrete change and creates a compensating revision.
+8. Undo names a concrete change and creates a compensating revision. Agent undo is
+   limited to the latest uncompensated draft authored by that agent; system actors cannot
+   undo, while broad compensation authority is reserved for human actors.
 9. Rehearsal output is deterministic for the same inputs and seed.
 10. A briefing is available only while its approval fingerprint remains current.
 11. Only a passing rehearsal that matches the persisted server baseline policy can unlock
@@ -51,8 +54,18 @@ authorization, and room membership enforcement in front of these endpoints.
 12. A caller-defined what-if rehearsal can never become approval evidence.
 13. Critical new evidence reopens a verified assumption until an operator verifies it
     again.
-14. Server-owned Cedar Point safety obligations cannot be omitted, removed, or demoted by
-    an agent-authored plan.
+14. Server-owned Cedar Point safety and demand operations, including transitive
+    prerequisites, cannot be omitted, renamed, shortened below baseline work, reduced below
+    baseline quantity, moved outside server-approved operating zones, split from a linked
+    same-zone handoff, or detached from required capability and dependency relationships.
+15. Generic plan replacement cannot attach evidence, mark an assumption verified, complete
+    a checkpoint, erase existing lifecycle provenance, or carry prior provenance onto
+    changed assumption/checkpoint meaning. Those transitions require their dedicated
+    commands; persisted adjacent revisions must match the exact activity type, structured
+    assumption/checkpoint subject, authority-policy actor, and occurrence time.
+16. A successful command-produced state transition must pass full state hydration before
+    the Worker may persist or broadcast it. Initial and reset states are constructed through
+    the same strict domain schemas before direct persistence.
 
 ## HTTP and storage controls
 
@@ -63,6 +76,15 @@ authorization, and room membership enforcement in front of these endpoints.
 - Unknown routes, query keys, and input properties are rejected.
 - Durable Object commands are serialized. State and the corresponding idempotency result
   are persisted atomically before a room update is broadcast.
+- Every changed engine state produced by a normal room command is fully rehydrated before
+  persistence. Initial and reset states are schema-constructed directly. An invalid derived
+  command state is rejected, only its deterministic operation failure is retained, and no
+  room update is broadcast.
+- Hydration verifies lifecycle provenance across adjacent plan revisions. A `plan_revised`
+  activity cannot smuggle verification or checkpoint completion, and dedicated lifecycle
+  activities must name and match the exact changed assumption/evidence/checkpoint, persisted
+  actor, and timestamp. Every actor-bearing record must match the static server authority
+  policy, and hydration rejects a persisted policy that differs from that server policy.
 - Exact operation retries return their stored response; mismatched reuse returns a conflict.
 - Capability rooms are isolated by Durable Object name and do not share state.
 - Security headers disallow framing, cross-origin resources, ambient device permissions,
@@ -94,6 +116,9 @@ authorization, and room membership enforcement in front of these endpoints.
   operation.
 - Same-origin compromise, a malicious extension, or arbitrary script execution defeats the
   UI/tool-surface separation.
+- State validation is not cryptographic log integrity. Privileged storage access could
+  rewrite an otherwise self-consistent history using an authorized identity; production
+  use would require access controls and an external append-only audit trail.
 - WebMCP remains a draft. Browser behavior and advisory annotations can change and must be
   retested against the deployment target.
 - Shiftscape has not had an external security audit and is not suitable for production
@@ -102,8 +127,9 @@ authorization, and room membership enforcement in front of these endpoints.
 ## Release gates
 
 Before deployment, automated tests must prove stale-write zero-side-effect behavior,
-operator-route exact-plan approval, deterministic baseline rehearsal, compensating undo,
-strict schema rejection, idempotent replay, and lifecycle-safe tool registration. Browser
+operator-route exact-plan approval, deterministic baseline rehearsal, agent-scoped and
+operator compensating undo, strict schema rejection, idempotent replay, and lifecycle-safe
+tool registration. Browser
 checks must also cover keyboard operation, focus on the stale rejection gate, realtime
 refresh, security headers, cross-origin denial, and a secret scan of source and built
 assets. Public deployment must add origin-level abuse controls and complete a manual test

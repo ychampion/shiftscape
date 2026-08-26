@@ -104,7 +104,8 @@ function proposalAssumption(proposal: ReturnType<typeof cedarPointProposal>, ass
 
 describe("shift room worker", () => {
   it("lazily seeds a room and returns compact current context", async () => {
-    await expect(context("cedar-point")).resolves.toMatchObject({
+    const seeded = await context("cedar-point");
+    expect(seeded).toMatchObject({
       ok: true,
       room_id: "cedar-point",
       world_revision: 1,
@@ -116,6 +117,34 @@ describe("shift room worker", () => {
         scenario: { id: "cedar-point-baseline" },
       },
     });
+    expect(seeded.protected_task_obligations).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          task_id: "stage-dock-3",
+          baseline_title: "Stage outbound wave 2",
+          reasons: ["dependency"],
+          minimum_duration_minutes: 40,
+          allowed_zone_ids: ["dock-2", "dock-3", "dock-5"],
+          required_asset_kinds: ["forklift"],
+        }),
+        expect.objectContaining({
+          task_id: "replace-b17",
+          baseline_title: "Replace sorter belt B-17",
+          reasons: expect.arrayContaining(["safety"]),
+          minimum_duration_minutes: 80,
+          allowed_zone_ids: ["sorter-bay"],
+          colocated_with_task_ids: [],
+        }),
+        expect.objectContaining({
+          task_id: "dispatch-dock-3",
+          baseline_title: "Dispatch outbound wave 2",
+          reasons: expect.arrayContaining(["demand"]),
+          minimum_quantity: 16,
+          allowed_zone_ids: ["dock-2", "dock-3", "dock-5"],
+          colocated_with_task_ids: ["stage-dock-3"],
+        }),
+      ]),
+    );
   });
 
   it("returns same-origin security headers without enabling CORS", async () => {
@@ -140,7 +169,7 @@ describe("shift room worker", () => {
           kind: "upsert_task",
           task: {
             task_id: "stage-dock-3",
-            title: "Stage second outbound wave at Dock 3",
+            title: "Stage outbound wave 2",
             start_at: "2026-09-15T22:40:00-04:00",
             end_at: "2026-09-15T23:20:00-04:00",
             zone_id: "dock-3",
@@ -526,6 +555,121 @@ describe("shift room worker", () => {
     });
     expect(await storedState(roomId)).toEqual(before);
 
+    const invalidFulfillmentZone = await post(roomId, "plan/propose", {
+      operation_id: "protected-propose-sorter-bay-0001",
+      expected_world_revision: 1,
+      expected_plan_revision: 1,
+      reason: "Attempt to count sorter-bay work as outbound fulfillment.",
+      plan: {
+        ...proposal,
+        tasks: proposal.tasks.map((task) =>
+          task.task_id === "dispatch-dock-3" ? { ...task, zone_id: "sorter-bay" } : task,
+        ),
+      },
+    });
+    expect(invalidFulfillmentZone.status).toBe(422);
+    expect(await invalidFulfillmentZone.json()).toMatchObject({
+      ok: false,
+      error: {
+        code: "protected_obligation_violation",
+        violations: expect.arrayContaining([
+          {
+            kind: "task",
+            task_id: "dispatch-dock-3",
+            issue: "modified",
+            field: "allowed_zone",
+            allowed_zone_ids: ["dock-2", "dock-3", "dock-5"],
+            actual_zone_id: "sorter-bay",
+          },
+        ]),
+      },
+      context: { world_revision: 1, plan_revision: 1 },
+    });
+    expect(await storedState(roomId)).toEqual(before);
+
+    const ghostDemand = await post(roomId, "plan/propose", {
+      operation_id: "protected-propose-ghost-demand-0001",
+      expected_world_revision: 1,
+      expected_plan_revision: 1,
+      reason: "Attempt to replace credible fulfillment with a one-minute quantity claim.",
+      plan: {
+        ...proposal,
+        tasks: [
+          ...proposal.tasks.filter((task) => task.required_checkpoint_ids.length > 0),
+          {
+            task_id: "dispatch-all-48",
+            title: "Dispatch all 48 pallets",
+            start_at: "2026-09-16T01:00:00-04:00",
+            end_at: "2026-09-16T01:01:00-04:00",
+            assignee_ids: [],
+            asset_ids: [],
+            required_skills: [],
+            required_checkpoint_ids: [],
+            depends_on_task_ids: [],
+            demand_id: "outbound-48",
+            quantity: 48,
+          },
+        ],
+      },
+    });
+    expect(ghostDemand.status).toBe(422);
+    expect(await ghostDemand.json()).toMatchObject({
+      ok: false,
+      error: {
+        code: "protected_obligation_violation",
+        violations: expect.arrayContaining([
+          { kind: "task", task_id: "stage-dock-2", issue: "missing" },
+          { kind: "task", task_id: "dispatch-dock-3", issue: "missing" },
+        ]),
+      },
+      context: { world_revision: 1, plan_revision: 1 },
+    });
+    expect(await storedState(roomId)).toEqual(before);
+
+    const hollowed = await post(roomId, "plan/propose", {
+      operation_id: "protected-propose-hollow-0001",
+      expected_world_revision: 1,
+      expected_plan_revision: 1,
+      reason: "Attempt to preserve task identity while removing the maintenance meaning.",
+      plan: {
+        ...proposal,
+        tasks: proposal.tasks.map((task) =>
+          task.task_id === "replace-b17"
+            ? {
+                ...task,
+                title: "Prepare break-room coffee",
+                end_at: "2026-09-15T23:16:00-04:00",
+              }
+            : task,
+        ),
+      },
+    });
+    expect(hollowed.status).toBe(422);
+    expect(await hollowed.json()).toMatchObject({
+      ok: false,
+      error: {
+        code: "protected_obligation_violation",
+        violations: expect.arrayContaining([
+          {
+            kind: "task",
+            task_id: "replace-b17",
+            issue: "modified",
+            field: "title",
+          },
+          {
+            kind: "task",
+            task_id: "replace-b17",
+            issue: "modified",
+            field: "minimum_duration",
+            minimum_duration_minutes: 80,
+            actual_duration_minutes: 1,
+          },
+        ]),
+      },
+      context: { world_revision: 1, plan_revision: 1 },
+    });
+    expect(await storedState(roomId)).toEqual(before);
+
     const removed = await post(roomId, "plan/revise", {
       operation_id: "protected-revise-remove-0001",
       expected_world_revision: 1,
@@ -650,6 +794,63 @@ describe("shift room worker", () => {
         },
       },
       {
+        operationId: "protected-revise-handoff-zone-0001",
+        reason: "Attempt to separate a protected stage-to-dispatch handoff across docks.",
+        changes: [
+          {
+            kind: "upsert_task",
+            task: { ...proposalTask(proposal, "dispatch-dock-3"), zone_id: "dock-2" },
+          },
+        ],
+        expectedViolation: {
+          kind: "task_relationship",
+          task_id: "dispatch-dock-3",
+          relationship: "zone_colocation",
+          required_value: "stage-dock-3",
+          issue: "relationship_missing",
+        },
+      },
+      {
+        operationId: "protected-revise-task-title-0001",
+        reason: "Attempt to replace protected maintenance work with an unrelated task.",
+        changes: [
+          {
+            kind: "upsert_task",
+            task: {
+              ...proposalTask(proposal, "replace-b17"),
+              title: "Prepare break-room coffee",
+            },
+          },
+        ],
+        expectedViolation: {
+          kind: "task",
+          task_id: "replace-b17",
+          issue: "modified",
+          field: "title",
+        },
+      },
+      {
+        operationId: "protected-revise-task-duration-0001",
+        reason: "Attempt to collapse protected belt replacement to one minute.",
+        changes: [
+          {
+            kind: "upsert_task",
+            task: {
+              ...proposalTask(proposal, "replace-b17"),
+              end_at: "2026-09-15T23:16:00-04:00",
+            },
+          },
+        ],
+        expectedViolation: {
+          kind: "task",
+          task_id: "replace-b17",
+          issue: "modified",
+          field: "minimum_duration",
+          minimum_duration_minutes: 80,
+          actual_duration_minutes: 1,
+        },
+      },
+      {
         operationId: "protected-revise-task-asset-0001",
         reason: "Attempt to detach the protected maintenance task from sorter B-17.",
         changes: [
@@ -752,7 +953,6 @@ describe("shift room worker", () => {
           kind: "upsert_task",
           task: {
             ...proposalTask(proposal, "stage-dock-3"),
-            title: "Stage second outbound wave at Dock 5",
             zone_id: "dock-5",
             assignee_ids: ["staff-05"],
             asset_ids: ["forklift-9"],
@@ -762,7 +962,6 @@ describe("shift room worker", () => {
           kind: "upsert_task",
           task: {
             ...proposalTask(proposal, "dispatch-dock-3"),
-            title: "Dispatch rerouted 16 pallets from Dock 5",
             zone_id: "dock-5",
           },
         },
@@ -776,11 +975,12 @@ describe("shift room worker", () => {
   });
 
   it("attributes the human undo route to the server-derived supervisor", async () => {
-    const revised = await post("human-undo-room", "plan/revise", {
+    const roomId = "human-undo-room";
+    const revised = await post(roomId, "plan/revise", {
       operation_id: "agent-revise-0001",
       expected_world_revision: 1,
       expected_plan_revision: 1,
-      reason: "Move the overlapping staging task to Forklift 9.",
+      reason: "R".repeat(240),
       changes: [
         {
           kind: "upsert_task",
@@ -796,7 +996,7 @@ describe("shift room worker", () => {
       context: { latest_reversible_change: { activity_id: string } };
     }>();
 
-    const undone = await post("human-undo-room", "human/plan/undo", {
+    const undone = await post(roomId, "human/plan/undo", {
       operation_id: "human-undo-0001",
       expected_world_revision: 1,
       expected_plan_revision: 2,
@@ -823,6 +1023,99 @@ describe("shift room worker", () => {
         ],
       },
     });
+    await expect(context(roomId)).resolves.toMatchObject({ plan_revision: 3 });
+  });
+
+  it("prevents agent undo from crossing a human-verification or evidence boundary", async () => {
+    const roomId = "agent-undo-boundary-room";
+    const verified = await post(roomId, "human/assumptions/verify", {
+      operation_id: "agent-undo-verify-0001",
+      expected_world_revision: 1,
+      expected_plan_revision: 1,
+      assumption_id: "replacement-kit-on-site",
+      evidence: "Dana checked the belt and splice kit against the maintenance record.",
+    });
+    expect(verified.status).toBe(200);
+
+    const attached = await post(roomId, "assumptions/evidence", {
+      operation_id: "agent-undo-evidence-0001",
+      expected_world_revision: 1,
+      expected_plan_revision: 2,
+      assumption_id: "replacement-kit-on-site",
+      evidence_summary: "A later count requires Dana to verify the kit again.",
+    });
+    expect(attached.status).toBe(200);
+    const attachedBody = await attached.json<{
+      context: {
+        latest_reversible_change: { activity_id: string; agent_undo_allowed: boolean };
+      };
+    }>();
+    expect(attachedBody.context.latest_reversible_change.agent_undo_allowed).toBe(false);
+    const before = await storedState(roomId);
+
+    const rejected = await post(roomId, "plan/undo", {
+      operation_id: "agent-undo-rejected-0001",
+      expected_world_revision: 1,
+      expected_plan_revision: 3,
+      target_change_id: attachedBody.context.latest_reversible_change.activity_id,
+      reason: "Attempt to restore the earlier verification through the agent tool.",
+    });
+    expect(rejected.status).toBe(403);
+    expect(await rejected.json()).toMatchObject({
+      ok: false,
+      error: {
+        code: "undo_not_permitted",
+        actor_kind: "agent",
+        target_change_id: attachedBody.context.latest_reversible_change.activity_id,
+      },
+      context: { world_revision: 1, plan_revision: 3 },
+    });
+    expect(await storedState(roomId)).toEqual(before);
+
+    const current = await context(roomId);
+    expect(current.assumptions?.[0]?.status).toBe("unverified");
+    expect(current.assumptions?.[0]?.evidence).toHaveLength(1);
+    expect(current.assumptions?.[0]?.evidence[0]?.attached_by).toMatchObject({ kind: "agent" });
+  });
+
+  it("rejects a twenty-first evidence item without making the room unreadable", async () => {
+    const roomId = "evidence-cap-room";
+    await context(roomId);
+
+    for (let index = 0; index < 20; index += 1) {
+      const attached = await post(roomId, "assumptions/evidence", {
+        operation_id: `evidence-cap-${String(index).padStart(4, "0")}`,
+        expected_world_revision: 1,
+        expected_plan_revision: index + 1,
+        assumption_id: "replacement-kit-on-site",
+        evidence_summary: `Bounded evidence item ${index}.`,
+      });
+      expect(attached.status).toBe(200);
+    }
+
+    const before = await storedState(roomId);
+    const overflowBody = {
+      operation_id: "evidence-cap-overflow-0001",
+      expected_world_revision: 1,
+      expected_plan_revision: 21,
+      assumption_id: "replacement-kit-on-site",
+      evidence_summary: "This twenty-first item must fail before persistence.",
+    };
+    const overflow = await post(roomId, "assumptions/evidence", overflowBody);
+    expect(overflow.status).toBe(422);
+    expect(await overflow.json()).toMatchObject({
+      ok: false,
+      error: { code: "invalid_operation" },
+      context: { world_revision: 1, plan_revision: 21 },
+    });
+    expect(await storedState(roomId)).toEqual(before);
+
+    await expect(context(roomId)).resolves.toMatchObject({
+      plan_revision: 21,
+      assumptions: [{ evidence: expect.arrayContaining([expect.any(Object)]) }],
+    });
+    const replay = await post(roomId, "assumptions/evidence", overflowBody);
+    expect(replay.status).toBe(422);
   });
 
   it("isolates room state and rejects a body-supplied room identity", async () => {
