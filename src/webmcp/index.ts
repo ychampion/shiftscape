@@ -1,0 +1,30 @@
+export type {
+  AttachShiftEvidenceInput,
+  ExactPlanInput,
+  InspectConflictsInput,
+  JsonPrimitive,
+  JsonValue,
+  PlanAssumptionInput,
+  PlanChangeInput,
+  PlanCheckpointInput,
+  PlanMutationPreconditions,
+  PlanProposalInput,
+  PlanTaskInput,
+  ProposeShiftPlanInput,
+  ReadApprovedBriefingInput,
+  ReadShiftContextInput,
+  RequestShiftApprovalInput,
+  ReviseShiftPlanInput,
+  RunShiftSimulationInput,
+  ShiftApi,
+  ShiftApiRequestOptions,
+  ShiftToolResult,
+  SimulationDisruptionInput,
+  UndoLastPlanChangeInput,
+} from "./contracts";
+export {
+  registerShiftTools,
+  SHIFT_TOOL_NAMES,
+  type ShiftToolRegistration,
+} from "./register-shift-tools";
+export { SHIFT_TOOL_INPUT_SCHEMAS, type ShiftToolName } from "./schemas";

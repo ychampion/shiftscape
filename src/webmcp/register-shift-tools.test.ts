@@ -1,0 +1,267 @@
+/// <reference types="webmcp-types" />
+
+import { describe, expect, it, vi } from "vitest";
+
+import type { ShiftApi, ShiftToolResult } from "./contracts";
+import { registerShiftTools, SHIFT_TOOL_NAMES } from "./register-shift-tools";
+import { SHIFT_TOOL_INPUT_SCHEMAS } from "./schemas";
+
+interface CapturedRegistration {
+  readonly tool: WebMCP.ModelContextTool;
+  readonly options: WebMCP.ModelContextRegisterToolOptions | undefined;
+}
+
+const compactResult: ShiftToolResult = {
+  ok: true,
+  world_revision: 7,
+  summary: "ready",
+};
+
+function createApi(): ShiftApi {
+  return {
+    readShiftContext: vi.fn(async () => compactResult),
+    proposeShiftPlan: vi.fn(async () => compactResult),
+    reviseShiftPlan: vi.fn(async () => compactResult),
+    inspectConflicts: vi.fn(async () => compactResult),
+    runShiftSimulation: vi.fn(async () => compactResult),
+    attachShiftEvidence: vi.fn(async () => compactResult),
+    undoLastPlanChange: vi.fn(async () => compactResult),
+    requestShiftApproval: vi.fn(async () => compactResult),
+    readApprovedBriefing: vi.fn(async () => compactResult),
+  };
+}
+
+function createModelContext(register?: (registration: CapturedRegistration) => Promise<void>) {
+  const registrations: CapturedRegistration[] = [];
+  const registerTool = vi.fn(
+    async (tool: WebMCP.ModelContextTool, options?: WebMCP.ModelContextRegisterToolOptions) => {
+      const registration = { tool, options };
+      registrations.push(registration);
+      await register?.(registration);
+    },
+  );
+
+  return {
+    registrations,
+    modelContext: { registerTool } as unknown as WebMCP.ModelContext,
+  };
+}
+
+function getTool(registrations: readonly CapturedRegistration[], name: string) {
+  const registration = registrations.find((candidate) => candidate.tool.name === name);
+  if (!registration) {
+    throw new Error(`Expected ${name} to be registered`);
+  }
+  return registration.tool;
+}
+
+function visitSchema(
+  schema: unknown,
+  visitor: (value: Readonly<Record<string, unknown>>) => void,
+): void {
+  if (!schema || typeof schema !== "object") return;
+  if (Array.isArray(schema)) {
+    for (const item of schema) visitSchema(item, visitor);
+    return;
+  }
+
+  const record = schema as Readonly<Record<string, unknown>>;
+  visitor(record);
+  for (const value of Object.values(record)) visitSchema(value, visitor);
+}
+
+describe("registerShiftTools", () => {
+  it("registers the complete, intentionally bounded tool surface", async () => {
+    const api = createApi();
+    const { modelContext, registrations } = createModelContext();
+
+    const registration = registerShiftTools(api, { modelContext });
+    await registration.ready;
+
+    expect(registration.supported).toBe(true);
+    expect(registrations.map(({ tool }) => tool.name)).toEqual(SHIFT_TOOL_NAMES);
+    expect(registrations).toHaveLength(9);
+    expect(registrations.map(({ tool }) => tool.name)).not.toContain("approve_shift_plan");
+    expect(registrations.map(({ tool }) => tool.name)).not.toContain("grant_shift_approval");
+  });
+
+  it("publishes strict Draft 2020-12 schemas with bounded strings and arrays", async () => {
+    const { modelContext, registrations } = createModelContext();
+    const registration = registerShiftTools(createApi(), { modelContext });
+    await registration.ready;
+
+    for (const { tool } of registrations) {
+      const schema = tool.inputSchema as Readonly<Record<string, unknown>>;
+      expect(schema.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
+      expect(schema.type).toBe("object");
+      expect(schema.additionalProperties).toBe(false);
+
+      visitSchema(schema, (node) => {
+        if (node.properties && typeof node.properties === "object") {
+          for (const propertyName of Object.keys(node.properties)) {
+            expect(propertyName, `${tool.name} exposes a non-snake-case field`).toMatch(
+              /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/,
+            );
+          }
+        }
+
+        if (node.type === "object") {
+          expect(node.additionalProperties, `${tool.name} contains an open object`).toBe(false);
+        }
+
+        if (node.type === "array") {
+          expect(node.maxItems, `${tool.name} contains an unbounded array`).toEqual(
+            expect.any(Number),
+          );
+        }
+
+        if (node.type === "string" && !node.const && !node.enum) {
+          const boundedByLength = typeof node.maxLength === "number";
+          const boundedByPattern = typeof node.pattern === "string" && node.pattern.includes("{");
+          expect(
+            boundedByLength || boundedByPattern,
+            `${tool.name} contains an unbounded string`,
+          ).toBe(true);
+        }
+      });
+    }
+  });
+
+  it("requires idempotency and exact revision preconditions for every mutation", () => {
+    const mutationNames = [
+      "propose_shift_plan",
+      "revise_shift_plan",
+      "attach_shift_evidence",
+      "undo_last_plan_change",
+      "request_shift_approval",
+    ] as const;
+
+    for (const name of mutationNames) {
+      const required = SHIFT_TOOL_INPUT_SCHEMAS[name].required;
+      expect(required).toEqual(
+        expect.arrayContaining([
+          "operation_id",
+          "expected_world_revision",
+          "expected_plan_revision",
+        ]),
+      );
+    }
+  });
+
+  it("uses accurate read-only and untrusted-content annotations", async () => {
+    const { modelContext, registrations } = createModelContext();
+    const registration = registerShiftTools(createApi(), { modelContext });
+    await registration.ready;
+
+    const readOnlyNames = new Set([
+      "read_shift_context",
+      "inspect_conflicts",
+      "run_shift_simulation",
+      "read_approved_briefing",
+    ]);
+
+    for (const { tool } of registrations) {
+      expect(tool.annotations).toEqual({
+        readOnlyHint: readOnlyNames.has(tool.name),
+        untrustedContentHint: true,
+      });
+    }
+  });
+
+  it("forwards every snake-case input and execution signal to the injected API", async () => {
+    const api = createApi();
+    const { modelContext, registrations } = createModelContext();
+    const registration = registerShiftTools(api, { modelContext });
+    await registration.ready;
+
+    const routes = [
+      ["read_shift_context", "readShiftContext"],
+      ["propose_shift_plan", "proposeShiftPlan"],
+      ["revise_shift_plan", "reviseShiftPlan"],
+      ["inspect_conflicts", "inspectConflicts"],
+      ["run_shift_simulation", "runShiftSimulation"],
+      ["attach_shift_evidence", "attachShiftEvidence"],
+      ["undo_last_plan_change", "undoLastPlanChange"],
+      ["request_shift_approval", "requestShiftApproval"],
+      ["read_approved_briefing", "readApprovedBriefing"],
+    ] as const;
+
+    for (const [toolName, methodName] of routes) {
+      const input = { tool_marker: toolName };
+      const signal = new AbortController().signal;
+
+      await expect(getTool(registrations, toolName).execute(input, { signal })).resolves.toBe(
+        compactResult,
+      );
+      expect(api[methodName]).toHaveBeenCalledWith(input, { signal });
+    }
+  });
+
+  it("propagates execution cancellation to long-running API work", async () => {
+    const api = createApi();
+    api.runShiftSimulation = vi.fn<ShiftApi["runShiftSimulation"]>(
+      (_input, { signal }) =>
+        new Promise<ShiftToolResult>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        }),
+    );
+    const { modelContext, registrations } = createModelContext();
+    const registration = registerShiftTools(api, { modelContext });
+    await registration.ready;
+    const execution = new AbortController();
+
+    const pending = getTool(registrations, "run_shift_simulation").execute(
+      { expected_world_revision: 7, expected_plan_revision: 3 },
+      { signal: execution.signal },
+    );
+    execution.abort("agent-cancelled");
+
+    await expect(pending).rejects.toBe("agent-cancelled");
+    expect(api.runShiftSimulation).toHaveBeenCalledWith(expect.any(Object), {
+      signal: execution.signal,
+    });
+  });
+
+  it("is a harmless no-op when the browser does not expose document.modelContext", async () => {
+    const api = createApi();
+
+    const registration = registerShiftTools(api, {});
+    await registration.ready;
+    registration.dispose();
+
+    expect(registration.supported).toBe(false);
+    for (const method of Object.values(api)) expect(method).not.toHaveBeenCalled();
+  });
+
+  it("aborts every registration when the active shift route is disposed", async () => {
+    const { modelContext, registrations } = createModelContext();
+    const registration = registerShiftTools(createApi(), { modelContext });
+    await registration.ready;
+
+    expect(registration.supported).toBe(true);
+    if (!registration.supported) throw new Error("Expected WebMCP support");
+    expect(registration.signal.aborted).toBe(false);
+    expect(registrations.every(({ options }) => options?.signal === registration.signal)).toBe(
+      true,
+    );
+
+    registration.dispose();
+    registration.dispose();
+
+    expect(registration.signal.aborted).toBe(true);
+    expect(registrations.every(({ options }) => options?.signal?.aborted)).toBe(true);
+  });
+
+  it("cleans up partial registrations when browser registration rejects", async () => {
+    const { modelContext, registrations } = createModelContext(async ({ tool }) => {
+      if (tool.name === "inspect_conflicts") throw new Error("registration failed");
+    });
+    const registration = registerShiftTools(createApi(), { modelContext });
+
+    await expect(registration.ready).rejects.toThrow("registration failed");
+    expect(registration.supported).toBe(true);
+    if (!registration.supported) throw new Error("Expected WebMCP support");
+    expect(registration.signal.aborted).toBe(true);
+    expect(registrations.every(({ options }) => options?.signal?.aborted)).toBe(true);
+  });
+});
