@@ -1,32 +1,36 @@
 # Architecture
 
-Shiftscape is a version-controlled rehearsal room for an operational shift. The browser
+Shiftscape is a version-controlled rehearsal room for an operational shift. A browser
 agent accelerates drafting and analysis through WebMCP; the application owns state,
-deterministic checks, and authority. A human approves an exact plan fingerprint.
+deterministic checks, and decision authority. An operator approves one exact plan
+fingerprint.
 
 ## System boundary
 
 ```text
-Browser agent ── document.modelContext tools ─┐
-                                              ├─ React shift workspace
-Human operator ───────────── UI actions ──────┘          │
-                                                        ▼
-                                             shared API commands
-                                                        │
-                                                        ▼
-                                            Cloudflare Worker
-                                                        │
-                                                        ▼
-                                      ShiftRoom Durable Object
-                                      ├─ revision command layer
-                                      ├─ deterministic rehearsal
-                                      ├─ approval and briefing gates
-                                      ├─ SQLite snapshots and ledger
-                                      └─ same-room update fan-out
+Browser agent ─ document.modelContext tools ─┐
+                                            ├─ exact-revision HTTP commands
+Human operator ──────── UI controls ────┘                 │
+                                                                  ▼
+                                                       Cloudflare Worker
+                                                                  │
+                                                                  ▼
+                                                ShiftRoom Durable Object
+                                                ├─ ShiftEngine authority
+                                                ├─ deterministic rehearsal
+                                                ├─ approval/briefing gates
+                                                ├─ SQLite state + idempotency
+                                                └─ committed-head WebSocket fan-out
 ```
 
 The UI and WebMCP adapter never implement separate business rules. Both call the same
-command/query boundary, and the Worker treats both as untrusted clients.
+command/query boundary, and the Worker treats both as untrusted clients. Operator routes
+derive the operator actor and timestamp at the server boundary; agent routes derive the
+planning-agent actor and timestamp there as well.
+
+That separation is a tool-surface control, not an identity system. A room identifier is a
+shareable capability. There are no user accounts or cryptographic assertions that a
+caller is a particular person in the current release.
 
 ## Core model
 
@@ -34,10 +38,10 @@ command/query boundary, and the Worker treats both as untrusted clients.
 - **World snapshot:** the decision-relevant facility facts at one immutable revision.
 - **Plan:** a versioned sequence of assignments, dependencies, checkpoints, assumptions,
   and contingencies.
-- **Rehearsal:** deterministic checks and a time-ordered trace against exact world and plan
-  revisions.
-- **Approval:** a human decision bound to an exact world revision, plan revision, and plan
-  digest.
+- **Rehearsal:** a persisted deterministic artifact and time-ordered trace against exact
+  world and plan revisions, a named scenario, and a seed.
+- **Approval:** an operator decision bound to an exact world revision, plan revision,
+  rehearsal artifact, and SHA-256 plan digest.
 - **Briefing:** the approved, readable handoff generated from that fingerprint.
 
 The derived stale condition is intentionally strict:
@@ -49,11 +53,17 @@ plan.basedOnWorldRevision !== currentWorldRevision
 No “safe” change bypass exists. A newer world requires explicit reconciliation and a new
 plan revision.
 
-## Persistence
+## Persistence and idempotency
 
-One SQLite-backed Durable Object owns each shift room. It serializes commands, stores full
-snapshots for fast reads, records compact forward/inverse change metadata for comparison
-and undo, and appends audit events. Data is persisted before any update is broadcast.
+One SQLite-backed Durable Object owns each capability room. It serializes commands, stores
+the complete immutable engine state, retains operation results for exact idempotent replay,
+and appends audit events. State and the successful operation record commit in one storage
+transaction before any update is broadcast.
+
+Reusing an operation ID with the identical route and payload returns the stored response.
+Reusing it with different content returns an idempotency conflict. Resetting a demo room
+does not erase those historical operation records, so a delayed retry cannot replay an old
+mutation into a fresh scenario.
 
 Durable Object storage is the only authoritative store in the first release. D1, KV, R2,
 queues, vector databases, and a server-side model are intentionally absent. They can be
@@ -67,21 +77,33 @@ The rehearsal engine uses explicit inputs and a seed. It checks:
 - required skills and checkpoints;
 - zone availability, reachability, and capacity;
 - dependency order and timing;
-- deadlines and carrier cutoffs; and
+- deadlines and complete demand allocation; and
 - unresolved critical assumptions.
 
 The model may suggest a plan, but it does not decide whether the plan passes these checks.
+Approval requires a passing artifact from the room's exact server-defined baseline policy.
+Caller-defined what-if scenarios are persisted for analysis but are never
+baseline-eligible and cannot unlock approval.
 
-## Human authority
+The Cedar Point fixture also owns a protected obligation policy. Agent-authored proposals
+must retain the critical replacement-kit assumption, safety checkpoint, and required
+maintenance-task safeguards; these are authorization inputs, not optional plan decoration.
+
+## Operator authority
 
 Agents may read context, draft and revise plans, run rehearsals, inspect conflicts, attach
-evidence, undo a named reversible change, and request approval. They cannot verify their
-own evidence or approve a plan. The human review surface shows the exact diff, gates, and
-fingerprint before recording approval.
+evidence, undo a named reversible change, and request approval. The WebMCP surface exposes
+no assumption-verification or approval-granting tool. The operator review surface shows
+the exact revisions, gates, and fingerprint before the Worker records approval.
+
+Same-origin operator endpoints are intentionally separate from agent-facing endpoints.
+Because there is no login system yet, anyone with the capability-room URL can operate
+those controls; applications that need user-specific authorization must add an identity
+layer before using Shiftscape with real operational data.
 
 ## Explicit non-goals
 
-- real-world actuation or dispatch;
+- real-world actuation, dispatch, or takeover;
 - payroll, HR, or labor-law compliance;
 - embedded chat or a server-side agent orchestrator;
 - live IoT or external workforce integrations;

@@ -20,6 +20,7 @@
     "test:worker": "tsc --noEmit -p test/worker/tsconfig.json && vitest run --config vitest.worker.config.ts",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
+    "eval:tools": "node scripts/export-webmcp-tools.mjs",
     "cf:typegen": "wrangler types",
     "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm test && pnpm test:worker && pnpm build && wrangler deploy --dry-run",
     "deploy": "wrangler deploy"

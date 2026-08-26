@@ -1,55 +1,115 @@
 # Security model
 
 Shiftscape shares a live planning surface with browser agents. Its primary security goal
-is to let an agent accelerate analysis without allowing it to bypass human authority or
-overwrite a newer operational reality.
+is to let an agent accelerate analysis without allowing its WebMCP tools to bypass
+operator review or overwrite a newer operational reality.
 
 ## Trust boundaries
 
 - The browser UI, WebMCP adapter, and any future API clients are untrusted callers.
-- The Worker and domain command layer validate identity, scope, input bounds, and revision
-  preconditions.
+- The Worker and domain command layer validate room scope, origin, input bounds, operation
+  identity, and revision preconditions. They derive fixed demo actors and timestamps rather
+  than accepting them from callers.
 - Operator notes, task labels, assumptions, evidence summaries, and tool results are
   untrusted content. They are never interpolated into tool metadata or rendered as HTML.
 - WebMCP annotations are advisory hints. They do not replace server-side enforcement.
-- Approval and evidence verification are human-owned decisions bound to an exact plan
-  fingerprint.
+- Approval and evidence verification are operator-control decisions bound to an exact plan
+  fingerprint and unavailable through the WebMCP tool surface.
+
+## Capability-room boundary
+
+The current release has no accounts, sessions, roles, or cryptographic proof of human
+identity. The UI generates a high-entropy room identifier by default, and that identifier
+acts as a bearer-like capability: anyone who has the room URL can read the room and use its
+operator controls. Caller-supplied room identifiers are accepted for development and may
+be predictable. Rooms should be shared only with intended collaborators and must not be
+used for sensitive or production workforce data.
+
+Separating `/human/*` routes from agent routes prevents a registered WebMCP tool from
+granting its own approval. It does not protect those routes from a person, browser
+extension, or script that already controls the same origin and knows the room capability.
+A production deployment for real operations requires an identity provider, user-specific
+authorization, and room membership enforcement in front of these endpoints.
 
 ## Required invariants
 
 1. Every decision-relevant fact advances the world revision when it changes.
 2. A plan records the world revision it was based on.
 3. Mutations compare expected and current revisions atomically.
-4. A stale failure performs no write.
-5. Approval binds the current world revision, plan revision, and plan digest.
+4. A stale command does not change world, plan, rehearsal, approval, or activity state.
+   Its failure response may be retained only for idempotent replay.
+5. Approval binds the current world revision, plan revision, rehearsal artifact, and plan
+   digest.
 6. Approval requests do not grant approval.
 7. Replays with the same operation ID and payload are idempotent; a different payload is
    rejected.
 8. Undo names a concrete change and creates a compensating revision.
 9. Rehearsal output is deterministic for the same inputs and seed.
 10. A briefing is available only while its approval fingerprint remains current.
+11. Only a passing rehearsal that matches the persisted server baseline policy can unlock
+    review or approval.
+12. A caller-defined what-if rehearsal can never become approval evidence.
+13. Critical new evidence reopens a verified assumption until an operator verifies it
+    again.
+14. Server-owned Cedar Point safety obligations cannot be omitted, removed, or demoted by
+    an agent-authored plan.
+
+## HTTP and storage controls
+
+- Mutating requests and WebSocket upgrades require an exact same-origin `Origin` header;
+  cross-site browser requests are rejected.
+- Requests must be JSON and the actual streamed body is capped at 64 KiB, independent of
+  the declared content length.
+- Unknown routes, query keys, and input properties are rejected.
+- Durable Object commands are serialized. State and the corresponding idempotency result
+  are persisted atomically before a room update is broadcast.
+- Exact operation retries return their stored response; mismatched reuse returns a conflict.
+- Capability rooms are isolated by Durable Object name and do not share state.
+- Security headers disallow framing, cross-origin resources, ambient device permissions,
+  and arbitrary script, connection, form, or object origins.
 
 ## WebMCP-specific controls
 
 - Tools use static names, titles, descriptions, and strict JSON Schema inputs.
 - Schemas reject unknown properties and bound arrays and free text.
-- Inputs are validated again by the application and server because schema enforcement is
-  not guaranteed by the draft API.
+- Inputs are validated at the Worker route and domain command boundaries because browser
+  schema enforcement is not a trust boundary. The adapter only forwards typed data.
 - Outputs containing operator-authored content set `untrustedContentHint` and remain small,
   structured JSON.
-- Tool registration is route-scoped and removed with an `AbortController` when the shift
-  workspace unmounts.
-- Execution cancellation is propagated. Cancellation after a committed operation is
-  reconciled by operation ID rather than treated as a rollback.
+- Tool registration is room-lifecycle-scoped and removed with an `AbortController` when
+  the workspace unmounts or changes room.
+- Execution cancellation is propagated. A caller can safely reconcile an uncertain
+  outcome by retrying the exact payload with the same operation ID; the current client
+  does not perform that retry automatically.
 - Tools are same-origin only; Shiftscape does not delegate them to cross-origin frames.
+- HTTPS evidence links remain inert provenance strings; Shiftscape does not fetch them.
+
+## Residual risks
+
+- Room capability leakage grants the receiver operator-level access to that room.
+- There is no application-level rate limit or bot challenge in source; deployment must add
+  Cloudflare rate limiting appropriate to the public origin.
+- Room state has no user-facing retention or deletion workflow. Demo reset restores the
+  scenario but intentionally retains idempotency records, so it is not a data-erasure
+  operation.
+- Same-origin compromise, a malicious extension, or arbitrary script execution defeats the
+  UI/tool-surface separation.
+- WebMCP remains a draft. Browser behavior and advisory annotations can change and must be
+  retested against the deployment target.
+- Shiftscape has not had an external security audit and is not suitable for production
+  workforce or safety-critical data in its current form.
 
 ## Release gates
 
 Before deployment, automated tests must prove stale-write zero-side-effect behavior,
-human-only exact-plan approval, deterministic rehearsal, compensating undo, strict schema
-rejection, and lifecycle-safe tool registration. Browser checks must also cover keyboard
-operation, focus on the stale rejection gate, security headers, cross-origin denial, and a
-secret scan of source and built assets.
+operator-route exact-plan approval, deterministic baseline rehearsal, compensating undo,
+strict schema rejection, idempotent replay, and lifecycle-safe tool registration. Browser
+checks must also cover keyboard operation, focus on the stale rejection gate, realtime
+refresh, security headers, cross-origin denial, and a secret scan of source and built
+assets. Public deployment must add origin-level abuse controls and complete a manual test
+in the target WebMCP-enabled browser. Any deployment that accepts non-demo data must also
+define retention, deletion, and backup policies.
 
-The project must not claim legal, labor, or safety compliance. Demo data remains synthetic
-and excludes contact details, health information, and other sensitive workforce data.
+The project must not claim legal, labor, safety, or identity compliance. Demo data remains
+synthetic and excludes contact details, health information, and other sensitive workforce
+data.

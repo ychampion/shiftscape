@@ -35,13 +35,23 @@ pnpm check
 Browser-level checks can be run separately with `pnpm test:e2e` after installing the
 Playwright browser declared by the project.
 
+```bash
+pnpm exec playwright install chromium
+pnpm test:e2e
+```
+
 ## Product and security expectations
 
 - UI actions and WebMCP tools must call the same validated domain boundary.
 - New mutations require explicit revision preconditions and idempotency coverage.
-- Stale failures must be proven to perform no write.
-- Browser agents may request review but may not approve plans or verify their own
-  evidence.
+- Stale failures must prove that engine state and audit activity remain unchanged; the
+  failed operation record retained for idempotent replay is expected.
+- The WebMCP surface may request review but must not expose approval or evidence
+  verification tools. Operator routes are a capability/UI boundary, not proof of identity.
+- Server-owned required assumptions, checkpoints, and maintenance-task safeguards must
+  not become agent-editable plan content.
+- Only the persisted server-defined baseline rehearsal may unlock review or approval;
+  caller-defined what-if runs must remain non-authorizing.
 - Undo creates a compensating revision; it never rewrites history.
 - User-authored content remains plain data and must not be interpolated into tool
   metadata or rendered as HTML.

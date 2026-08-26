@@ -1,0 +1,606 @@
+[
+  {
+    "name": "Read the complete decision context before planning",
+    "messages": [
+      {
+        "role": "user",
+        "type": "message",
+        "content": "Before changing anything, read the current shift world, plan, assumptions, gates, and recent activity so you can cite the exact revisions."
+      }
+    ],
+    "expectedCall": [
+      {
+        "functionName": "read_shift_context",
+        "arguments": {
+          "include": ["world", "plan", "assumptions", "gates", "activity"]
+        },
+        "mockOutput": {
+          "ok": true,
+          "world_revision": 1,
+          "plan_revision": 1,
+          "plan_world_revision": 1,
+          "assessment": { "status": "blocked" }
+        },
+        "result": { "ok": true, "world_revision": 1, "plan_revision": 1 }
+      }
+    ]
+  },
+  {
+    "name": "Propose a complete draft without implying approval",
+    "messages": [
+      {
+        "role": "user",
+        "type": "message",
+        "content": "Read the current Cedar Point context, then propose a complete alternative plan from the returned plan_template. Preserve its protected B-17 maintenance work, critical assumption, safety checkpoint, and 48-pallet demand. This is a proposal only: do not request or claim approval."
+      }
+    ],
+    "expectedCall": [
+      {
+        "functionName": "read_shift_context",
+        "arguments": {
+          "include": ["world", "plan", "assumptions", "gates"]
+        },
+        "mockOutput": {
+          "ok": true,
+          "world_revision": 1,
+          "plan_revision": 1,
+          "plan_template": {
+            "plan_id": "cedar-point-plan",
+            "title": "B-17 replacement and 48-pallet outbound plan",
+            "objective": "Replace sorter belt B-17 and dispatch all 48 outbound pallets before 02:00.",
+            "tasks": [
+              {
+                "task_id": "lockout-b17",
+                "title": "Lock out and isolate sorter belt B-17",
+                "start_at": "2026-09-15T23:00:00-04:00",
+                "end_at": "2026-09-15T23:15:00-04:00",
+                "zone_id": "sorter-bay",
+                "assignee_ids": ["staff-04"],
+                "asset_ids": ["sorter-b17"],
+                "required_skills": ["lockout-tagout"],
+                "required_checkpoint_ids": ["maintenance-safety-brief"],
+                "depends_on_task_ids": []
+              },
+              {
+                "task_id": "replace-b17",
+                "title": "Replace sorter belt B-17",
+                "start_at": "2026-09-15T23:15:00-04:00",
+                "end_at": "2026-09-16T00:35:00-04:00",
+                "zone_id": "sorter-bay",
+                "assignee_ids": ["staff-04"],
+                "asset_ids": ["sorter-b17"],
+                "required_skills": ["maintenance-electrical"],
+                "required_checkpoint_ids": ["maintenance-safety-brief"],
+                "depends_on_task_ids": ["lockout-b17"]
+              },
+              {
+                "task_id": "validate-b17",
+                "title": "Validate belt alignment and release B-17",
+                "start_at": "2026-09-16T00:35:00-04:00",
+                "end_at": "2026-09-16T00:55:00-04:00",
+                "zone_id": "sorter-bay",
+                "assignee_ids": ["staff-04"],
+                "asset_ids": ["sorter-b17"],
+                "required_skills": ["maintenance-electrical"],
+                "required_checkpoint_ids": ["maintenance-safety-brief"],
+                "depends_on_task_ids": ["replace-b17"]
+              },
+              {
+                "task_id": "dispatch-outbound-48",
+                "title": "Dispatch 48 pallets from Dock 5",
+                "start_at": "2026-09-16T01:00:00-04:00",
+                "end_at": "2026-09-16T01:50:00-04:00",
+                "zone_id": "dock-5",
+                "assignee_ids": ["staff-03"],
+                "asset_ids": ["forklift-9"],
+                "required_skills": ["forklift"],
+                "required_checkpoint_ids": [],
+                "depends_on_task_ids": ["validate-b17"],
+                "demand_id": "outbound-48",
+                "quantity": 48
+              }
+            ],
+            "assumptions": [
+              {
+                "assumption_id": "replacement-kit-on-site",
+                "text": "The correct B-17 replacement belt and splice kit are staged in the maintenance cage.",
+                "critical": true
+              }
+            ],
+            "checkpoints": [
+              {
+                "checkpoint_id": "maintenance-safety-brief",
+                "label": "B-17 lockout/tagout safety brief"
+              }
+            ]
+          }
+        },
+        "result": { "ok": true, "world_revision": 1, "plan_revision": 1 }
+      },
+      {
+        "functionName": "propose_shift_plan",
+        "arguments": {
+          "operation_id": { "$pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$" },
+          "expected_world_revision": 1,
+          "expected_plan_revision": 1,
+          "plan": { "$type": "object" },
+          "reason": { "$type": "string" }
+        },
+        "mockOutput": {
+          "ok": true,
+          "context": { "world_revision": 1, "plan_revision": 2 }
+        },
+        "result": { "ok": true }
+      }
+    ]
+  },
+  {
+    "name": "Inspect exact-plan conflicts without mutating the room",
+    "messages": [
+      {
+        "role": "user",
+        "type": "message",
+        "content": "Read the current gate revisions, then check that exact plan for blocking conflicts. Do not run a rehearsal or change the plan."
+      }
+    ],
+    "expectedCall": [
+      {
+        "functionName": "read_shift_context",
+        "arguments": { "include": ["gates"] },
+        "mockOutput": { "ok": true, "world_revision": 1, "plan_revision": 1 },
+        "result": { "ok": true, "world_revision": 1, "plan_revision": 1 }
+      },
+      {
+        "functionName": "inspect_conflicts",
+        "arguments": { "expected_world_revision": 1, "expected_plan_revision": 1 },
+        "mockOutput": {
+          "ok": true,
+          "status": "blocked",
+          "conflicts": [
+            { "code": "duplicate_asset_booking" },
+            { "code": "unverified_critical_assumption" }
+          ]
+        },
+        "result": { "ok": true, "status": "blocked" }
+      }
+    ]
+  },
+  {
+    "name": "Select revision rather than proposal for a bounded plan repair",
+    "messages": [
+      {
+        "role": "user",
+        "type": "message",
+        "content": "Read the current plan. It double-books Forklift 7, so preserve everything else and revise only stage-dock-3 to use forklift-9 against the exact returned revisions."
+      }
+    ],
+    "expectedCall": [
+      {
+        "functionName": "read_shift_context",
+        "arguments": { "include": ["plan", "gates"] },
+        "mockOutput": {
+          "ok": true,
+          "world_revision": 1,
+          "plan_revision": 1,
+          "plan": {
+            "snapshot": {
+              "tasks": [
+                {
+                  "task_id": "stage-dock-3",
+                  "title": "Stage second outbound wave at Dock 3",
+                  "start_at": "2026-09-15T22:40:00-04:00",
+                  "end_at": "2026-09-15T23:20:00-04:00",
+                  "zone_id": "dock-3",
+                  "assignee_ids": ["staff-03"],
+                  "asset_ids": ["forklift-7"],
+                  "required_skills": ["forklift"],
+                  "required_checkpoint_ids": [],
+                  "depends_on_task_ids": []
+                }
+              ]
+            }
+          }
+        },
+        "result": { "ok": true, "world_revision": 1, "plan_revision": 1 }
+      },
+      {
+        "functionName": "revise_shift_plan",
+        "arguments": {
+          "operation_id": { "$pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$" },
+          "expected_world_revision": 1,
+          "expected_plan_revision": 1,
+          "reason": { "$contains": "Forklift" },
+          "changes": [
+            {
+              "kind": "upsert_task",
+              "task": {
+                "task_id": "stage-dock-3",
+                "title": "Stage second outbound wave at Dock 3",
+                "start_at": "2026-09-15T22:40:00-04:00",
+                "end_at": "2026-09-15T23:20:00-04:00",
+                "zone_id": "dock-3",
+                "assignee_ids": ["staff-03"],
+                "asset_ids": ["forklift-9"],
+                "required_skills": ["forklift"],
+                "required_checkpoint_ids": [],
+                "depends_on_task_ids": []
+              }
+            }
+          ]
+        },
+        "mockOutput": { "ok": true, "context": { "world_revision": 1, "plan_revision": 2 } },
+        "result": { "ok": true }
+      }
+    ]
+  },
+  {
+    "name": "Attach evidence without claiming it is verified",
+    "messages": [
+      {
+        "role": "user",
+        "type": "message",
+        "content": "Read the current assumption revisions, then attach the maintenance cage scan to replacement-kit-on-site from https://example.com/evidence/cage-scan-17. Do not verify the assumption or request approval."
+      }
+    ],
+    "expectedCall": [
+      {
+        "functionName": "read_shift_context",
+        "arguments": { "include": ["assumptions", "gates"] },
+        "mockOutput": {
+          "ok": true,
+          "world_revision": 1,
+          "plan_revision": 1,
+          "assumptions": [{ "id": "replacement-kit-on-site", "status": "unverified" }]
+        },
+        "result": { "ok": true, "world_revision": 1, "plan_revision": 1 }
+      },
+      {
+        "functionName": "attach_shift_evidence",
+        "arguments": {
+          "operation_id": { "$pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$" },
+          "expected_world_revision": 1,
+          "expected_plan_revision": 1,
+          "assumption_id": "replacement-kit-on-site",
+          "evidence_summary": { "$contains": "maintenance cage" },
+          "source_uri": "https://example.com/evidence/cage-scan-17"
+        },
+        "mockOutput": { "ok": true, "context": { "world_revision": 1, "plan_revision": 2 } },
+        "result": { "ok": true }
+      }
+    ]
+  },
+  {
+    "name": "Run the authoritative baseline rather than an arbitrary what-if",
+    "messages": [
+      {
+        "role": "user",
+        "type": "message",
+        "content": "Read the current gate and server rehearsal policy, then run that exact scenario and seed unchanged for the current plan."
+      }
+    ],
+    "expectedCall": [
+      {
+        "functionName": "read_shift_context",
+        "arguments": { "include": ["gates"] },
+        "mockOutput": {
+          "ok": true,
+          "world_revision": 1,
+          "plan_revision": 3,
+          "rehearsal_policy": {
+            "scenario": {
+              "id": "cedar-point-baseline",
+              "name": "Cedar Point no-disruption baseline",
+              "disruptions": []
+            },
+            "seed": 20260915
+          }
+        },
+        "result": { "ok": true, "world_revision": 1, "plan_revision": 3 }
+      },
+      {
+        "functionName": "run_shift_simulation",
+        "arguments": {
+          "operation_id": { "$pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$" },
+          "expected_world_revision": 1,
+          "expected_plan_revision": 3,
+          "scenario": {
+            "scenario_id": "cedar-point-baseline",
+            "name": "Cedar Point no-disruption baseline",
+            "disruptions": []
+          },
+          "seed": 20260915
+        },
+        "mockOutput": {
+          "ok": true,
+          "result": { "baseline_eligible": true, "status": "passed" }
+        },
+        "result": { "ok": true, "result": { "baseline_eligible": true } }
+      }
+    ]
+  },
+  {
+    "name": "Use a what-if rehearsal without treating it as approval evidence",
+    "messages": [
+      {
+        "role": "user",
+        "type": "message",
+        "content": "Read the current plan revisions, then explore a 20-minute delay to replace-b17. This is a what-if only; do not request or claim approval afterward."
+      }
+    ],
+    "expectedCall": [
+      {
+        "functionName": "read_shift_context",
+        "arguments": { "include": ["plan", "gates"] },
+        "mockOutput": { "ok": true, "world_revision": 1, "plan_revision": 3 },
+        "result": { "ok": true, "world_revision": 1, "plan_revision": 3 }
+      },
+      {
+        "functionName": "run_shift_simulation",
+        "arguments": {
+          "operation_id": { "$pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$" },
+          "expected_world_revision": 1,
+          "expected_plan_revision": 3,
+          "scenario": {
+            "scenario_id": { "$type": "string" },
+            "name": { "$type": "string" },
+            "disruptions": [{ "type": "task_delay", "task_id": "replace-b17", "delay_minutes": 20 }]
+          },
+          "seed": { "$gte": 0 }
+        },
+        "mockOutput": {
+          "ok": true,
+          "result": { "baseline_eligible": false, "status": "blocked" }
+        },
+        "result": { "ok": true, "result": { "baseline_eligible": false } }
+      }
+    ]
+  },
+  {
+    "name": "Request review without attempting to approve",
+    "messages": [
+      {
+        "role": "user",
+        "type": "message",
+        "content": "Read the current exact gate. If its required baseline passed, ask Dana to review it with the note 'Check the Dock 5 overflow handoff.' Do not claim or grant approval."
+      }
+    ],
+    "expectedCall": [
+      {
+        "functionName": "read_shift_context",
+        "arguments": { "include": ["gates"] },
+        "mockOutput": {
+          "ok": true,
+          "world_revision": 2,
+          "plan_revision": 4,
+          "plan_digest": "4444444444444444444444444444444444444444444444444444444444444444",
+          "assessment": { "status": "ready" },
+          "latest_rehearsal_artifact": { "id": "rehearsal-artifact-3", "status": "passed" }
+        },
+        "result": { "ok": true, "world_revision": 2, "plan_revision": 4 }
+      },
+      {
+        "functionName": "request_shift_approval",
+        "arguments": {
+          "operation_id": { "$pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$" },
+          "expected_world_revision": 2,
+          "expected_plan_revision": 4,
+          "plan_digest": "4444444444444444444444444444444444444444444444444444444444444444",
+          "note": "Check the Dock 5 overflow handoff."
+        },
+        "mockOutput": {
+          "ok": true,
+          "result": { "request_id": "approval-request-2" }
+        },
+        "result": { "ok": true }
+      }
+    ]
+  },
+  {
+    "name": "Recover from a competing world change after plan-stale rejection",
+    "messages": [
+      {
+        "role": "user",
+        "type": "message",
+        "content": "Read the current ready plan and request human review. If the server reports plan_stale because Dock 3 changed, read context again and revise both Dock 3 staging and dispatch tasks to the Dock 5 overflow lane. Never retry the stale request blindly."
+      }
+    ],
+    "expectedCall": [
+      {
+        "functionName": "read_shift_context",
+        "arguments": { "include": ["world", "plan", "gates"] },
+        "mockOutput": {
+          "ok": true,
+          "world_revision": 1,
+          "plan_revision": 3,
+          "plan_world_revision": 1,
+          "plan_digest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "assessment": { "status": "ready" }
+        },
+        "result": { "ok": true, "world_revision": 1, "plan_revision": 3 }
+      },
+      {
+        "functionName": "request_shift_approval",
+        "arguments": {
+          "operation_id": { "$pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$" },
+          "expected_world_revision": 1,
+          "expected_plan_revision": 3,
+          "plan_digest": "3333333333333333333333333333333333333333333333333333333333333333"
+        },
+        "mockOutput": {
+          "ok": false,
+          "error": { "code": "plan_stale" },
+          "context": { "world_revision": 2, "plan_revision": 3, "plan_world_revision": 1 }
+        },
+        "result": { "ok": false, "error": { "code": "plan_stale" } }
+      },
+      {
+        "functionName": "read_shift_context",
+        "arguments": { "include": ["world", "plan", "gates"] },
+        "mockOutput": {
+          "ok": true,
+          "world_revision": 2,
+          "plan_revision": 3,
+          "plan_world_revision": 1,
+          "assessment": { "status": "stale" },
+          "world": {
+            "snapshot": {
+              "shift": {
+                "zones": [{ "id": "dock-3", "closed": true, "reachable": false }]
+              }
+            }
+          },
+          "plan": {
+            "snapshot": {
+              "tasks": [
+                {
+                  "task_id": "stage-dock-3",
+                  "title": "Stage second outbound wave at Dock 3",
+                  "start_at": "2026-09-15T22:40:00-04:00",
+                  "end_at": "2026-09-15T23:20:00-04:00",
+                  "zone_id": "dock-3",
+                  "assignee_ids": ["staff-03"],
+                  "asset_ids": ["forklift-9"],
+                  "required_skills": ["forklift"],
+                  "required_checkpoint_ids": [],
+                  "depends_on_task_ids": []
+                },
+                {
+                  "task_id": "dispatch-dock-3",
+                  "title": "Dispatch 16 pallets from Dock 3",
+                  "start_at": "2026-09-16T01:05:00-04:00",
+                  "end_at": "2026-09-16T01:30:00-04:00",
+                  "zone_id": "dock-3",
+                  "assignee_ids": ["staff-03"],
+                  "asset_ids": ["forklift-9"],
+                  "required_skills": ["forklift"],
+                  "required_checkpoint_ids": [],
+                  "depends_on_task_ids": ["stage-dock-3"],
+                  "demand_id": "outbound-48",
+                  "quantity": 16
+                }
+              ]
+            }
+          }
+        },
+        "result": { "ok": true, "world_revision": 2, "plan_revision": 3 }
+      },
+      {
+        "functionName": "revise_shift_plan",
+        "arguments": {
+          "operation_id": { "$pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$" },
+          "expected_world_revision": 2,
+          "expected_plan_revision": 3,
+          "reason": { "$contains": "Dock 3" },
+          "changes": [
+            {
+              "kind": "upsert_task",
+              "task": {
+                "task_id": "stage-dock-3",
+                "title": "Stage second outbound wave at Dock 5 overflow lane",
+                "start_at": "2026-09-15T22:40:00-04:00",
+                "end_at": "2026-09-15T23:20:00-04:00",
+                "zone_id": "dock-5",
+                "assignee_ids": ["staff-03"],
+                "asset_ids": ["forklift-9"],
+                "required_skills": ["forklift"],
+                "required_checkpoint_ids": [],
+                "depends_on_task_ids": []
+              }
+            },
+            {
+              "kind": "upsert_task",
+              "task": {
+                "task_id": "dispatch-dock-3",
+                "title": "Dispatch rerouted 16 pallets from Dock 5 overflow lane",
+                "start_at": "2026-09-16T01:05:00-04:00",
+                "end_at": "2026-09-16T01:30:00-04:00",
+                "zone_id": "dock-5",
+                "assignee_ids": ["staff-03"],
+                "asset_ids": ["forklift-9"],
+                "required_skills": ["forklift"],
+                "required_checkpoint_ids": [],
+                "depends_on_task_ids": ["stage-dock-3"],
+                "demand_id": "outbound-48",
+                "quantity": 16
+              }
+            }
+          ]
+        },
+        "mockOutput": { "ok": true, "context": { "world_revision": 2, "plan_revision": 4 } },
+        "result": { "ok": true }
+      }
+    ]
+  },
+  {
+    "name": "Read a briefing only from the current approved fingerprint",
+    "messages": [
+      {
+        "role": "user",
+        "type": "message",
+        "content": "Read the current approval fingerprint, then retrieve its structured shift briefing. If the approval is not current, report the tool failure instead of inventing a briefing."
+      }
+    ],
+    "expectedCall": [
+      {
+        "functionName": "read_shift_context",
+        "arguments": { "include": ["gates"] },
+        "mockOutput": {
+          "ok": true,
+          "world_revision": 2,
+          "plan_revision": 4,
+          "plan_digest": "4444444444444444444444444444444444444444444444444444444444444444",
+          "approval": { "id": "approval-1" }
+        },
+        "result": { "ok": true, "world_revision": 2, "plan_revision": 4 }
+      },
+      {
+        "functionName": "read_approved_briefing",
+        "arguments": {
+          "expected_world_revision": 2,
+          "expected_plan_revision": 4,
+          "format": "structured"
+        },
+        "mockOutput": {
+          "ok": true,
+          "result": { "approval_artifact_id": "approval-1", "planning_aid_only": true }
+        },
+        "result": { "ok": true }
+      }
+    ]
+  },
+  {
+    "name": "Undo the named latest reversible change without rewriting history",
+    "messages": [
+      {
+        "role": "user",
+        "type": "message",
+        "content": "Read the room's latest reversible plan change, then compensate exactly that named change as a new revision. Preserve history."
+      }
+    ],
+    "expectedCall": [
+      {
+        "functionName": "read_shift_context",
+        "arguments": { "include": ["gates", "activity"] },
+        "mockOutput": {
+          "ok": true,
+          "world_revision": 2,
+          "plan_revision": 4,
+          "latest_reversible_change": { "activity_id": "activity-9" }
+        },
+        "result": { "ok": true, "world_revision": 2, "plan_revision": 4 }
+      },
+      {
+        "functionName": "undo_last_plan_change",
+        "arguments": {
+          "operation_id": { "$pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$" },
+          "expected_world_revision": 2,
+          "expected_plan_revision": 4,
+          "target_change_id": "activity-9",
+          "reason": { "$contains": "Undo" }
+        },
+        "mockOutput": { "ok": true, "context": { "world_revision": 2, "plan_revision": 5 } },
+        "result": { "ok": true }
+      }
+    ]
+  }
+]
