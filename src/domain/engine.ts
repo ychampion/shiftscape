@@ -1,0 +1,1160 @@
+import type { ZodType } from "zod";
+
+import { detectConflicts } from "./conflicts.js";
+import { deepFreeze, sha256Hex, stableHash32 } from "./immutability.js";
+import {
+  ApplyWorldEventCommandSchema,
+  AttachAssumptionEvidenceCommandSchema,
+  ApprovalArtifactSchema,
+  ApprovalRequestSchema,
+  BriefingCommandSchema,
+  BriefingSchema,
+  CompleteCheckpointCommandSchema,
+  EngineSeedSchema,
+  EngineStateSchema,
+  GrantApprovalCommandSchema,
+  RehearsalResultSchema,
+  RehearseCommandSchema,
+  ReplacePlanCommandSchema,
+  RequestApprovalCommandSchema,
+  UndoLatestCommandSchema,
+  VerifyAssumptionCommandSchema,
+} from "./schemas.js";
+import type {
+  ActivityEntry,
+  Actor,
+  ApprovalArtifact,
+  ApprovalRequest,
+  ApplyWorldEventCommand,
+  Assumption,
+  AttachAssumptionEvidenceCommand,
+  Briefing,
+  BriefingCommand,
+  Checkpoint,
+  CompleteCheckpointCommand,
+  Conflict,
+  DeepReadonly,
+  EngineSeed,
+  EngineState,
+  EngineStateInput,
+  GrantApprovalCommand,
+  PlanRevision,
+  PlanSnapshot,
+  RehearsalResult,
+  RehearseCommand,
+  ReplacePlanCommand,
+  RequestApprovalCommand,
+  UndoLatestCommand,
+  VerifyAssumptionCommand,
+  WorldEvent,
+  WorldRevision,
+  WorldSnapshot,
+} from "./schemas.js";
+
+export type ValidationIssue = DeepReadonly<{
+  path: readonly (string | number)[];
+  message: string;
+}>;
+
+export type DomainFailure =
+  | DeepReadonly<{ code: "validation_failed"; issues: readonly ValidationIssue[] }>
+  | DeepReadonly<{
+      code: "revision_conflict";
+      resource: "world" | "plan";
+      expected: number;
+      actual: number;
+    }>
+  | DeepReadonly<{ code: "plan_stale"; planWorldRevision: number; currentWorldRevision: number }>
+  | DeepReadonly<{ code: "not_found"; resource: string; id: string }>
+  | DeepReadonly<{ code: "invalid_operation"; message: string }>
+  | DeepReadonly<{ code: "human_verification_required"; actorKind: Actor["kind"] }>
+  | DeepReadonly<{ code: "human_approval_required"; actorKind: Actor["kind"] }>
+  | DeepReadonly<{ code: "plan_not_ready"; conflicts: readonly Conflict[] }>
+  | DeepReadonly<{ code: "approval_request_stale"; requestId: string }>
+  | DeepReadonly<{ code: "approval_required" }>
+  | DeepReadonly<{ code: "already_approved"; approvalId: string }>
+  | DeepReadonly<{ code: "no_reversible_change" }>
+  | DeepReadonly<{
+      code: "target_change_mismatch";
+      targetChangeId: string;
+      latestReversibleChangeId: string;
+    }>;
+
+export type DomainResult<T> =
+  Readonly<{ ok: true; value: T }> | Readonly<{ ok: false; error: DomainFailure }>;
+
+export type PlanAssessment = DeepReadonly<{
+  status: "stale" | "blocked" | "ready" | "approved";
+  worldRevision: number;
+  planRevision: number;
+  planWorldRevision: number;
+  conflicts: readonly Conflict[];
+  approval?: ApprovalArtifact;
+}>;
+
+export type EngineStateStamp = DeepReadonly<{
+  worldRevision: number;
+  planRevision: number;
+  worldHistoryLength: number;
+  planHistoryLength: number;
+  ledgerLength: number;
+  approvalRequestCount: number;
+  approvalCount: number;
+}>;
+
+export type UndoResult = DeepReadonly<{
+  activityId: string;
+  label: string;
+  kind: "plan";
+  restoredAsRevision: number;
+}>;
+
+export type ReversiblePlanChange = DeepReadonly<{
+  activityId: string;
+  label: string;
+  fromRevision: number;
+  toRevision: number;
+}>;
+
+function success<T>(value: T): DomainResult<T> {
+  return Object.freeze({ ok: true as const, value });
+}
+
+function failure(error: DomainFailure): DomainResult<never> {
+  return Object.freeze({ ok: false as const, error: deepFreeze(error) });
+}
+
+function parseBoundary<T>(schema: ZodType<T>, input: unknown): DomainResult<T> {
+  const result = schema.safeParse(input);
+  if (!result.success) {
+    return failure({
+      code: "validation_failed",
+      issues: result.error.issues.map((issue) => ({
+        path: issue.path.map((segment) =>
+          typeof segment === "symbol" ? (segment.description ?? "") : segment,
+        ),
+        message: issue.message,
+      })),
+    });
+  }
+
+  return success(result.data);
+}
+
+function nextActivityId(sequence: number): string {
+  return `activity-${sequence}`;
+}
+
+function planDigestPayload(plan: PlanRevision): unknown {
+  return {
+    worldRevision: plan.worldRevision,
+    planRevision: plan.revision,
+    snapshot: plan.snapshot,
+  };
+}
+
+export function digestPlanRevision(plan: PlanRevision): Promise<string> {
+  return sha256Hex(planDigestPayload(plan));
+}
+
+function minutesFrom(shiftStart: string, timestamp: string): number {
+  return Math.round((Date.parse(timestamp) - Date.parse(shiftStart)) / 60_000);
+}
+
+function truncateText(value: string, maximum: number): string {
+  return value.length <= maximum ? value : `${value.slice(0, maximum - 1)}…`;
+}
+
+function createRandom(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state += 0x6d2b79f5;
+    let mixed = state;
+    mixed = Math.imul(mixed ^ (mixed >>> 15), mixed | 1);
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+function applyEvent(snapshot: WorldSnapshot, event: WorldEvent): DomainResult<WorldSnapshot> {
+  const shift = snapshot.shift;
+
+  switch (event.type) {
+    case "zone_status_changed": {
+      const zone = shift.zones.find((candidate) => candidate.id === event.zoneId);
+      if (!zone) return failure({ code: "not_found", resource: "zone", id: event.zoneId });
+      if (zone.closed === event.closed && zone.reachable === event.reachable) {
+        return failure({ code: "invalid_operation", message: "Zone status is unchanged." });
+      }
+
+      return success(
+        deepFreeze({
+          ...snapshot,
+          shift: {
+            ...shift,
+            zones: shift.zones.map((candidate) =>
+              candidate.id === event.zoneId
+                ? { ...candidate, closed: event.closed, reachable: event.reachable }
+                : candidate,
+            ),
+          },
+        }),
+      );
+    }
+    case "zone_capacity_changed": {
+      const zone = shift.zones.find((candidate) => candidate.id === event.zoneId);
+      if (!zone) return failure({ code: "not_found", resource: "zone", id: event.zoneId });
+      if (zone.capacity === event.capacity) {
+        return failure({ code: "invalid_operation", message: "Zone capacity is unchanged." });
+      }
+
+      return success(
+        deepFreeze({
+          ...snapshot,
+          shift: {
+            ...shift,
+            zones: shift.zones.map((candidate) =>
+              candidate.id === event.zoneId
+                ? { ...candidate, capacity: event.capacity }
+                : candidate,
+            ),
+          },
+        }),
+      );
+    }
+    case "person_availability_changed": {
+      const person = shift.people.find((candidate) => candidate.id === event.personId);
+      if (!person) return failure({ code: "not_found", resource: "person", id: event.personId });
+
+      return success(
+        deepFreeze({
+          ...snapshot,
+          shift: {
+            ...shift,
+            people: shift.people.map((candidate) =>
+              candidate.id === event.personId
+                ? { ...candidate, availability: event.availability }
+                : candidate,
+            ),
+          },
+        }),
+      );
+    }
+    case "asset_availability_changed": {
+      const asset = shift.assets.find((candidate) => candidate.id === event.assetId);
+      if (!asset) return failure({ code: "not_found", resource: "asset", id: event.assetId });
+
+      return success(
+        deepFreeze({
+          ...snapshot,
+          shift: {
+            ...shift,
+            assets: shift.assets.map((candidate) =>
+              candidate.id === event.assetId
+                ? { ...candidate, availability: event.availability }
+                : candidate,
+            ),
+          },
+        }),
+      );
+    }
+  }
+}
+
+export class ShiftEngine {
+  readonly #worldHistory: WorldRevision[];
+  readonly #planHistory: PlanRevision[];
+  readonly #activityLedger: ActivityEntry[];
+  readonly #approvalRequests: ApprovalRequest[];
+  readonly #approvals: ApprovalArtifact[];
+
+  private constructor(source: EngineSeed | EngineStateInput) {
+    if ("version" in source) {
+      this.#worldHistory = source.worldHistory.map((revision) => deepFreeze(revision));
+      this.#planHistory = source.planHistory.map((revision) => deepFreeze(revision));
+      this.#activityLedger = source.activityLedger.map((entry) => deepFreeze(entry));
+      this.#approvalRequests = source.approvalRequests.map((request) => deepFreeze(request));
+      this.#approvals = source.approvals.map((approval) => deepFreeze(approval));
+      return;
+    }
+
+    const seed = source;
+    const world = deepFreeze({
+      revision: 1,
+      snapshot: seed.world,
+      createdAt: seed.occurredAt,
+      createdBy: seed.actor,
+      reason: "Initial shift world",
+    });
+    const plan = deepFreeze({
+      revision: 1,
+      worldRevision: 1,
+      snapshot: seed.plan,
+      createdAt: seed.occurredAt,
+      createdBy: seed.actor,
+      reason: "Initial shift plan",
+    });
+    const activity = deepFreeze({
+      id: nextActivityId(1),
+      sequence: 1,
+      occurredAt: seed.occurredAt,
+      actor: seed.actor,
+      type: "engine_initialized" as const,
+      summary: `Initialized ${seed.world.shift.name} with plan "${seed.plan.title}".`,
+      worldRevision: 1,
+      planRevision: 1,
+    });
+
+    this.#worldHistory = [world];
+    this.#planHistory = [plan];
+    this.#activityLedger = [activity];
+    this.#approvalRequests = [];
+    this.#approvals = [];
+  }
+
+  static create(input: unknown): DomainResult<ShiftEngine> {
+    const parsed = parseBoundary(EngineSeedSchema, input);
+    return parsed.ok ? success(new ShiftEngine(parsed.value)) : parsed;
+  }
+
+  static async hydrate(input: unknown): Promise<DomainResult<ShiftEngine>> {
+    const parsed = parseBoundary(EngineStateSchema, input);
+    if (!parsed.ok) return parsed;
+
+    const plansByRevision = new Map(parsed.value.planHistory.map((plan) => [plan.revision, plan]));
+    const digestChecks = await Promise.all(
+      parsed.value.approvalRequests.map(async (request) => {
+        const plan = plansByRevision.get(request.planRevision);
+        return plan ? (await digestPlanRevision(plan)) === request.planDigest : false;
+      }),
+    );
+    const invalidIndex = digestChecks.findIndex((matches) => !matches);
+    if (invalidIndex >= 0) {
+      return failure({
+        code: "validation_failed",
+        issues: [
+          {
+            path: ["approvalRequests", invalidIndex, "planDigest"],
+            message: "Approval request digest does not match its persisted plan revision.",
+          },
+        ],
+      });
+    }
+
+    return success(new ShiftEngine(parsed.value));
+  }
+
+  get world(): WorldRevision {
+    return this.#worldHistory[this.#worldHistory.length - 1] as WorldRevision;
+  }
+
+  get plan(): PlanRevision {
+    return this.#planHistory[this.#planHistory.length - 1] as PlanRevision;
+  }
+
+  get worldHistory(): readonly WorldRevision[] {
+    return deepFreeze([...this.#worldHistory]);
+  }
+
+  get planHistory(): readonly PlanRevision[] {
+    return deepFreeze([...this.#planHistory]);
+  }
+
+  get activityLedger(): readonly ActivityEntry[] {
+    return deepFreeze([...this.#activityLedger]);
+  }
+
+  get approvalRequests(): readonly ApprovalRequest[] {
+    return deepFreeze([...this.#approvalRequests]);
+  }
+
+  get approvals(): readonly ApprovalArtifact[] {
+    return deepFreeze([...this.#approvals]);
+  }
+
+  exportState(): EngineState {
+    return deepFreeze({
+      version: 1 as const,
+      worldHistory: [...this.#worldHistory],
+      planHistory: [...this.#planHistory],
+      activityLedger: [...this.#activityLedger],
+      approvalRequests: [...this.#approvalRequests],
+      approvals: [...this.#approvals],
+    });
+  }
+
+  get stateStamp(): EngineStateStamp {
+    return deepFreeze({
+      worldRevision: this.world.revision,
+      planRevision: this.plan.revision,
+      worldHistoryLength: this.#worldHistory.length,
+      planHistoryLength: this.#planHistory.length,
+      ledgerLength: this.#activityLedger.length,
+      approvalRequestCount: this.#approvalRequests.length,
+      approvalCount: this.#approvals.length,
+    });
+  }
+
+  getLatestReversiblePlanChange(): ReversiblePlanChange | undefined {
+    const compensated = new Set(
+      this.#activityLedger.flatMap((entry) =>
+        entry.compensatesActivityId ? [entry.compensatesActivityId] : [],
+      ),
+    );
+    const entry = [...this.#activityLedger]
+      .reverse()
+      .find(
+        (candidate) =>
+          candidate.reversibleChange?.kind === "plan" && !compensated.has(candidate.id),
+      );
+    if (!entry?.reversibleChange) return undefined;
+
+    return deepFreeze({
+      activityId: entry.id,
+      label: entry.reversibleChange.label,
+      fromRevision: entry.reversibleChange.fromRevision,
+      toRevision: entry.reversibleChange.toRevision,
+    });
+  }
+
+  private guardRevisions(
+    expectedWorldRevision: number,
+    expectedPlanRevision?: number,
+  ): DomainFailure | undefined {
+    if (expectedWorldRevision !== this.world.revision) {
+      return deepFreeze({
+        code: "revision_conflict",
+        resource: "world",
+        expected: expectedWorldRevision,
+        actual: this.world.revision,
+      });
+    }
+    if (expectedPlanRevision !== undefined && expectedPlanRevision !== this.plan.revision) {
+      return deepFreeze({
+        code: "revision_conflict",
+        resource: "plan",
+        expected: expectedPlanRevision,
+        actual: this.plan.revision,
+      });
+    }
+
+    return undefined;
+  }
+
+  private guardFreshPlan(): DomainFailure | undefined {
+    if (this.plan.worldRevision !== this.world.revision) {
+      return deepFreeze({
+        code: "plan_stale",
+        planWorldRevision: this.plan.worldRevision,
+        currentWorldRevision: this.world.revision,
+      });
+    }
+
+    return undefined;
+  }
+
+  private makeActivity(values: Omit<ActivityEntry, "id" | "sequence">): ActivityEntry {
+    const sequence = this.#activityLedger.length + 1;
+    return deepFreeze({ ...values, id: nextActivityId(sequence), sequence }) as ActivityEntry;
+  }
+
+  assessPlan(): PlanAssessment {
+    const conflicts = detectConflicts(this.world, this.plan);
+    if (this.plan.worldRevision !== this.world.revision) {
+      return deepFreeze({
+        status: "stale" as const,
+        worldRevision: this.world.revision,
+        planRevision: this.plan.revision,
+        planWorldRevision: this.plan.worldRevision,
+        conflicts,
+      });
+    }
+    if (conflicts.length > 0) {
+      return deepFreeze({
+        status: "blocked" as const,
+        worldRevision: this.world.revision,
+        planRevision: this.plan.revision,
+        planWorldRevision: this.plan.worldRevision,
+        conflicts,
+      });
+    }
+
+    const approval = [...this.#approvals]
+      .reverse()
+      .find(
+        (candidate) =>
+          candidate.worldRevision === this.world.revision &&
+          candidate.planRevision === this.plan.revision,
+      );
+
+    return approval
+      ? deepFreeze({
+          status: "approved" as const,
+          worldRevision: this.world.revision,
+          planRevision: this.plan.revision,
+          planWorldRevision: this.plan.worldRevision,
+          conflicts,
+          approval,
+        })
+      : deepFreeze({
+          status: "ready" as const,
+          worldRevision: this.world.revision,
+          planRevision: this.plan.revision,
+          planWorldRevision: this.plan.worldRevision,
+          conflicts,
+        });
+  }
+
+  applyWorldEvent(input: unknown): DomainResult<WorldRevision> {
+    const parsed = parseBoundary(ApplyWorldEventCommandSchema, input);
+    if (!parsed.ok) return parsed;
+    const command: ApplyWorldEventCommand = parsed.value;
+    const stale = this.guardRevisions(command.expectedWorldRevision);
+    if (stale) return failure(stale);
+
+    const updated = applyEvent(this.world.snapshot, command.event);
+    if (!updated.ok) return updated;
+
+    const before = this.world.revision;
+    const revision = before + 1;
+    const next = deepFreeze({
+      revision,
+      snapshot: updated.value,
+      createdAt: command.occurredAt,
+      createdBy: command.actor,
+      reason: command.event.reason,
+    });
+    const activity = this.makeActivity({
+      occurredAt: command.occurredAt,
+      actor: command.actor,
+      type: "world_changed",
+      summary: `${command.event.reason} Active plan ${this.plan.revision} is now stale.`,
+      worldRevision: revision,
+      planRevision: this.plan.revision,
+    });
+
+    this.#worldHistory.push(next);
+    this.#activityLedger.push(activity);
+    return success(next);
+  }
+
+  replacePlan(input: unknown): DomainResult<PlanRevision> {
+    const parsed = parseBoundary(ReplacePlanCommandSchema, input);
+    if (!parsed.ok) return parsed;
+    const command: ReplacePlanCommand = parsed.value;
+    const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
+    if (stale) return failure(stale);
+
+    const before = this.plan.revision;
+    const revision = before + 1;
+    const next = deepFreeze({
+      revision,
+      worldRevision: this.world.revision,
+      snapshot: command.plan,
+      createdAt: command.occurredAt,
+      createdBy: command.actor,
+      reason: command.reason,
+    });
+    const activity = this.makeActivity({
+      occurredAt: command.occurredAt,
+      actor: command.actor,
+      type: "plan_revised",
+      summary: command.reason,
+      worldRevision: this.world.revision,
+      planRevision: revision,
+      reversibleChange: {
+        kind: "plan",
+        fromRevision: before,
+        toRevision: revision,
+        label: command.reason,
+      },
+    });
+
+    this.#planHistory.push(next);
+    this.#activityLedger.push(activity);
+    return success(next);
+  }
+
+  attachAssumptionEvidence(input: unknown): DomainResult<PlanRevision> {
+    const parsed = parseBoundary(AttachAssumptionEvidenceCommandSchema, input);
+    if (!parsed.ok) return parsed;
+    const command: AttachAssumptionEvidenceCommand = parsed.value;
+    const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
+    if (stale) return failure(stale);
+    const stalePlan = this.guardFreshPlan();
+    if (stalePlan) return failure(stalePlan);
+
+    const target = this.plan.snapshot.assumptions.find(
+      (assumption) => assumption.id === command.assumptionId,
+    );
+    if (!target) {
+      return failure({ code: "not_found", resource: "assumption", id: command.assumptionId });
+    }
+    if (target.evidence.some((item) => item.id === command.evidence.id)) {
+      return failure({
+        code: "invalid_operation",
+        message: `Assumption evidence ${command.evidence.id} already exists.`,
+      });
+    }
+
+    const assumptions = this.plan.snapshot.assumptions.map((assumption): Assumption =>
+      assumption.id === command.assumptionId
+        ? deepFreeze({
+            ...assumption,
+            evidence: [
+              ...assumption.evidence,
+              {
+                ...command.evidence,
+                attachedAt: command.occurredAt,
+                attachedBy: command.actor,
+              },
+            ],
+          })
+        : assumption,
+    );
+
+    return this.commitPlanMutation(
+      command,
+      { ...this.plan.snapshot, assumptions },
+      "assumption_evidence_attached",
+      `Attached evidence to assumption: ${target.text}`,
+    );
+  }
+
+  verifyAssumption(input: unknown): DomainResult<PlanRevision> {
+    const parsed = parseBoundary(VerifyAssumptionCommandSchema, input);
+    if (!parsed.ok) return parsed;
+    const command: VerifyAssumptionCommand = parsed.value;
+    const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
+    if (stale) return failure(stale);
+    const stalePlan = this.guardFreshPlan();
+    if (stalePlan) return failure(stalePlan);
+    if (command.actor.kind !== "human") {
+      return failure({
+        code: "human_verification_required",
+        actorKind: command.actor.kind,
+      });
+    }
+
+    const target = this.plan.snapshot.assumptions.find(
+      (assumption) => assumption.id === command.assumptionId,
+    );
+    if (!target) {
+      return failure({ code: "not_found", resource: "assumption", id: command.assumptionId });
+    }
+    if (target.status === "verified") {
+      return failure({ code: "invalid_operation", message: "Assumption is already verified." });
+    }
+
+    const assumptions = this.plan.snapshot.assumptions.map((assumption): Assumption =>
+      assumption.id === command.assumptionId
+        ? deepFreeze({
+            id: assumption.id,
+            text: assumption.text,
+            critical: assumption.critical,
+            status: "verified" as const,
+            evidence: assumption.evidence,
+            verification: {
+              verifiedAt: command.occurredAt,
+              verifiedBy: { ...command.actor, kind: "human" as const },
+              evidence: command.evidence,
+            },
+          })
+        : assumption,
+    );
+
+    return this.commitPlanMutation(
+      command,
+      { ...this.plan.snapshot, assumptions },
+      "assumption_verified",
+      `Verified assumption: ${target.text}`,
+    );
+  }
+
+  completeCheckpoint(input: unknown): DomainResult<PlanRevision> {
+    const parsed = parseBoundary(CompleteCheckpointCommandSchema, input);
+    if (!parsed.ok) return parsed;
+    const command: CompleteCheckpointCommand = parsed.value;
+    const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
+    if (stale) return failure(stale);
+    const stalePlan = this.guardFreshPlan();
+    if (stalePlan) return failure(stalePlan);
+    if (command.actor.kind !== "human") {
+      return failure({
+        code: "human_verification_required",
+        actorKind: command.actor.kind,
+      });
+    }
+
+    const target = this.plan.snapshot.checkpoints.find(
+      (checkpoint) => checkpoint.id === command.checkpointId,
+    );
+    if (!target) {
+      return failure({ code: "not_found", resource: "checkpoint", id: command.checkpointId });
+    }
+    if (target.status === "completed") {
+      return failure({ code: "invalid_operation", message: "Checkpoint is already completed." });
+    }
+
+    const checkpoints = this.plan.snapshot.checkpoints.map((checkpoint): Checkpoint =>
+      checkpoint.id === command.checkpointId
+        ? deepFreeze({
+            id: checkpoint.id,
+            label: checkpoint.label,
+            status: "completed" as const,
+            completedAt: command.occurredAt,
+            completedBy: { ...command.actor, kind: "human" as const },
+            evidence: command.evidence,
+          })
+        : checkpoint,
+    );
+
+    return this.commitPlanMutation(
+      command,
+      { ...this.plan.snapshot, checkpoints },
+      "checkpoint_completed",
+      `Completed checkpoint: ${target.label}`,
+    );
+  }
+
+  private commitPlanMutation(
+    command: Pick<VerifyAssumptionCommand, "actor" | "occurredAt">,
+    snapshot: PlanSnapshot,
+    type: "assumption_evidence_attached" | "assumption_verified" | "checkpoint_completed",
+    summary: string,
+  ): DomainResult<PlanRevision> {
+    const before = this.plan.revision;
+    const revision = before + 1;
+    const next = deepFreeze({
+      revision,
+      worldRevision: this.world.revision,
+      snapshot,
+      createdAt: command.occurredAt,
+      createdBy: command.actor,
+      reason: summary,
+    });
+    const activity = this.makeActivity({
+      occurredAt: command.occurredAt,
+      actor: command.actor,
+      type,
+      summary,
+      worldRevision: this.world.revision,
+      planRevision: revision,
+      reversibleChange: {
+        kind: "plan",
+        fromRevision: before,
+        toRevision: revision,
+        label: summary,
+      },
+    });
+
+    this.#planHistory.push(next);
+    this.#activityLedger.push(activity);
+    return success(next);
+  }
+
+  async requestApproval(input: unknown): Promise<DomainResult<ApprovalRequest>> {
+    const parsed = parseBoundary(RequestApprovalCommandSchema, input);
+    if (!parsed.ok) return parsed;
+    const command: RequestApprovalCommand = parsed.value;
+    const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
+    if (stale) return failure(stale);
+    const stalePlan = this.guardFreshPlan();
+    if (stalePlan) return failure(stalePlan);
+    const conflicts = detectConflicts(this.world, this.plan);
+    if (conflicts.length > 0) return failure({ code: "plan_not_ready", conflicts });
+
+    const digest = await digestPlanRevision(this.plan);
+    const changed = this.guardRevisions(
+      command.expectedWorldRevision,
+      command.expectedPlanRevision,
+    );
+    if (changed) return failure(changed);
+    const changedPlan = this.guardFreshPlan();
+    if (changedPlan) return failure(changedPlan);
+
+    const request = ApprovalRequestSchema.parse({
+      id: `approval-request-${this.#approvalRequests.length + 1}`,
+      worldRevision: this.world.revision,
+      planRevision: this.plan.revision,
+      planDigest: digest,
+      requestedAt: command.occurredAt,
+      requestedBy: command.actor,
+      note: command.note,
+    }) as ApprovalRequest;
+    deepFreeze(request);
+    const activity = this.makeActivity({
+      occurredAt: command.occurredAt,
+      actor: command.actor,
+      type: "approval_requested",
+      summary: `Requested approval for world ${request.worldRevision}, plan ${request.planRevision}.`,
+      worldRevision: this.world.revision,
+      planRevision: this.plan.revision,
+    });
+
+    this.#approvalRequests.push(request);
+    this.#activityLedger.push(activity);
+    return success(request);
+  }
+
+  async grantApproval(input: unknown): Promise<DomainResult<ApprovalArtifact>> {
+    const parsed = parseBoundary(GrantApprovalCommandSchema, input);
+    if (!parsed.ok) return parsed;
+    const command: GrantApprovalCommand = parsed.value;
+    const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
+    if (stale) return failure(stale);
+    if (command.actor.kind !== "human") {
+      return failure({ code: "human_approval_required", actorKind: command.actor.kind });
+    }
+    const stalePlan = this.guardFreshPlan();
+    if (stalePlan) return failure(stalePlan);
+
+    const request = this.#approvalRequests.find((candidate) => candidate.id === command.requestId);
+    if (!request) {
+      return failure({ code: "not_found", resource: "approval_request", id: command.requestId });
+    }
+    if (
+      request.worldRevision !== this.world.revision ||
+      request.planRevision !== this.plan.revision
+    ) {
+      return failure({ code: "approval_request_stale", requestId: request.id });
+    }
+    const existing = this.#approvals.find((candidate) => candidate.requestId === request.id);
+    if (existing) return failure({ code: "already_approved", approvalId: existing.id });
+    const conflicts = detectConflicts(this.world, this.plan);
+    if (conflicts.length > 0) return failure({ code: "plan_not_ready", conflicts });
+
+    const digest = await digestPlanRevision(this.plan);
+    const changed = this.guardRevisions(
+      command.expectedWorldRevision,
+      command.expectedPlanRevision,
+    );
+    if (changed) return failure(changed);
+    if (request.planDigest !== digest) {
+      return failure({ code: "approval_request_stale", requestId: request.id });
+    }
+    const nowExisting = this.#approvals.find((candidate) => candidate.requestId === request.id);
+    if (nowExisting) return failure({ code: "already_approved", approvalId: nowExisting.id });
+
+    const approval = ApprovalArtifactSchema.parse({
+      id: `approval-${this.#approvals.length + 1}`,
+      requestId: request.id,
+      worldRevision: this.world.revision,
+      planRevision: this.plan.revision,
+      planDigest: digest,
+      approvedAt: command.occurredAt,
+      approvedBy: { ...command.actor, kind: "human" as const },
+      note: command.note,
+    }) as ApprovalArtifact;
+    deepFreeze(approval);
+    const activity = this.makeActivity({
+      occurredAt: command.occurredAt,
+      actor: command.actor,
+      type: "plan_approved",
+      summary: `Approved exact world ${approval.worldRevision}, plan ${approval.planRevision}.`,
+      worldRevision: this.world.revision,
+      planRevision: this.plan.revision,
+    });
+
+    this.#approvals.push(approval);
+    this.#activityLedger.push(activity);
+    return success(approval);
+  }
+
+  rehearse(input: unknown): DomainResult<RehearsalResult> {
+    const parsed = parseBoundary(RehearseCommandSchema, input);
+    if (!parsed.ok) return parsed;
+    const command: RehearseCommand = parsed.value;
+    const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
+    if (stale) return failure(stale);
+
+    const conflicts = detectConflicts(this.world, this.plan);
+    const random = createRandom(
+      stableHash32({
+        world: this.world,
+        plan: this.plan,
+        scenario: command.scenario,
+        seed: command.seed,
+      }) ^ command.seed,
+    );
+    const shiftStart = this.world.snapshot.shift.startAt;
+    const tasks = [...this.plan.snapshot.tasks].sort(
+      (left, right) =>
+        Date.parse(left.startAt) - Date.parse(right.startAt) || left.id.localeCompare(right.id),
+    );
+    const taskDelays = new Map<string, number>();
+    const zoneClosures = new Map<string, number>();
+    for (const disruption of command.scenario.disruptions) {
+      if (disruption.type === "task_delay") {
+        taskDelays.set(
+          disruption.taskId,
+          (taskDelays.get(disruption.taskId) ?? 0) + disruption.delayMinutes,
+        );
+      } else {
+        zoneClosures.set(
+          disruption.zoneId,
+          Math.min(zoneClosures.get(disruption.zoneId) ?? disruption.atMinute, disruption.atMinute),
+        );
+      }
+    }
+
+    const endByTask = new Map<string, number>();
+    let completedTasks = 0;
+    let blockedTasks = 0;
+    let lateMinutes = 0;
+    let deadlineBreaches = 0;
+    const trace = tasks.map((task) => {
+      const plannedStart = minutesFrom(shiftStart, task.startAt);
+      const plannedEnd = minutesFrom(shiftStart, task.endAt);
+      const duration = plannedEnd - plannedStart;
+      const dependencyEnd = task.dependsOnTaskIds.reduce(
+        (latest, dependencyId) => Math.max(latest, endByTask.get(dependencyId) ?? plannedStart),
+        plannedStart,
+      );
+      const disruptionDelay = taskDelays.get(task.id) ?? 0;
+      const deterministicVariance = Math.floor(random() * 3);
+      const startMinute = Math.max(
+        plannedStart + disruptionDelay + deterministicVariance,
+        dependencyEnd,
+      );
+      const blockingReasons: string[] = conflicts
+        .filter(
+          (item) =>
+            item.taskIds.includes(task.id) &&
+            [
+              "closed_zone",
+              "unreachable_zone",
+              "invalid_reference",
+              "missing_required_skill",
+              "missing_required_checkpoint",
+              "person_unavailable",
+              "asset_unavailable",
+            ].includes(item.code),
+        )
+        .map((item) => item.code);
+      if (task.zoneId) {
+        const closureMinute = zoneClosures.get(task.zoneId);
+        if (closureMinute !== undefined && startMinute + duration > closureMinute) {
+          blockingReasons.push("scenario_zone_closure");
+        }
+      }
+      const blocked = blockingReasons.length > 0;
+      const endMinute = blocked ? startMinute : startMinute + duration;
+      endByTask.set(task.id, endMinute);
+
+      if (blocked) {
+        blockedTasks += 1;
+      } else {
+        completedTasks += 1;
+        lateMinutes += Math.max(0, endMinute - plannedEnd);
+        if (task.demandId) {
+          const demand = this.world.snapshot.shift.demands.find(
+            (candidate) => candidate.id === task.demandId,
+          );
+          if (demand && endMinute > minutesFrom(shiftStart, demand.deadline)) {
+            deadlineBreaches += 1;
+          }
+        }
+      }
+
+      return {
+        taskId: task.id,
+        status: blocked ? ("blocked" as const) : ("completed" as const),
+        startMinute,
+        endMinute,
+        note: blocked
+          ? `Blocked: ${[...new Set(blockingReasons)].sort().join(", ")}.`
+          : `Completed with ${disruptionDelay + deterministicVariance} minute(s) of modeled delay.`,
+      };
+    });
+    const runHash = stableHash32({
+      worldRevision: this.world.revision,
+      planRevision: this.plan.revision,
+      scenario: command.scenario,
+      seed: command.seed,
+      trace,
+    })
+      .toString(16)
+      .padStart(8, "0");
+    const result = RehearsalResultSchema.parse({
+      runId: `rehearsal-${runHash}`,
+      worldRevision: this.world.revision,
+      planRevision: this.plan.revision,
+      scenarioId: command.scenario.id,
+      seed: command.seed,
+      metrics: {
+        taskCount: tasks.length,
+        completedTasks,
+        blockedTasks,
+        lateMinutes,
+        deadlineBreaches,
+        blockingConflicts: conflicts.length,
+      },
+      trace,
+    }) as RehearsalResult;
+
+    return success(deepFreeze(result));
+  }
+
+  async generateBriefing(input: unknown): Promise<DomainResult<Briefing>> {
+    const parsed = parseBoundary(BriefingCommandSchema, input);
+    if (!parsed.ok) return parsed;
+    const command: BriefingCommand = parsed.value;
+    const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
+    if (stale) return failure(stale);
+    const stalePlan = this.guardFreshPlan();
+    if (stalePlan) return failure(stalePlan);
+    const conflicts = detectConflicts(this.world, this.plan);
+    if (conflicts.length > 0) return failure({ code: "plan_not_ready", conflicts });
+
+    const approval = [...this.#approvals]
+      .reverse()
+      .find(
+        (candidate) =>
+          candidate.worldRevision === this.world.revision &&
+          candidate.planRevision === this.plan.revision,
+      );
+    if (!approval) return failure({ code: "approval_required" });
+
+    const digest = await digestPlanRevision(this.plan);
+    const changed = this.guardRevisions(
+      command.expectedWorldRevision,
+      command.expectedPlanRevision,
+    );
+    if (changed) return failure(changed);
+    if (approval.planDigest !== digest) return failure({ code: "approval_required" });
+
+    const people = new Map(
+      this.world.snapshot.shift.people.map((person) => [person.id, person.name]),
+    );
+    const assets = new Map(this.world.snapshot.shift.assets.map((asset) => [asset.id, asset.name]));
+    const zones = new Map(this.world.snapshot.shift.zones.map((zone) => [zone.id, zone.name]));
+    const sortedTasks = [...this.plan.snapshot.tasks].sort(
+      (left, right) =>
+        Date.parse(left.startAt) - Date.parse(right.startAt) || left.id.localeCompare(right.id),
+    );
+    const assignments = sortedTasks.map((task) => {
+      const personNames =
+        task.assigneeIds.map((id) => people.get(id) ?? id).join(", ") || "unassigned";
+      const assetNames = task.assetIds.map((id) => assets.get(id) ?? id).join(", ") || "no asset";
+      const zoneName = task.zoneId ? (zones.get(task.zoneId) ?? task.zoneId) : "no zone";
+      return truncateText(
+        `${task.startAt}–${task.endAt}: ${task.title}; ${personNames}; ${assetNames}; ${zoneName}.`,
+        500,
+      );
+    });
+    const verifiedAssumptions = this.plan.snapshot.assumptions
+      .filter((assumption) => assumption.status === "verified")
+      .map((assumption) =>
+        truncateText(
+          `${assumption.text} — verified by ${assumption.verification.verifiedBy.name}: ${assumption.verification.evidence}`,
+          500,
+        ),
+      )
+      .sort();
+    const shift = this.world.snapshot.shift;
+    const title = `${shift.siteName} — ${this.plan.snapshot.title}`;
+    const shiftWindow = `${shift.startAt} to ${shift.endAt} (${shift.timezone})`;
+    const objective = this.plan.snapshot.objective;
+    const approvalText = `Approved by ${approval.approvedBy.name} at ${approval.approvedAt}.`;
+    const renderedText = [
+      title,
+      `Shift: ${shiftWindow}`,
+      `Objective: ${objective}`,
+      "Assignments:",
+      ...assignments.map((assignment) => `- ${assignment}`),
+      "Verified assumptions:",
+      ...(verifiedAssumptions.length > 0
+        ? verifiedAssumptions.map((assumption) => `- ${assumption}`)
+        : ["- None recorded."]),
+      approvalText,
+      `Fingerprint: world ${this.world.revision}, plan ${this.plan.revision}, sha256 ${digest}`,
+    ].join("\n");
+    const briefing = BriefingSchema.parse({
+      title,
+      fingerprint: {
+        worldRevision: this.world.revision,
+        planRevision: this.plan.revision,
+        planDigest: digest,
+      },
+      shiftWindow,
+      objective,
+      assignments,
+      verifiedAssumptions,
+      approval: approvalText,
+      renderedText,
+    }) as Briefing;
+
+    return success(deepFreeze(briefing));
+  }
+
+  undoLatest(input: unknown): DomainResult<UndoResult> {
+    const parsed = parseBoundary(UndoLatestCommandSchema, input);
+    if (!parsed.ok) return parsed;
+    const command: UndoLatestCommand = parsed.value;
+    const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
+    if (stale) return failure(stale);
+    const stalePlan = this.guardFreshPlan();
+    if (stalePlan) return failure(stalePlan);
+
+    const compensated = new Set(
+      this.#activityLedger.flatMap((entry) =>
+        entry.compensatesActivityId ? [entry.compensatesActivityId] : [],
+      ),
+    );
+    const target = [...this.#activityLedger]
+      .reverse()
+      .find((entry) => entry.reversibleChange?.kind === "plan" && !compensated.has(entry.id));
+    if (!target?.reversibleChange) return failure({ code: "no_reversible_change" });
+    if (target.id !== command.targetChangeId) {
+      return failure({
+        code: "target_change_mismatch",
+        targetChangeId: command.targetChangeId,
+        latestReversibleChangeId: target.id,
+      });
+    }
+
+    const change = target.reversibleChange;
+    const source = this.#planHistory.find((revision) => revision.revision === change.fromRevision);
+    if (!source) {
+      return failure({
+        code: "invalid_operation",
+        message: `Plan revision ${change.fromRevision} is unavailable for compensation.`,
+      });
+    }
+    const before = this.plan.revision;
+    const revision = before + 1;
+    const next = deepFreeze({
+      revision,
+      worldRevision: this.world.revision,
+      snapshot: source.snapshot,
+      createdAt: command.occurredAt,
+      createdBy: command.actor,
+      reason: `Undo: ${change.label}`,
+    });
+    const activity = this.makeActivity({
+      occurredAt: command.occurredAt,
+      actor: command.actor,
+      type: "undo_applied",
+      summary: `Undid "${change.label}" by restoring plan content as revision ${revision}.`,
+      worldRevision: this.world.revision,
+      planRevision: revision,
+      reversibleChange: {
+        kind: "plan",
+        fromRevision: before,
+        toRevision: revision,
+        label: `Undo ${change.label}`,
+      },
+      compensatesActivityId: target.id,
+    });
+
+    this.#planHistory.push(next);
+    this.#activityLedger.push(activity);
+    return success({
+      activityId: target.id,
+      label: change.label,
+      kind: "plan",
+      restoredAsRevision: revision,
+    });
+  }
+}
