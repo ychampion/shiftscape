@@ -29,7 +29,7 @@ const baselineRoute: SiteRoute = {
   id: "route-gate-a-baseline",
   name: "Gate A crossing route",
   entryGateId: "gate-a",
-  nominalSpeedMmPerSecond: 4_000,
+  nominalSpeedMmPerSecond: 500,
   reverseSegmentIndexes: [4, 6],
   points: [
     p(0, 15),
@@ -48,7 +48,7 @@ const gateBRoute: SiteRoute = {
   id: "route-gate-b-north-loop",
   name: "Gate B north perimeter loop",
   entryGateId: "gate-b",
-  nominalSpeedMmPerSecond: 4_000,
+  nominalSpeedMmPerSecond: 500,
   reverseSegmentIndexes: [],
   points: [
     p(105, 65),
@@ -67,7 +67,7 @@ const recoveredRoute: SiteRoute = {
   id: "route-gate-a-recovered-loop",
   name: "Gate A north-in south-out loop",
   entryGateId: "gate-a",
-  nominalSpeedMmPerSecond: 4_000,
+  nominalSpeedMmPerSecond: 500,
   reverseSegmentIndexes: [],
   points: [
     p(0, 15),
@@ -176,7 +176,7 @@ export function createRiversideWorld(): SiteWorld {
       {
         id: "barrier-sidewalk",
         name: "Public protection barrier",
-        path: { id: "barrier-sidewalk-path", points: [p(99, 0), p(99, 85)] },
+        path: { id: "barrier-sidewalk-path", points: [p(99, 0), p(99, 55)] },
         clearanceMm: 500,
         movable: false,
       },
@@ -193,7 +193,7 @@ export function createRiversideWorld(): SiteWorld {
         crewId: "crew-formwork",
         name: "Formwork crew crossing",
         path: { id: "worker-path-formwork", points: [p(35, 32), p(75, 32)] },
-        activeWindows: [{ startSecond: 40, endSecond: 620 }],
+        activeWindows: [{ startSecond: 1_600, endSecond: 6_600 }],
         walkingSpeedMmPerSecond: 1_300,
         memberCount: 6,
       },
@@ -202,7 +202,7 @@ export function createRiversideWorld(): SiteWorld {
         crewId: "crew-pump",
         name: "Pump crew approach",
         path: { id: "worker-path-pump", points: [p(66, 37), p(72, 42)] },
-        activeWindows: [{ startSecond: 120, endSecond: 720 }],
+        activeWindows: [{ startSecond: 1_600, endSecond: 6_600 }],
         walkingSpeedMmPerSecond: 900,
         memberCount: 3,
       },
@@ -212,60 +212,62 @@ export function createRiversideWorld(): SiteWorld {
         id: "truck-01",
         label: "Mixer 01",
         capacityCubicYards: 10,
-        arrivalWindow: { startSecond: 40, endSecond: 100 },
+        arrivalWindow: { startSecond: 1_700, endSecond: 1_900 },
       },
       {
         id: "truck-02",
         label: "Mixer 02",
         capacityCubicYards: 10,
-        arrivalWindow: { startSecond: 60, endSecond: 150 },
+        arrivalWindow: { startSecond: 1_950, endSecond: 2_400 },
       },
       {
         id: "truck-03",
         label: "Mixer 03",
         capacityCubicYards: 10,
-        arrivalWindow: { startSecond: 80, endSecond: 220 },
+        arrivalWindow: { startSecond: 2_250, endSecond: 2_850 },
       },
       {
         id: "truck-04",
         label: "Mixer 04",
         capacityCubicYards: 10,
-        arrivalWindow: { startSecond: 100, endSecond: 290 },
+        arrivalWindow: { startSecond: 2_550, endSecond: 3_350 },
       },
       {
         id: "truck-05",
         label: "Mixer 05",
         capacityCubicYards: 10,
-        arrivalWindow: { startSecond: 120, endSecond: 360 },
+        arrivalWindow: { startSecond: 2_850, endSecond: 3_850 },
       },
       {
         id: "truck-06",
         label: "Mixer 06",
         capacityCubicYards: 10,
-        arrivalWindow: { startSecond: 140, endSecond: 430 },
+        arrivalWindow: { startSecond: 3_150, endSecond: 4_350 },
       },
       {
         id: "truck-07",
         label: "Mixer 07",
         capacityCubicYards: 10,
-        arrivalWindow: { startSecond: 160, endSecond: 500 },
+        arrivalWindow: { startSecond: 3_450, endSecond: 4_850 },
       },
       {
         id: "truck-08",
         label: "Mixer 08",
         capacityCubicYards: 10,
-        arrivalWindow: { startSecond: 180, endSecond: 570 },
+        arrivalWindow: { startSecond: 3_750, endSecond: 5_400 },
       },
     ],
     pourRequirement: {
       zoneId: "zone-pour-east-wing",
       requiredVolumeCubicYards: 80,
+      plannedPumpRateCubicYardsPerHour: 75,
+      dischargeCapacity: 1,
     },
     lockedConstraints: [],
     notes: [],
     settings: {
       timeStepSeconds: 1,
-      horizonSeconds: 900,
+      horizonSeconds: 7_200,
       truckRadiusMm: 1_500,
       workerVehicleClearanceMm: 6_000,
       vehicleVehicleClearanceMm: 3_000,
@@ -284,7 +286,7 @@ function movementsFor(
     routeId: route.id,
     scheduledArrivalSecond,
     serviceAtDistanceMm: distanceToVertex(route, serviceVertexIndex),
-    serviceDwellSeconds: 120,
+    serviceDwellSeconds: 480,
   }));
 }
 
@@ -292,7 +294,11 @@ export const riversideBaselinePlan: ShiftPlan = {
   id: "plan-riverside-baseline-r4",
   title: "Issued pour sequence · revision 4",
   revision: 4,
-  movements: movementsFor(baselineRoute, [60, 80, 100, 120, 140, 160, 180, 200], 5),
+  movements: movementsFor(
+    baselineRoute,
+    [1_800, 2_100, 2_400, 2_700, 3_000, 3_300, 3_600, 3_900],
+    5,
+  ),
 };
 
 export const riversideGateBProposal: PlanProposal = {
@@ -305,7 +311,11 @@ export const riversideGateBProposal: PlanProposal = {
     id: "plan-gate-b-north-loop",
     title: "Gate B north-perimeter sequence",
     revision: 5,
-    movements: movementsFor(gateBRoute, [60, 115, 170, 225, 280, 335, 390, 445], 4),
+    movements: movementsFor(
+      gateBRoute,
+      [1_800, 2_304, 2_808, 3_312, 3_816, 4_320, 4_824, 5_328],
+      4,
+    ),
   },
   rationale: [
     "Separate mixer arrivals by the Gate B headway.",
@@ -351,12 +361,16 @@ export const riversideRecoveredProposal: PlanProposal = {
   title: "Recover through Gate A with a north-in, south-out loop",
   createdAt: "2026-08-26T17:44:08.000Z",
   baseWorldRevision: 13,
-  basePlanRevision: 4,
+  basePlanRevision: 5,
   plan: {
     id: "plan-gate-a-recovered-loop",
     title: "Gate A protected-loop sequence",
     revision: 6,
-    movements: movementsFor(recoveredRoute, [60, 125, 190, 255, 320, 385, 450, 515], 5),
+    movements: movementsFor(
+      recoveredRoute,
+      [1_800, 2_304, 2_808, 3_312, 3_816, 4_320, 4_824, 5_328],
+      5,
+    ),
   },
   rationale: [
     "Honor the locked Gate B and public-sidewalk constraints.",
@@ -388,12 +402,13 @@ export interface RiversideScenario {
 export function createRiversideScenario(): RiversideScenario {
   const initialWorld = createRiversideWorld();
   const applied = applyWorldEvent(initialWorld, riversideHumanConstraintEvent);
+  const constrainedWorld = { ...applied.world, planRevision: 5 };
   return {
     initialWorld,
     baselinePlan: riversideBaselinePlan,
     firstProposal: riversideGateBProposal,
     humanConstraintEvent: riversideHumanConstraintEvent,
-    constrainedWorld: applied.world,
+    constrainedWorld,
     appliedHumanEvent: applied.receipt,
     recoveredProposal: riversideRecoveredProposal,
   };

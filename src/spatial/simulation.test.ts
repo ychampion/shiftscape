@@ -3,35 +3,113 @@ import { describe, expect, it } from "vitest";
 import {
   createRiversideScenario,
   riversideBaselinePlan,
+  riversideGateBProposal,
   riversideRecoveredProposal,
 } from "../site/index.js";
 import { rehearseProposal, runSimulation, type ShiftPlan, type SiteWorld } from "./index.js";
 
+const baselineGoldenMetrics = {
+  conflictCount: 264,
+  criticalConflictCount: 235,
+  blockingConflictCount: 235,
+  blockageDurationSeconds: 583,
+  emergencyAccessBlockageSeconds: 583,
+  publicSidewalkBlockageSeconds: 0,
+  reversingCount: 16,
+  totalQueueSeconds: 5_712,
+  totalGateQueueSeconds: 0,
+  totalServiceQueueSeconds: 5_712,
+  averageQueueSeconds: 714,
+  maximumQueueLength: 3,
+  maximumGateQueueLength: 0,
+  maximumServiceQueueLength: 3,
+  workerVehicleProximityEvents: 172,
+  minimumWorkerVehicleClearanceMm: -1_451,
+  craneZoneViolations: 15,
+  craneZoneViolationSeconds: 3_356,
+  vehicleOverlapEvents: 16,
+  minimumVehicleClearanceMm: -2_891,
+  averageTruckTurnaroundSeconds: 1_567,
+  maximumTruckTurnaroundSeconds: 2_281,
+  pourIdleSeconds: 168,
+  firstUnloadStartSecond: 2_027,
+  lastUnloadCompleteSecond: 6_035,
+  completedTruckCount: 8,
+  requiredConcreteVolumeCubicYards: 80,
+  deliveredConcreteVolumeCubicYards: 80,
+  remainingConcreteVolumeCubicYards: 0,
+  concreteVolumeRequirementMet: true,
+} as const;
+
+const gateBGoldenMetrics = {
+  conflictCount: 7,
+  criticalConflictCount: 0,
+  blockingConflictCount: 0,
+  blockageDurationSeconds: 0,
+  emergencyAccessBlockageSeconds: 0,
+  publicSidewalkBlockageSeconds: 0,
+  reversingCount: 0,
+  totalQueueSeconds: 0,
+  totalGateQueueSeconds: 0,
+  totalServiceQueueSeconds: 0,
+  averageQueueSeconds: 0,
+  maximumQueueLength: 0,
+  maximumGateQueueLength: 0,
+  maximumServiceQueueLength: 0,
+  workerVehicleProximityEvents: 0,
+  minimumWorkerVehicleClearanceMm: null,
+  craneZoneViolations: 0,
+  craneZoneViolationSeconds: 0,
+  vehicleOverlapEvents: 0,
+  minimumVehicleClearanceMm: 1_508,
+  averageTruckTurnaroundSeconds: 942,
+  maximumTruckTurnaroundSeconds: 942,
+  pourIdleSeconds: 168,
+  firstUnloadStartSecond: 2_033,
+  lastUnloadCompleteSecond: 6_041,
+  completedTruckCount: 8,
+  requiredConcreteVolumeCubicYards: 80,
+  deliveredConcreteVolumeCubicYards: 80,
+  remainingConcreteVolumeCubicYards: 0,
+  concreteVolumeRequirementMet: true,
+} as const;
+
+const recoveredGoldenMetrics = {
+  ...gateBGoldenMetrics,
+  conflictCount: 0,
+  minimumVehicleClearanceMm: null,
+  averageTruckTurnaroundSeconds: 894,
+  maximumTruckTurnaroundSeconds: 894,
+  firstUnloadStartSecond: 2_056,
+  lastUnloadCompleteSecond: 6_064,
+} as const;
+
 describe("fixed-step spatial rehearsal", () => {
-  it("is byte-for-byte deterministic and calculates a materially safer recovery", () => {
+  it("locks exact golden baseline, Gate B, and recovered rehearsal metrics", () => {
     const scenario = createRiversideScenario();
     const baseline = runSimulation(scenario.initialWorld, scenario.baselinePlan);
     const replay = runSimulation(scenario.initialWorld, scenario.baselinePlan);
+    const gateB = runSimulation(scenario.initialWorld, riversideGateBProposal.plan);
     const recovered = rehearseProposal(scenario.constrainedWorld, scenario.recoveredProposal);
 
     expect(JSON.stringify(replay)).toBe(JSON.stringify(baseline));
     expect(recovered.status).toBe("simulated");
     if (recovered.status !== "simulated") throw new Error("Recovered proposal unexpectedly stale.");
-    expect(recovered.metrics.conflictCount).toBeLessThan(baseline.metrics.conflictCount);
-    expect(recovered.metrics.blockageDurationSeconds).toBeLessThan(
-      baseline.metrics.blockageDurationSeconds,
-    );
-    expect(recovered.metrics.reversingCount).toBeLessThan(baseline.metrics.reversingCount);
-    expect(recovered.metrics.totalQueueSeconds).toBeLessThan(baseline.metrics.totalQueueSeconds);
-    expect(recovered.metrics.workerVehicleProximityEvents).toBeLessThan(
-      baseline.metrics.workerVehicleProximityEvents,
-    );
-    expect(recovered.metrics.craneZoneViolations).toBeLessThan(
-      baseline.metrics.craneZoneViolations,
-    );
-    expect(recovered.metrics.averageTruckTurnaroundSeconds).toBeLessThan(
-      baseline.metrics.averageTruckTurnaroundSeconds,
-    );
+    expect(baseline.metrics).toEqual(baselineGoldenMetrics);
+    expect(gateB.metrics).toEqual(gateBGoldenMetrics);
+    expect(recovered.metrics).toEqual(recoveredGoldenMetrics);
+    expect(baseline.truckRuns.map((run) => run.serviceQueueSeconds)).toEqual([
+      0, 204, 408, 612, 816, 1_020, 1_224, 1_428,
+    ]);
+    expect(baseline.truckRuns.map((run) => run.serviceStartSecond)).toEqual([
+      2_027, 2_531, 3_035, 3_539, 4_043, 4_547, 5_051, 5_555,
+    ]);
+    expect(gateB.truckRuns.map((run) => run.serviceStartSecond)).toEqual([
+      2_033, 2_537, 3_041, 3_545, 4_049, 4_553, 5_057, 5_561,
+    ]);
+    expect(recovered.truckRuns.map((run) => run.serviceStartSecond)).toEqual([
+      2_056, 2_560, 3_064, 3_568, 4_072, 4_576, 5_080, 5_584,
+    ]);
     expect(scenario.initialWorld.trucks).toHaveLength(8);
     expect(
       scenario.initialWorld.trucks.reduce((total, truck) => total + truck.capacityCubicYards, 0),
@@ -44,12 +122,6 @@ describe("fixed-step spatial rehearsal", () => {
     expect(recovered.metrics.deliveredConcreteVolumeCubicYards).toBe(80);
     expect(recovered.metrics.remainingConcreteVolumeCubicYards).toBe(0);
     expect(recovered.metrics.concreteVolumeRequirementMet).toBe(true);
-    expect(recovered.metrics.criticalConflictCount).toBe(0);
-    expect(recovered.metrics.blockageDurationSeconds).toBe(0);
-    expect(recovered.metrics.reversingCount).toBe(0);
-    expect(recovered.metrics.totalQueueSeconds).toBe(0);
-    expect(recovered.metrics.workerVehicleProximityEvents).toBe(0);
-    expect(recovered.metrics.craneZoneViolations).toBe(0);
     expect(
       baseline.events.every(
         (event) => Number.isSafeInteger(event.focus.x) && Number.isSafeInteger(event.focus.z),
@@ -92,20 +164,39 @@ describe("fixed-step spatial rehearsal", () => {
     expect(changed.events.filter((event) => event.kind === "barrier_conflict")).toHaveLength(0);
   });
 
-  it("derives gate queue time from arrival timing", () => {
+  it("separates gate queue time from capacity-one discharge queue time", () => {
     const scenario = createRiversideScenario();
-    const congested = runSimulation(scenario.initialWorld, riversideBaselinePlan);
-    const staggeredPlan: ShiftPlan = {
-      ...riversideBaselinePlan,
-      id: "timing-variant",
-      movements: riversideBaselinePlan.movements.map((movement, index) => ({
-        ...movement,
-        scheduledArrivalSecond: 60 + index * 70,
-      })),
+    const gateConstrainedWorld: SiteWorld = {
+      ...scenario.initialWorld,
+      gates: scenario.initialWorld.gates.map((gate) =>
+        gate.id === "gate-a" ? { ...gate, entryHeadwaySeconds: 360 } : gate,
+      ),
     };
-    const staggered = runSimulation(scenario.initialWorld, staggeredPlan);
-    expect(congested.metrics.totalQueueSeconds).toBeGreaterThan(0);
-    expect(staggered.metrics.totalQueueSeconds).toBe(0);
+    const baseline = runSimulation(scenario.initialWorld, riversideBaselinePlan);
+    const constrained = runSimulation(gateConstrainedWorld, riversideBaselinePlan);
+
+    expect(baseline.metrics.totalGateQueueSeconds).toBe(0);
+    expect(baseline.metrics.totalServiceQueueSeconds).toBe(5_712);
+    expect(constrained.metrics.totalGateQueueSeconds).toBe(1_680);
+    expect(constrained.metrics.totalServiceQueueSeconds).toBe(4_032);
+    expect(constrained.metrics.totalQueueSeconds).toBe(
+      constrained.metrics.totalGateQueueSeconds + constrained.metrics.totalServiceQueueSeconds,
+    );
+  });
+
+  it("rejects any persisted dwell that does not match the server-owned pump rate", () => {
+    const scenario = createRiversideScenario();
+    const tamperedPlan: ShiftPlan = {
+      ...riversideBaselinePlan,
+      id: "tampered-dwell-plan",
+      movements: riversideBaselinePlan.movements.map((movement, index) =>
+        index === 0 ? { ...movement, serviceDwellSeconds: 60 } : movement,
+      ),
+    };
+
+    expect(() => runSimulation(scenario.initialWorld, tamperedPlan)).toThrow(
+      "must be server-derived as 480 seconds",
+    );
   });
 
   it("derives delivered volume from completed mixer runs", () => {

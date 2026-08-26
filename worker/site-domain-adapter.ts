@@ -14,6 +14,8 @@ import type {
   PointMm,
   ProposalUncertainty,
   SimulationEvent,
+  SimulationMetrics,
+  SiteWorld,
   WorldChange,
   WorldEvent,
 } from "../src/spatial/index.js";
@@ -43,7 +45,6 @@ export interface PourMovementDecision {
   readonly truckId: string;
   readonly routeId: string;
   readonly scheduledArrivalSecond: number;
-  readonly serviceDwellSeconds: number;
 }
 
 export interface ProposalUncertaintyDecision {
@@ -67,7 +68,6 @@ export type ProposalChangeDecision =
   | Readonly<{ kind: "schedule_truck"; movement: PourMovementDecision }>
   | Readonly<{ kind: "reschedule_truck"; truckId: string; scheduledArrivalSecond: number }>
   | Readonly<{ kind: "reroute_truck"; truckId: string; routeId: string }>
-  | Readonly<{ kind: "set_service_dwell"; truckId: string; serviceDwellSeconds: number }>
   | Readonly<{ kind: "remove_truck"; truckId: string }>;
 
 export interface ReviseProposalCommand {
@@ -165,7 +165,6 @@ function mapMovement(movement: CreatePourProposalBody["movements"][number]): Pou
     truckId: movement.truck_id,
     routeId: movement.route_id,
     scheduledArrivalSecond: movement.scheduled_arrival_second,
-    serviceDwellSeconds: movement.service_dwell_seconds,
   };
 }
 
@@ -206,12 +205,6 @@ export function mapReviseProposal(body: RevisePourProposalBody): ReviseProposalC
           };
         case "reroute_truck":
           return { kind: change.kind, truckId: change.truck_id, routeId: change.route_id };
-        case "set_service_dwell":
-          return {
-            kind: change.kind,
-            truckId: change.truck_id,
-            serviceDwellSeconds: change.service_dwell_seconds,
-          };
         case "remove_truck":
           return { kind: change.kind, truckId: change.truck_id };
       }
@@ -433,7 +426,13 @@ export function projectFullSiteContext(
   state?: SiteRoomStateSource,
 ): SiteFullContext {
   const head = projectSiteContextHead(context);
-  const latestBriefing = state?.briefings.at(-1);
+  const latestBriefing = [...(state?.briefings ?? [])]
+    .reverse()
+    .find(
+      (briefing) =>
+        briefing.worldRevision === context.world.revision &&
+        briefing.planRevision === context.plan.revision,
+    );
   return {
     ...head,
     world: wireObject(context.world) as SiteFullContext["world"],
@@ -535,6 +534,47 @@ function compactEvent(event: SimulationEvent): SiteJsonValue {
   };
 }
 
+function compactMetrics(metrics: RehearsalArtifact["report"]["metrics"]): SiteJsonValue {
+  return {
+    conflicts: metrics.conflictCount,
+    critical_conflicts: metrics.criticalConflictCount,
+    blocking_conflicts: metrics.blockingConflictCount,
+    blockage_seconds: metrics.blockageDurationSeconds,
+    reversing: metrics.reversingCount,
+    queue_seconds: metrics.totalQueueSeconds,
+    gate_queue_seconds: metrics.totalGateQueueSeconds,
+    service_queue_seconds: metrics.totalServiceQueueSeconds,
+    maximum_queue_length: metrics.maximumQueueLength,
+    worker_proximity_events: metrics.workerVehicleProximityEvents,
+    crane_violations: metrics.craneZoneViolations,
+    vehicle_overlap_events: metrics.vehicleOverlapEvents,
+    average_turnaround_seconds: metrics.averageTruckTurnaroundSeconds,
+    pour_idle_seconds: metrics.pourIdleSeconds,
+    last_unload_complete_second: metrics.lastUnloadCompleteSecond,
+    completed_trucks: metrics.completedTruckCount,
+    delivered_cubic_yards: metrics.deliveredConcreteVolumeCubicYards,
+  };
+}
+
+function compactMetricDelta(
+  baseline: SimulationMetrics,
+  candidate: SimulationMetrics,
+): SiteJsonValue {
+  return {
+    conflicts: candidate.conflictCount - baseline.conflictCount,
+    critical_conflicts: candidate.criticalConflictCount - baseline.criticalConflictCount,
+    blockage_seconds: candidate.blockageDurationSeconds - baseline.blockageDurationSeconds,
+    reversing: candidate.reversingCount - baseline.reversingCount,
+    queue_seconds: candidate.totalQueueSeconds - baseline.totalQueueSeconds,
+    worker_proximity_events:
+      candidate.workerVehicleProximityEvents - baseline.workerVehicleProximityEvents,
+    crane_violations: candidate.craneZoneViolations - baseline.craneZoneViolations,
+    vehicle_overlap_events: candidate.vehicleOverlapEvents - baseline.vehicleOverlapEvents,
+    average_turnaround_seconds:
+      candidate.averageTruckTurnaroundSeconds - baseline.averageTruckTurnaroundSeconds,
+  };
+}
+
 function contextSection(
   context: RoomContext,
   state: SiteRoomState | undefined,
@@ -581,13 +621,20 @@ function contextSection(
       };
     }
     case "rehearsals": {
-      const rehearsal = context.latestRehearsal;
+      const rehearsal =
+        context.candidateRehearsal ?? context.baselineRehearsal ?? context.latestRehearsal;
       if (rehearsal === undefined) return null;
+      const baseline = context.baselineRehearsal;
       return {
         id: rehearsal.id,
         proposal_id: rehearsal.proposalId ?? null,
-        metrics: toSiteWireValue(rehearsal.report.metrics),
-        events: rehearsal.report.events.slice(0, 6).map(compactEvent),
+        metrics: compactMetrics(rehearsal.report.metrics),
+        ...(baseline === undefined || baseline.id === rehearsal.id
+          ? {}
+          : {
+              vs_baseline: compactMetricDelta(baseline.report.metrics, rehearsal.report.metrics),
+            }),
+        events: rehearsal.report.events.slice(0, 1).map(compactEvent),
       };
     }
     case "routes":
@@ -596,7 +643,8 @@ function contextSection(
         name: route.name,
         entry_gate_id: route.entryGateId,
         nominal_speed_mm_per_second: route.nominalSpeedMmPerSecond,
-        reversing_segment_count: route.reverseSegmentIndexes.length,
+        reversing_segment_indexes: route.reverseSegmentIndexes,
+        points_mm: route.points.map((point) => [point.x, point.z]),
       }));
     case "world":
       return {
@@ -615,6 +663,7 @@ function contextSection(
           name: barrier.name,
           movable: barrier.movable,
         })),
+        crane_id: world.crane.id,
         truck_ids: world.trucks.map((truck) => truck.id),
         crew_ids: world.crews.map((crew) => crew.crewId),
         note_ids: world.notes.map((note) => note.id),
@@ -624,10 +673,106 @@ function contextSection(
   }
 }
 
+function exactObjectProjection(world: SiteWorld, objectId: string): SiteJsonValue | undefined {
+  if (world.id === objectId) {
+    return {
+      kind: "site",
+      name: world.name,
+      bounds_mm: world.bounds.points.map((point) => [point.x, point.z]),
+    };
+  }
+  const gate = world.gates.find((candidate) => candidate.id === objectId);
+  if (gate !== undefined) {
+    return {
+      kind: "gate",
+      name: gate.name,
+      state: gate.state,
+      position_mm: toSiteWireValue(gate.position),
+      width_mm: gate.widthMm,
+      entry_headway_seconds: gate.entryHeadwaySeconds,
+    };
+  }
+  const route = world.routes.find((candidate) => candidate.id === objectId);
+  if (route !== undefined) {
+    return {
+      kind: "route",
+      name: route.name,
+      entry_gate_id: route.entryGateId,
+      nominal_speed_mm_per_second: route.nominalSpeedMmPerSecond,
+      reversing_segment_indexes: route.reverseSegmentIndexes,
+      points_mm: route.points.map((point) => toSiteWireValue(point)),
+    };
+  }
+  const zone = world.zones.find((candidate) => candidate.id === objectId);
+  if (zone !== undefined) {
+    return {
+      kind: "zone",
+      name: zone.name,
+      zone_kind: zone.kind,
+      access: zone.access,
+      polygon_mm: zone.polygon.points.map((point) => toSiteWireValue(point)),
+    };
+  }
+  const barrier = world.barriers.find((candidate) => candidate.id === objectId);
+  if (barrier !== undefined) {
+    return {
+      kind: "barrier",
+      name: barrier.name,
+      movable: barrier.movable,
+      clearance_mm: barrier.clearanceMm,
+      path_mm: barrier.path.points.map((point) => toSiteWireValue(point)),
+    };
+  }
+  if (world.crane.id === objectId) {
+    return {
+      kind: "crane",
+      name: world.crane.name,
+      centre_mm: toSiteWireValue(world.crane.centre),
+      exclusion_radius_mm: world.crane.exclusionRadiusMm,
+    };
+  }
+  const crew = world.crews.find(
+    (candidate) => candidate.id === objectId || candidate.crewId === objectId,
+  );
+  if (crew !== undefined) {
+    return {
+      kind: "crew_path",
+      id: crew.id,
+      crew_id: crew.crewId,
+      name: crew.name,
+      path_mm: crew.path.points.map((point) => toSiteWireValue(point)),
+      active_windows: toSiteWireValue(crew.activeWindows),
+      walking_speed_mm_per_second: crew.walkingSpeedMmPerSecond,
+      member_count: crew.memberCount,
+    };
+  }
+  const truck = world.trucks.find((candidate) => candidate.id === objectId);
+  if (truck !== undefined) {
+    return {
+      kind: "concrete_truck",
+      label: truck.label,
+      capacity_cubic_yards: truck.capacityCubicYards,
+      arrival_window: toSiteWireValue(truck.arrivalWindow),
+    };
+  }
+  const note = world.notes.find((candidate) => candidate.id === objectId);
+  if (note !== undefined) {
+    return {
+      kind: "spatial_note",
+      text: note.text,
+      position_mm: toSiteWireValue(note.position),
+      severity: note.severity,
+      source_event_id: note.sourceEventId,
+    };
+  }
+  return undefined;
+}
+
 export function projectCompactSiteState(
   context: RoomContext,
   include: readonly string[],
   state?: SiteRoomState,
+  objectIds: readonly string[] = [],
 ): SiteToolResult {
   const head = projectSiteContextHead(context);
   const result: Record<string, SiteJsonValue> = {
@@ -636,14 +781,47 @@ export function projectCompactSiteState(
     summary: `${context.world.snapshot.name} is at W${head.world_revision}/P${head.plan_revision}.`,
     ...wireObject(head),
   };
-  const requested = include.length === 0 ? ["world"] : [...include];
+  const uniqueObjectIds = [...new Set(objectIds)];
+  const projectedObjects = uniqueObjectIds.flatMap((objectId) => {
+    const projection = exactObjectProjection(context.world.snapshot, objectId);
+    return projection === undefined ? [] : [{ objectId, projection }];
+  });
+  const unknownObjectIds = uniqueObjectIds.filter(
+    (objectId) => !projectedObjects.some((entry) => entry.objectId === objectId),
+  );
+  if (unknownObjectIds.length > 0) result.unknown_object_ids = unknownObjectIds;
+
+  const objects: Record<string, SiteJsonValue> = {};
+  const geometryReserve = include.length === 0 ? 0 : 220;
+  for (const { objectId, projection } of projectedObjects) {
+    const candidateObjects = { ...objects, [objectId]: projection };
+    const candidateOmittedIds = projectedObjects
+      .map((entry) => entry.objectId)
+      .filter((candidateId) => !Object.hasOwn(candidateObjects, candidateId));
+    const candidate = {
+      ...result,
+      objects: candidateObjects,
+      ...(candidateOmittedIds.length === 0 ? {} : { omitted_object_ids: candidateOmittedIds }),
+    };
+    if (JSON.stringify(candidate).length <= SITE_TOOL_OUTPUT_BUDGET_CHARS - geometryReserve) {
+      objects[objectId] = projection;
+    }
+  }
+  const omittedObjectIds = projectedObjects
+    .map((entry) => entry.objectId)
+    .filter((objectId) => !Object.hasOwn(objects, objectId));
+  if (uniqueObjectIds.length > 0) result.objects = objects;
+  if (omittedObjectIds.length > 0) result.omitted_object_ids = omittedObjectIds;
+
+  const requested = include.length === 0 && uniqueObjectIds.length === 0 ? ["world"] : [...include];
   const baseResult = { ...result };
   const omitted: string[] = [];
+  const omissionReserve = requested.length === 1 ? 0 : 220;
 
   for (const section of requested) {
     const value = contextSection(context, state, section);
     const candidate = { ...result, [section]: value };
-    if (JSON.stringify(candidate).length <= SITE_TOOL_OUTPUT_BUDGET_CHARS - 220) {
+    if (JSON.stringify(candidate).length <= SITE_TOOL_OUTPUT_BUDGET_CHARS - omissionReserve) {
       result[section] = value;
     } else {
       omitted.push(section);

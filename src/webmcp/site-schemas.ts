@@ -67,16 +67,10 @@ const secondOffset = {
   maximum: 43_200,
 } as const;
 
-const serviceDwell = {
-  type: "integer",
-  minimum: 60,
-  maximum: 3_600,
-} as const;
-
 const movement = {
   type: "object",
   additionalProperties: false,
-  required: ["truck_id", "route_id", "scheduled_arrival_second", "service_dwell_seconds"],
+  required: ["truck_id", "route_id", "scheduled_arrival_second"],
   properties: {
     truck_id: {
       ...identifier,
@@ -89,10 +83,6 @@ const movement = {
     scheduled_arrival_second: {
       ...secondOffset,
       description: "Arrival offset in seconds from shift start.",
-    },
-    service_dwell_seconds: {
-      ...serviceDwell,
-      description: "Planned service dwell in seconds.",
     },
   },
 } as const;
@@ -156,16 +146,6 @@ const planChange = {
     {
       type: "object",
       additionalProperties: false,
-      required: ["kind", "truck_id", "service_dwell_seconds"],
-      properties: {
-        kind: { const: "set_service_dwell" },
-        truck_id: identifier,
-        service_dwell_seconds: serviceDwell,
-      },
-    },
-    {
-      type: "object",
-      additionalProperties: false,
       required: ["kind", "truck_id"],
       properties: {
         kind: { const: "remove_truck" },
@@ -186,6 +166,14 @@ export const SITE_TOOL_INPUT_SCHEMAS = {
       known_plan_revision: {
         ...revision,
         description: "Last plan revision already held by the caller.",
+      },
+      object_ids: {
+        type: "array",
+        maxItems: 12,
+        uniqueItems: true,
+        description:
+          "Optional stable server-owned object IDs. Returns their exact read-only geometry in objects.",
+        items: identifier,
       },
       include: {
         type: "array",

@@ -32,6 +32,8 @@ export interface SiteMutationInput extends ExactSiteRevisionInput {
 export interface ReadSiteStateInput {
   readonly known_world_revision?: number;
   readonly known_plan_revision?: number;
+  /** Up to 12 exact server-owned object IDs for a bounded geometry projection. */
+  readonly object_ids?: readonly string[];
   readonly include?: readonly (
     "activity" | "constraints" | "plan" | "proposal" | "rehearsals" | "routes" | "world"
   )[];
@@ -43,7 +45,6 @@ export interface PourMovementInput {
   /** Existing server-owned route identifier read from the live site context. */
   readonly route_id: string;
   readonly scheduled_arrival_second: number;
-  readonly service_dwell_seconds: number;
 }
 
 export interface ProposalUncertaintyInput {
@@ -74,11 +75,6 @@ export type PourPlanChangeInput =
       readonly kind: "reroute_truck";
       readonly truck_id: string;
       readonly route_id: string;
-    }
-  | {
-      readonly kind: "set_service_dwell";
-      readonly truck_id: string;
-      readonly service_dwell_seconds: number;
     }
   | {
       readonly kind: "remove_truck";

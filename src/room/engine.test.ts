@@ -259,6 +259,63 @@ describe("SiteRoomEngine spatial authority", () => {
     expect(engine.exportState().approvals).toHaveLength(1);
   });
 
+  it("rejects agent-controlled pump dwell and blocks review when vehicles physically overlap", async () => {
+    const engine = await createEngine();
+    const dwellTamperedProposal: PlanProposal = {
+      ...riversideGateBProposal,
+      id: "proposal-agent-controlled-dwell",
+      plan: {
+        ...riversideGateBProposal.plan,
+        id: "plan-agent-controlled-dwell",
+        movements: riversideGateBProposal.plan.movements.map((movement, index) =>
+          index === 0 ? { ...movement, serviceDwellSeconds: 60 } : movement,
+        ),
+      },
+    };
+    const beforeTamper = engine.exportState();
+    expectFailure(
+      await engine.createProposal(proposalCommand(engine, dwellTamperedProposal)),
+      "validation_failed",
+    );
+    expect(engine.exportState()).toEqual(beforeTamper);
+
+    const overlapProposal: PlanProposal = {
+      ...riversideGateBProposal,
+      id: "proposal-overlapping-baseline-route",
+      title: "Unsafe overlapping baseline sequence",
+      plan: {
+        ...riversideGateBProposal.plan,
+        id: "plan-overlapping-baseline-route",
+        movements: riversideBaselinePlan.movements,
+      },
+    };
+    await engine.createProposal(proposalCommand(engine, overlapProposal));
+    const rehearsal = unwrap(
+      await engine.runRehearsal({
+        actorId: "codex-planning-agent",
+        expectedWorldRevision: 12,
+        expectedPlanRevision: 5,
+        occurredAt: at(5),
+        target: "candidate",
+      }),
+    );
+    expect(rehearsal.report.metrics.vehicleOverlapEvents).toBe(16);
+    expect(rehearsal.report.metrics.minimumVehicleClearanceMm).toBe(-2_891);
+    expectFailure(
+      await engine.requestReview({
+        actorId: "codex-planning-agent",
+        expectedWorldRevision: 12,
+        expectedPlanRevision: 5,
+        occurredAt: at(6),
+        note: "This must not reach the superintendent.",
+      }),
+      "rehearsal_required",
+    );
+    expect(
+      unwrap(engine.getContext("superintendent-maya-chen")).currentReviewRequest,
+    ).toBeUndefined();
+  });
+
   it("turns barrier and soft-ground edits into typed locked constraints on immutable revisions", async () => {
     const engine = await createEngine();
     const changes: readonly WorldChange[] = [

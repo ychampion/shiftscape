@@ -103,6 +103,10 @@ export interface ConcretePourRequirement {
   readonly zoneId: string;
   /** Integer design volume in cubic yards. */
   readonly requiredVolumeCubicYards: CubicYards;
+  /** Server-owned production assumption used to derive every unload duration. */
+  readonly plannedPumpRateCubicYardsPerHour: CubicYards;
+  /** Riverside has one discharge point; only one mixer may unload at a time. */
+  readonly dischargeCapacity: 1;
 }
 
 export interface SpatialNote {
@@ -186,6 +190,10 @@ export interface TruckMovementPlan {
   readonly routeId: string;
   readonly scheduledArrivalSecond: Seconds;
   readonly serviceAtDistanceMm: Millimetres;
+  /**
+   * Persisted server-derived value. Agent-callable inputs never accept this
+   * field and the simulator verifies it against the world pump rate.
+   */
   readonly serviceDwellSeconds: Seconds;
 }
 
@@ -290,7 +298,12 @@ export interface TruckRunSummary {
   readonly routeId: string;
   readonly scheduledArrivalSecond: Seconds;
   readonly actualEntrySecond: Seconds | null;
+  readonly serviceReadySecond: Seconds | null;
+  readonly serviceStartSecond: Seconds | null;
+  readonly serviceEndSecond: Seconds | null;
   readonly completedSecond: Seconds | null;
+  readonly gateQueueSeconds: Seconds;
+  readonly serviceQueueSeconds: Seconds;
   readonly queueSeconds: Seconds;
   readonly turnaroundSeconds: Seconds;
   readonly reversingCount: number;
@@ -300,18 +313,29 @@ export interface TruckRunSummary {
 export interface SimulationMetrics {
   readonly conflictCount: number;
   readonly criticalConflictCount: number;
+  readonly blockingConflictCount: number;
   readonly blockageDurationSeconds: Seconds;
   readonly emergencyAccessBlockageSeconds: Seconds;
   readonly publicSidewalkBlockageSeconds: Seconds;
   readonly reversingCount: number;
   readonly totalQueueSeconds: Seconds;
+  readonly totalGateQueueSeconds: Seconds;
+  readonly totalServiceQueueSeconds: Seconds;
   readonly averageQueueSeconds: Seconds;
+  readonly maximumQueueLength: number;
+  readonly maximumGateQueueLength: number;
+  readonly maximumServiceQueueLength: number;
   readonly workerVehicleProximityEvents: number;
   readonly minimumWorkerVehicleClearanceMm: Millimetres | null;
   readonly craneZoneViolations: number;
   readonly craneZoneViolationSeconds: Seconds;
+  readonly vehicleOverlapEvents: number;
+  readonly minimumVehicleClearanceMm: Millimetres | null;
   readonly averageTruckTurnaroundSeconds: Seconds;
   readonly maximumTruckTurnaroundSeconds: Seconds;
+  readonly pourIdleSeconds: Seconds;
+  readonly firstUnloadStartSecond: Seconds | null;
+  readonly lastUnloadCompleteSecond: Seconds | null;
   readonly completedTruckCount: number;
   readonly requiredConcreteVolumeCubicYards: CubicYards;
   readonly deliveredConcreteVolumeCubicYards: CubicYards;

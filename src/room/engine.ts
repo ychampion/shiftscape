@@ -3,6 +3,7 @@ import type { ZodType } from "zod";
 import {
   applyWorldEvent as applySpatialWorldEvent,
   checkProposalFreshness,
+  deriveServiceDwellSeconds,
   polylineLengthMm,
   runSimulation,
   type PlanProposal,
@@ -137,15 +138,27 @@ function validatePlanAgainstWorld(
 ): readonly RoomValidationIssue[] {
   const issues: RoomValidationIssue[] = [];
   const routes = new Map(world.routes.map((route) => [route.id, route]));
-  const trucks = new Set(world.trucks.map((truck) => truck.id));
+  const trucks = new Map(world.trucks.map((truck) => [truck.id, truck]));
   const seenTrucks = new Set<string>();
   for (const [index, movement] of plan.movements.entries()) {
     const route = routes.get(movement.routeId);
-    if (!trucks.has(movement.truckId)) {
+    const truck = trucks.get(movement.truckId);
+    if (truck === undefined) {
       issues.push(
         issue(
           ["plan", "movements", index, "truckId"],
           "Movement references an unknown site truck.",
+        ),
+      );
+    }
+    if (
+      truck !== undefined &&
+      movement.serviceDwellSeconds !== deriveServiceDwellSeconds(world, truck)
+    ) {
+      issues.push(
+        issue(
+          ["plan", "movements", index, "serviceDwellSeconds"],
+          "Pump dwell is server-derived from the live pump rate and truck capacity.",
         ),
       );
     }
@@ -206,6 +219,13 @@ function isPassingRehearsal(report: SimulationReport, world: SiteWorld): boolean
     report.metrics.blockageDurationSeconds === 0 &&
     report.metrics.emergencyAccessBlockageSeconds === 0 &&
     report.metrics.publicSidewalkBlockageSeconds === 0 &&
+    report.metrics.vehicleOverlapEvents === 0 &&
+    !report.events.some(
+      (event) =>
+        event.kind === "vehicle_vehicle_proximity" &&
+        event.minimumClearanceMm !== undefined &&
+        event.minimumClearanceMm < 0,
+    ) &&
     report.metrics.workerVehicleProximityEvents === 0 &&
     report.metrics.craneZoneViolations === 0 &&
     report.metrics.completedTruckCount === world.trucks.length &&

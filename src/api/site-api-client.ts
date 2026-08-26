@@ -86,6 +86,7 @@ export class SiteApiClient implements SiteToolApi {
       query.set("known_plan_revision", String(input.known_plan_revision));
     }
     for (const section of input.include ?? []) query.append("include", section);
+    for (const objectId of input.object_ids ?? []) query.append("object_id", objectId);
     return this.requestCompact(this.#withQuery("/context", query), options);
   }
 
@@ -158,6 +159,7 @@ export class SiteApiClient implements SiteToolApi {
       query.set("known_plan_revision", String(input.known_plan_revision));
     }
     for (const section of input.include ?? []) query.append("include", section);
+    for (const objectId of input.object_ids ?? []) query.append("object_id", objectId);
     return this.#requestFull(this.#withQuery("/context/full", query), options);
   }
 

@@ -15,6 +15,30 @@ class FakeWebSocket extends EventTarget {
 }
 
 describe("SiteApiClient", () => {
+  it("serialises exact geometry reads as repeated singular object_id query fields", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      void input;
+      void init;
+      return Response.json({ ok: true, status: "site_state_ready", summary: "Objects ready." });
+    });
+    const client = new SiteApiClient({ roomId: "riverside", fetch: fetchMock });
+
+    await client.readSiteState(
+      {
+        object_ids: ["gate-a", "route-gate-a-baseline", "zone-public-sidewalk"],
+      },
+      options,
+    );
+
+    const parsed = new URL(String(fetchMock.mock.calls[0]?.[0]), "http://local.test");
+    expect(parsed.searchParams.getAll("object_id")).toEqual([
+      "gate-a",
+      "route-gate-a-baseline",
+      "zone-public-sidewalk",
+    ]);
+    expect(parsed.searchParams.has("object_ids")).toBe(false);
+  });
+
   it("sends strict snake_case proposal payloads to the separate site room", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       void input;
@@ -41,7 +65,6 @@ describe("SiteApiClient", () => {
             truck_id: "truck-01",
             route_id: "route-gate-a-separated",
             scheduled_arrival_second: 180,
-            service_dwell_seconds: 480,
           },
         ],
         rationale: ["Use the protected route."],
@@ -57,7 +80,13 @@ describe("SiteApiClient", () => {
       operation_id: "agent-op-0001",
       expected_world_revision: 12,
       expected_plan_revision: 4,
-      movements: [{ service_dwell_seconds: 480 }],
+      movements: [
+        {
+          truck_id: "truck-01",
+          route_id: "route-gate-a-separated",
+          scheduled_arrival_second: 180,
+        },
+      ],
     });
   });
 

@@ -9,12 +9,20 @@
         "name": "SHIFT_ROOMS",
         "class_name": "ShiftRoom",
       },
+      {
+        "name": "SITE_ROOMS",
+        "class_name": "SiteRoom",
+      },
     ],
   },
   "migrations": [
     {
       "tag": "v1",
       "new_sqlite_classes": ["ShiftRoom"],
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["SiteRoom"],
     },
   ],
   "observability": {

@@ -4,6 +4,7 @@ import {
   CreatePourProposalBodySchema,
   FocusRehearsalEventQuerySchema,
   HumanLockedWorldEventBodySchema,
+  ReadSiteStateQuerySchema,
   RunPourRehearsalBodySchema,
 } from "./site-room-schemas.js";
 
@@ -23,7 +24,6 @@ function proposalBody() {
         truck_id: "truck-01",
         route_id: "route-gate-a-separated",
         scheduled_arrival_second: 180,
-        service_dwell_seconds: 480,
       },
     ],
     rationale: ["Use only the server-owned separated route."],
@@ -32,6 +32,21 @@ function proposalBody() {
 }
 
 describe("site room request schemas", () => {
+  it("bounds exact read-only object geometry requests to 12 unique stable IDs", () => {
+    const input = {
+      object_ids: ["gate-a", "route-gate-a-baseline", "zone-public-sidewalk"],
+    };
+    expect(ReadSiteStateQuerySchema.parse(input)).toEqual(input);
+    expect(ReadSiteStateQuerySchema.safeParse({ object_ids: ["gate-a", "gate-a"] }).success).toBe(
+      false,
+    );
+    expect(
+      ReadSiteStateQuerySchema.safeParse({
+        object_ids: Array.from({ length: 13 }, (_, index) => `object-${index}`),
+      }).success,
+    ).toBe(false);
+  });
+
   it("accepts route-and-timing proposal decisions without accepting geometry", () => {
     expect(CreatePourProposalBodySchema.parse(proposalBody())).toEqual(proposalBody());
 
@@ -45,6 +60,17 @@ describe("site room request schemas", () => {
               { x: 0, z: 0 },
               { x: 1, z: 1 },
             ],
+          },
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      CreatePourProposalBodySchema.safeParse({
+        ...proposalBody(),
+        movements: [
+          {
+            ...proposalBody().movements[0],
+            service_dwell_seconds: 60,
           },
         ],
       }).success,

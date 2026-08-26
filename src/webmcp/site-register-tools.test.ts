@@ -158,6 +158,13 @@ describe("site WebMCP surface", () => {
     }
     expect(planningSchemas).toContain('"route_id"');
     expect(planningSchemas).toContain('"scheduled_arrival_second"');
+    expect(planningSchemas).not.toContain('"service_dwell_seconds"');
+    expect(planningSchemas).not.toContain('"set_service_dwell"');
+    expect(SITE_TOOL_INPUT_SCHEMAS.read_site_state.properties.object_ids).toMatchObject({
+      type: "array",
+      maxItems: 12,
+      uniqueItems: true,
+    });
   });
 
   it("requires exact revisions and idempotency for every persistent action", () => {

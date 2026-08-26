@@ -22,7 +22,6 @@ const operationId = z
 
 const revision = z.number().int().min(1).max(MAX_SAFE_REVISION);
 const shiftSecond = z.number().int().min(0).max(MAX_SHIFT_SECOND);
-const serviceDwellSecond = z.number().int().min(60).max(3_600);
 
 const exactRevisionFields = {
   expected_world_revision: revision,
@@ -75,6 +74,7 @@ export const ReadSiteStateQuerySchema = z
   .object({
     known_world_revision: revision.optional(),
     known_plan_revision: revision.optional(),
+    object_ids: z.array(identifier).max(12).optional(),
     include: z.array(SiteContextSectionSchema).max(7).optional(),
   })
   .strict()
@@ -87,6 +87,14 @@ export const ReadSiteStateQuerySchema = z
         message: "Context sections must be unique.",
       });
     }
+    const objectIds = input.object_ids ?? [];
+    if (new Set(objectIds).size !== objectIds.length) {
+      context.addIssue({
+        code: "custom",
+        path: ["object_ids"],
+        message: "Object IDs must be unique.",
+      });
+    }
   });
 
 export const PourMovementInputSchema = z
@@ -94,7 +102,6 @@ export const PourMovementInputSchema = z
     truck_id: identifier,
     route_id: identifier,
     scheduled_arrival_second: shiftSecond,
-    service_dwell_seconds: serviceDwellSecond,
   })
   .strict();
 
@@ -154,13 +161,6 @@ export const PourPlanChangeInputSchema = z.discriminatedUnion("kind", [
       kind: z.literal("reroute_truck"),
       truck_id: identifier,
       route_id: identifier,
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("set_service_dwell"),
-      truck_id: identifier,
-      service_dwell_seconds: serviceDwellSecond,
     })
     .strict(),
   z
