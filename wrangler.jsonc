@@ -3,6 +3,20 @@
   "name": "shiftscape",
   "main": "worker/index.ts",
   "compatibility_date": "2026-08-26",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SHIFT_ROOMS",
+        "class_name": "ShiftRoom",
+      },
+    ],
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ShiftRoom"],
+    },
+  ],
   "observability": {
     "enabled": true,
   },

@@ -17,10 +17,11 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "vitest run",
+    "test:worker": "tsc --noEmit -p test/worker/tsconfig.json && vitest run --config vitest.worker.config.ts",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
     "cf:typegen": "wrangler types",
-    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm test && pnpm build && wrangler deploy --dry-run",
+    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm test && pnpm test:worker && pnpm build && wrangler deploy --dry-run",
     "deploy": "wrangler deploy"
   },
   "dependencies": {
