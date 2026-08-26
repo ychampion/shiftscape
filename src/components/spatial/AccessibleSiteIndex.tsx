@@ -2,7 +2,9 @@ import type {
   SiteObjectKind,
   SiteObjectSelection,
   SpatialSiteModel,
+  SiteViewMode,
 } from "./spatial-workspace.types";
+import { conflictIsVisible } from "./site-geometry";
 
 interface SiteIndexItem extends SiteObjectSelection {
   detail: string;
@@ -10,6 +12,7 @@ interface SiteIndexItem extends SiteObjectSelection {
 
 interface AccessibleSiteIndexProps {
   model: SpatialSiteModel;
+  viewMode: SiteViewMode;
   selectedObjectId?: string | undefined;
   onSelectObject?: ((selection: SiteObjectSelection) => void) | undefined;
   onFocusObject: (id: string) => void;
@@ -19,25 +22,35 @@ function item(id: string, kind: SiteObjectKind, label: string, detail: string): 
   return { id, kind, label, detail };
 }
 
-function collectItems(model: SpatialSiteModel): SiteIndexItem[] {
+function collectItems(model: SpatialSiteModel, viewMode: SiteViewMode): SiteIndexItem[] {
+  const visibleRoutes = model.routes.filter(
+    (route) =>
+      route.kind !== "truck" ||
+      route.layer === viewMode ||
+      (viewMode === "compare" && (route.layer === "baseline" || route.layer === "proposal")),
+  );
+  const routesById = new Map<string, (typeof visibleRoutes)[number]>();
+  visibleRoutes.forEach((route) => routesById.set(route.id, route));
   return [
-    item(
-      "east-wing-structure",
-      "structure",
-      "East wing structure",
-      "Level 02 concrete-pour workface",
-    ),
     item(
       model.crane.id,
       "crane",
       model.crane.label,
-      `${model.crane.exclusionRadius.toFixed(1)} metre exclusion radius`,
+      `${model.crane.exclusionRadiusMetres.toFixed(1)} metre exclusion radius`,
     ),
     ...model.gates.map((gate) =>
       item(gate.id, "gate", gate.label, `${gate.status}${gate.locked ? ", locked" : ""}`),
     ),
     ...model.zones.map((zone) =>
       item(zone.id, "staging-zone", zone.label, `${zone.kind.replaceAll("-", " ")} zone`),
+    ),
+    ...[...routesById.values()].map((route) =>
+      item(
+        route.id,
+        "route",
+        route.label,
+        `${route.kind} path${route.reversingSegments?.length ? `, ${route.reversingSegments.length} reversing segments` : ""}`,
+      ),
     ),
     ...model.vehicles.map((vehicle) =>
       item(
@@ -55,17 +68,19 @@ function collectItems(model: SpatialSiteModel): SiteIndexItem[] {
         barrier.id,
         "barrier",
         barrier.label,
-        barrier.locked ? "locked position" : "movable barrier",
+        `${barrier.locked ? "locked position" : "movable barrier"}, ${barrier.clearanceMetres.toFixed(1)} metre clearance`,
       ),
     ),
-    ...model.conflicts.map((conflict) =>
-      item(
-        conflict.id,
-        "conflict",
-        conflict.label,
-        `${conflict.severity}, minute ${conflict.startMinute} to ${conflict.endMinute}${conflict.resolvedInProposal ? ", resolved in proposal" : ""}`,
+    ...model.conflicts
+      .filter((conflict) => conflictIsVisible(conflict, viewMode))
+      .map((conflict) =>
+        item(
+          conflict.id,
+          "conflict",
+          conflict.label,
+          `${conflict.severity}, minute ${conflict.startMinute} to ${conflict.endMinute}${conflict.resolvedInProposal ? ", resolved in proposal" : ""}`,
+        ),
       ),
-    ),
     ...model.constraints.map((constraint) =>
       item(
         constraint.id,
@@ -90,11 +105,12 @@ function collectItems(model: SpatialSiteModel): SiteIndexItem[] {
 
 export function AccessibleSiteIndex({
   model,
+  viewMode,
   selectedObjectId,
   onSelectObject,
   onFocusObject,
 }: AccessibleSiteIndexProps) {
-  const items = collectItems(model);
+  const items = collectItems(model, viewMode);
 
   return (
     <details className="site-object-index">
@@ -111,6 +127,7 @@ export function AccessibleSiteIndex({
           <li key={`${siteItem.kind}-${siteItem.id}`}>
             <button
               type="button"
+              data-site-kind={siteItem.kind}
               className={selectedObjectId === siteItem.id ? "is-selected" : undefined}
               aria-pressed={selectedObjectId === siteItem.id}
               onClick={() => {

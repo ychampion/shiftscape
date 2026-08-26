@@ -16,6 +16,14 @@ export type SiteObjectKind =
   | "truck"
   | "uncertainty";
 
+export interface SiteBoundary {
+  id: string;
+  label: string;
+  points: readonly SiteCoordinate[];
+  center: SiteCoordinate;
+  size: SiteCoordinate;
+}
+
 export interface SiteFocusRequest {
   /** A changing id replays camera choreography even when the target is unchanged. */
   id: string;
@@ -29,6 +37,7 @@ export interface SiteGate {
   id: string;
   label: string;
   position: SiteCoordinate;
+  width: number;
   rotation?: number;
   status: "open" | "closed" | "restricted";
   locked?: boolean;
@@ -39,6 +48,7 @@ export interface SiteZone {
   label: string;
   center: SiteCoordinate;
   size: SiteCoordinate;
+  polygon: readonly SiteCoordinate[];
   kind:
     | "pour"
     | "staging"
@@ -68,6 +78,9 @@ export interface SiteBarrier {
   id: string;
   label: string;
   position: SiteCoordinate;
+  path: readonly SiteCoordinate[];
+  clearance: number;
+  clearanceMetres: number;
   rotation?: number;
   length?: number;
   locked?: boolean;
@@ -90,6 +103,7 @@ export interface SiteCrew {
   id: string;
   label: string;
   position: SiteCoordinate;
+  heading?: number;
   routeId?: string;
   startMinute?: number;
   endMinute?: number;
@@ -102,8 +116,7 @@ export interface SiteCrane {
   label: string;
   position: SiteCoordinate;
   exclusionRadius: number;
-  boomHeading?: number;
-  boomLength?: number;
+  exclusionRadiusMetres: number;
   locked?: boolean;
 }
 
@@ -115,6 +128,7 @@ export interface SiteConflict {
   startMinute: number;
   endMinute: number;
   involvedObjectIds: readonly string[];
+  layer: "live" | "baseline" | "proposal";
   resolvedInProposal?: boolean;
 }
 
@@ -154,7 +168,7 @@ export interface SiteMetricSummary {
   blockageMinutes: number;
   reversingCount: number;
   queueMinutes: number;
-  minimumWorkerVehicleDistance: number;
+  minimumWorkerVehicleDistance: number | null;
   craneZoneViolations: number;
   averageTruckTurnaroundMinutes: number;
 }
@@ -170,6 +184,7 @@ export interface SpatialSiteModel {
   worldRevision: number;
   planRevision?: number;
   statusLabel: string;
+  boundary: SiteBoundary;
   gates: readonly SiteGate[];
   zones: readonly SiteZone[];
   routes: readonly SiteRoute[];

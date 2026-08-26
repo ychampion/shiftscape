@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { createRiversideScenario } from "../../site/index.js";
-import { runSimulation } from "../../spatial/index.js";
+import { pointAlongPolyline, runSimulation } from "../../spatial/index.js";
 import {
   projectSpatialWorkspace,
   scenePointToSiteMm,
@@ -30,9 +30,42 @@ describe("canonical site workspace projection", () => {
 
     expect(projection.scene.siteId).toBe("riverside-medical-east-wing");
     expect(projection.scene.worldRevision).toBe(13);
+    expect(projection.scene.boundary).toMatchObject({
+      id: "site-boundary",
+      center: [0, 0],
+      size: [56, 42.5],
+    });
+    expect(projection.scene.boundary.points).toEqual([
+      [-28, -21.25],
+      [28, -21.25],
+      [28, 21.25],
+      [-28, 21.25],
+    ]);
+    expect(projection.scene.gates.find((gate) => gate.id === "gate-a")).toMatchObject({
+      position: [-28, -13.75],
+      width: 3.5,
+    });
     expect(projection.scene.gates.find((gate) => gate.id === "gate-b")).toMatchObject({
       status: "closed",
       locked: true,
+      width: 3,
+    });
+    expect(
+      projection.scene.zones.find((zone) => zone.id === "zone-public-sidewalk")?.polygon,
+    ).toEqual([
+      [22, -21.25],
+      [28, -21.25],
+      [28, 21.25],
+      [22, 21.25],
+    ]);
+    expect(
+      projection.scene.barriers.find((barrier) => barrier.id === "barrier-water-main"),
+    ).toMatchObject({
+      path: [
+        [-4, -9.25],
+        [-4, -3.25],
+      ],
+      clearance: 0.75,
     });
     expect(projection.scene.constraints).toHaveLength(2);
     expect(projection.scene.routes).toEqual(
@@ -46,11 +79,21 @@ describe("canonical site workspace projection", () => {
     expect(projection.scene.vehicles).toHaveLength(
       scenario.recoveredProposal.plan.movements.length,
     );
-    expect(projection.scene.conflicts).toHaveLength(baselineReport.events.length);
+    expect(
+      projection.scene.conflicts.filter((conflict) => conflict.layer === "baseline"),
+    ).toHaveLength(baselineReport.events.length);
+    expect(
+      projection.scene.conflicts.filter((conflict) => conflict.layer === "proposal"),
+    ).toHaveLength(recoveredReport.events.length);
+    expect(projection.scene.conflicts.filter((conflict) => conflict.layer === "live")).toHaveLength(
+      recoveredReport.events.length,
+    );
     expect(projection.scene.uncertainties).toHaveLength(
       scenario.recoveredProposal.uncertainties.length,
     );
     expect(projection.scene.metrics?.conflicts).toBe(recoveredReport.metrics.conflictCount);
+    expect(projection.scene.metrics?.minimumWorkerVehicleDistance).toBeNull();
+    expect(projection.scene.vehicles[0]?.position).toBeUndefined();
     expect(projection.timeline.currentMinute).toBe(333);
   });
 
@@ -62,5 +105,43 @@ describe("canonical site workspace projection", () => {
 
     const scenePoint = sitePointToScene(point, scenario.initialWorld);
     expect(scenePointToSiteMm(scenePoint, scenario.initialWorld)).toEqual(point);
+  });
+
+  it("holds a service-queued truck at canonical vehicle spacing before the pour point", () => {
+    const scenario = createRiversideScenario();
+    const report = runSimulation(scenario.initialWorld, scenario.baselinePlan);
+    const projection = projectSpatialWorkspace({
+      world: scenario.initialWorld,
+      baselinePlan: scenario.baselinePlan,
+      livePlan: scenario.baselinePlan,
+      baselineReport: report,
+      activeReport: report,
+      currentSecond: 2_400,
+    });
+    const queuedMovement = scenario.baselinePlan.movements[1];
+    const route = scenario.initialWorld.routes.find(
+      (candidate) => candidate.id === queuedMovement?.routeId,
+    );
+    expect(queuedMovement).toBeDefined();
+    expect(route).toBeDefined();
+    if (!queuedMovement || !route) return;
+
+    const queueSpacingMm =
+      scenario.initialWorld.settings.truckRadiusMm * 2 +
+      scenario.initialWorld.settings.vehicleVehicleClearanceMm;
+    const holdingPoint = pointAlongPolyline(
+      route,
+      queuedMovement.serviceAtDistanceMm - queueSpacingMm,
+    ).point;
+    const queuedTruck = projection.scene.vehicles.find((vehicle) => vehicle.id === "truck-02");
+
+    expect(queuedTruck).toMatchObject({ state: "queued" });
+    expect(queuedTruck?.position).toEqual(sitePointToScene(holdingPoint, scenario.initialWorld));
+    expect(queuedTruck?.position).not.toEqual(
+      sitePointToScene(
+        pointAlongPolyline(route, queuedMovement.serviceAtDistanceMm).point,
+        scenario.initialWorld,
+      ),
+    );
   });
 });

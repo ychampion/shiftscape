@@ -40,6 +40,8 @@ const focusPresets: readonly { value: SiteFocusPreset; label: string }[] = [
 function MetricStrip({ metrics }: { metrics?: SiteMetricSummary | undefined }) {
   if (!metrics) return null;
 
+  const minutes = (value: number) => `${Number.isInteger(value) ? value : value.toFixed(1)}m`;
+
   return (
     <dl className="site-workspace__metrics" aria-label="Current rehearsal metrics">
       <div>
@@ -48,19 +50,31 @@ function MetricStrip({ metrics }: { metrics?: SiteMetricSummary | undefined }) {
       </div>
       <div>
         <dt>Blocked</dt>
-        <dd>{metrics.blockageMinutes}m</dd>
+        <dd>{minutes(metrics.blockageMinutes)}</dd>
+      </div>
+      <div>
+        <dt>Reversing</dt>
+        <dd>{metrics.reversingCount}</dd>
       </div>
       <div>
         <dt>Queue</dt>
-        <dd>{metrics.queueMinutes}m</dd>
+        <dd>{minutes(metrics.queueMinutes)}</dd>
       </div>
       <div>
-        <dt>Closest pass</dt>
-        <dd>{metrics.minimumWorkerVehicleDistance.toFixed(1)}m</dd>
+        <dt>Min clearance</dt>
+        <dd>
+          {metrics.minimumWorkerVehicleDistance === null
+            ? "Clear"
+            : `${metrics.minimumWorkerVehicleDistance.toFixed(1)}m`}
+        </dd>
+      </div>
+      <div>
+        <dt>Crane zone</dt>
+        <dd>{metrics.craneZoneViolations}</dd>
       </div>
       <div>
         <dt>Turnaround</dt>
-        <dd>{metrics.averageTruckTurnaroundMinutes.toFixed(0)}m</dd>
+        <dd>{minutes(metrics.averageTruckTurnaroundMinutes)}</dd>
       </div>
     </dl>
   );

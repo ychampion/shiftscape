@@ -274,6 +274,7 @@ describe("ProductShell", () => {
     const { handlers, props } = createFixture();
     render(<ProductShell {...props} />);
 
+    fireEvent.click(screen.getByRole("button", { name: "Site reality" }));
     fireEvent.click(screen.getByRole("button", { name: "Keep closed" }));
     expect(handlers.setGate).toHaveBeenCalledWith("closed");
 

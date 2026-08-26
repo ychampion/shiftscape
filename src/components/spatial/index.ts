@@ -7,9 +7,17 @@ export {
   scenePointToSiteMm,
   sitePointToScene,
 } from "./canonical-site-adapter";
-export { actorPositionAtMinute, minuteLabel, pointAlongRoute } from "./site-geometry";
+export {
+  actorPositionAtMinute,
+  clusterVisibleConflicts,
+  conflictIsVisible,
+  fitOrthographicZoom,
+  minuteLabel,
+  pointAlongRoute,
+} from "./site-geometry";
 export type {
   SiteBarrier,
+  SiteBoundary,
   SiteConflict,
   SiteConstraint,
   SiteCoordinate,

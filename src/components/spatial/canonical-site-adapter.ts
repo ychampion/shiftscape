@@ -1,5 +1,8 @@
 import {
+  distancePointToSegmentMm,
+  pointAlongPolyline,
   polygonCentroid,
+  polylineLengthMm,
   type LockedConstraint,
   type PlanProposal,
   type PointMm,
@@ -9,10 +12,12 @@ import {
   type SiteRoute as CanonicalSiteRoute,
   type SiteWorld,
   type TruckMovementPlan,
+  type TruckRunSummary,
 } from "../../spatial/index.js";
 
 import type {
   SiteBarrier,
+  SiteBoundary,
   SiteConflict,
   SiteConstraint,
   SiteCoordinate,
@@ -125,6 +130,18 @@ function bounds(points: readonly SiteCoordinate[]): {
   };
 }
 
+function projectBoundary(world: SiteWorld): SiteBoundary {
+  const points = world.bounds.points.map((point) => sitePointToScene(point, world));
+  const extent = bounds(points);
+  return {
+    id: world.bounds.id,
+    label: `${world.name} site extent`,
+    points,
+    center: extent.center,
+    size: extent.size,
+  };
+}
+
 function projectZones(world: SiteWorld): SiteZone[] {
   return world.zones.map((zone) => {
     const polygon = zone.polygon.points.map((point) => sitePointToScene(point, world));
@@ -147,6 +164,7 @@ function projectZones(world: SiteWorld): SiteZone[] {
       label: zone.name,
       center: extent.center,
       size: extent.size,
+      polygon,
       kind,
       locked,
     };
@@ -154,15 +172,12 @@ function projectZones(world: SiteWorld): SiteZone[] {
 }
 
 function projectGates(world: SiteWorld): SiteGate[] {
-  const frame = projectionFrame(world);
   return world.gates.map((gate) => ({
     id: gate.id,
     label: gate.name,
     position: sitePointToScene(gate.position, world),
-    rotation:
-      Math.abs(gate.position.x - frame.centreMm.x) > Math.abs(gate.position.z - frame.centreMm.z)
-        ? Math.PI / 2
-        : 0,
+    width: (gate.widthMm / 1_000) * SCENE_METRES_SCALE,
+    rotation: nearestBoundarySegmentRotation(gate.position, world),
     status: gate.state,
     locked: world.lockedConstraints.some(
       (constraint) => constraint.kind === "gate_state" && constraint.gateId === gate.id,
@@ -170,24 +185,37 @@ function projectGates(world: SiteWorld): SiteGate[] {
   }));
 }
 
+function nearestBoundarySegmentRotation(point: PointMm, world: SiteWorld): number {
+  let nearestDistance = Number.POSITIVE_INFINITY;
+  let rotation = 0;
+  const points = world.bounds.points;
+  for (let index = 0; index < points.length; index += 1) {
+    const start = points[index];
+    const end = points[(index + 1) % points.length];
+    if (!start || !end) continue;
+    const distance = distancePointToSegmentMm(point, start, end);
+    if (distance >= nearestDistance) continue;
+    nearestDistance = distance;
+    rotation = Math.atan2(end.z - start.z, end.x - start.x);
+  }
+  return rotation;
+}
+
 function projectBarriers(world: SiteWorld): SiteBarrier[] {
   return world.barriers.map((barrier) => {
-    const start = barrier.path.points[0] ?? { x: 0, z: 0 };
-    const end = barrier.path.points.at(-1) ?? start;
-    const projectedStart = sitePointToScene(start, world);
-    const projectedEnd = sitePointToScene(end, world);
+    const path = barrier.path.points.map((point) => sitePointToScene(point, world));
+    const extent = bounds(path);
+    const start = path[0] ?? ([0, 0] as const);
+    const end = path.at(-1) ?? start;
     return {
       id: barrier.id,
       label: barrier.name,
-      position: [
-        (projectedStart[0] + projectedEnd[0]) / 2,
-        (projectedStart[1] + projectedEnd[1]) / 2,
-      ],
-      rotation: Math.atan2(
-        projectedEnd[0] - projectedStart[0],
-        projectedEnd[1] - projectedStart[1],
-      ),
-      length: Math.hypot(projectedEnd[0] - projectedStart[0], projectedEnd[1] - projectedStart[1]),
+      position: extent.center,
+      path,
+      clearance: (barrier.clearanceMm / 1_000) * SCENE_METRES_SCALE,
+      clearanceMetres: barrier.clearanceMm / 1_000,
+      rotation: Math.atan2(end[0] - start[0], end[1] - start[1]),
+      length: Math.hypot(end[0] - start[0], end[1] - start[1]),
       locked: world.lockedConstraints.some(
         (constraint) =>
           constraint.kind === "barrier_position" && constraint.barrierId === barrier.id,
@@ -271,17 +299,31 @@ function projectCrewRoutes(world: SiteWorld, shiftStartMinuteOfDay: number): Sit
   }));
 }
 
-function projectCrews(world: SiteWorld, shiftStartMinuteOfDay: number): SiteCrew[] {
-  return world.crews.map((crew) => ({
-    id: crew.crewId,
-    label: crew.name,
-    position: sitePointToScene(crew.path.points[0] ?? { x: 0, z: 0 }, world),
-    routeId: crew.path.id,
-    startMinute: secondsToMinute(crew.activeWindows[0]?.startSecond ?? 0, shiftStartMinuteOfDay),
-    endMinute: secondsToMinute(crew.activeWindows.at(-1)?.endSecond ?? 0, shiftStartMinuteOfDay),
-    headcount: crew.memberCount,
-    affected: false,
-  }));
+function projectCrews(
+  world: SiteWorld,
+  shiftStartMinuteOfDay: number,
+  currentSecond: number,
+): SiteCrew[] {
+  return world.crews.map((crew) => {
+    const length = polylineLengthMm(crew.path);
+    const cycle = length * 2;
+    const raw = cycle === 0 ? 0 : (currentSecond * crew.walkingSpeedMmPerSecond) % cycle;
+    const distance = raw <= length ? raw : cycle - raw;
+    const position = pointAlongPolyline(crew.path, Math.round(distance));
+    const start = crew.path.points[position.segmentIndex] ?? position.point;
+    const end = crew.path.points[position.segmentIndex + 1] ?? start;
+    return {
+      id: crew.crewId,
+      label: crew.name,
+      position: sitePointToScene(position.point, world),
+      heading: Math.atan2(end.x - start.x, end.z - start.z),
+      routeId: crew.path.id,
+      startMinute: secondsToMinute(crew.activeWindows[0]?.startSecond ?? 0, shiftStartMinuteOfDay),
+      endMinute: secondsToMinute(crew.activeWindows.at(-1)?.endSecond ?? 0, shiftStartMinuteOfDay),
+      headcount: crew.memberCount,
+      affected: false,
+    };
+  });
 }
 
 function movementState(
@@ -294,13 +336,37 @@ function movementState(
   if (run?.actualEntrySecond === null || (run && currentSecond < run.actualEntrySecond))
     return "queued";
   if (
+    run?.serviceReadySecond !== null &&
+    run?.serviceReadySecond !== undefined &&
+    currentSecond >= run.serviceReadySecond &&
+    (run.serviceStartSecond === null || currentSecond < run.serviceStartSecond)
+  ) {
+    return "queued";
+  }
+  if (
+    run?.serviceStartSecond !== null &&
+    run?.serviceStartSecond !== undefined &&
+    run.serviceEndSecond !== null &&
+    currentSecond >= run.serviceStartSecond &&
+    currentSecond <= run.serviceEndSecond
+  ) {
+    return "unloading";
+  }
+  if (
+    run?.serviceEndSecond !== null &&
+    run?.serviceEndSecond !== undefined &&
+    currentSecond > run.serviceEndSecond
+  ) {
+    return "departing";
+  }
+  if (
     run?.completedSecond !== null &&
     run?.completedSecond !== undefined &&
     currentSecond >= run.completedSecond
   ) {
     return "departing";
   }
-  return "unloading";
+  return run ? "approaching" : "unloading";
 }
 
 function projectVehicles(
@@ -311,14 +377,45 @@ function projectVehicles(
   report: SimulationReport | undefined,
   affectedObjectIds: ReadonlySet<string>,
 ): SiteVehicle[] {
+  const serviceQueue = (report?.truckRuns ?? [])
+    .filter(
+      (run) =>
+        run.serviceReadySecond !== null &&
+        currentSecond >= run.serviceReadySecond &&
+        (run.serviceStartSecond === null || currentSecond < run.serviceStartSecond),
+    )
+    .sort(
+      (left, right) =>
+        (left.serviceReadySecond ?? 0) - (right.serviceReadySecond ?? 0) ||
+        left.movementId.localeCompare(right.movementId),
+    );
+  const queueSpacingMm =
+    world.settings.truckRadiusMm * 2 + world.settings.vehicleVehicleClearanceMm;
   return plan.movements.map((movement) => {
     const truck = world.trucks.find((item) => item.id === movement.truckId);
     const run = report?.truckRuns.find((item) => item.movementId === movement.id);
+    const route = world.routes.find((item) => item.id === movement.routeId);
+    const position = route
+      ? vehiclePositionAtSecond(
+          route,
+          movement,
+          run,
+          currentSecond,
+          serviceQueue.findIndex((item) => item.movementId === movement.id),
+          queueSpacingMm,
+        )
+      : undefined;
     return {
       id: movement.truckId,
       label: truck?.label ?? movement.truckId,
       kind: "concrete-truck",
       routeId: movement.routeId,
+      ...(position
+        ? {
+            position: sitePointToScene(position.point, world),
+            heading: position.heading,
+          }
+        : {}),
       startMinute: secondsToMinute(
         run?.actualEntrySecond ?? movement.scheduledArrivalSecond,
         shiftStartMinuteOfDay,
@@ -334,6 +431,70 @@ function projectVehicles(
   });
 }
 
+function vehiclePositionAtSecond(
+  route: CanonicalSiteRoute,
+  movement: TruckMovementPlan,
+  run: TruckRunSummary | undefined,
+  currentSecond: number,
+  serviceQueueIndex: number,
+  queueSpacingMm: number,
+): { point: PointMm; heading: number } | undefined {
+  if (currentSecond < movement.scheduledArrivalSecond) return undefined;
+  const actualEntrySecond = run?.actualEntrySecond;
+  const entrySecond = actualEntrySecond ?? movement.scheduledArrivalSecond;
+  const elapsed = Math.max(0, currentSecond - entrySecond);
+  let distance: number;
+  if (actualEntrySecond === null || currentSecond < entrySecond) {
+    distance = 0;
+  } else if (
+    run?.serviceReadySecond !== null &&
+    run?.serviceReadySecond !== undefined &&
+    currentSecond < run.serviceReadySecond
+  ) {
+    distance = Math.min(movement.serviceAtDistanceMm, elapsed * route.nominalSpeedMmPerSecond);
+  } else if (
+    serviceQueueIndex >= 0 &&
+    (run?.serviceStartSecond === null ||
+      (run?.serviceStartSecond !== undefined && currentSecond < run.serviceStartSecond))
+  ) {
+    distance = Math.max(0, movement.serviceAtDistanceMm - (serviceQueueIndex + 1) * queueSpacingMm);
+  } else if (
+    run?.serviceStartSecond !== null &&
+    run?.serviceStartSecond !== undefined &&
+    run.serviceEndSecond !== null &&
+    currentSecond <= run.serviceEndSecond
+  ) {
+    distance = movement.serviceAtDistanceMm;
+  } else if (run?.serviceEndSecond !== null && run?.serviceEndSecond !== undefined) {
+    distance = Math.min(
+      polylineLengthMm(route),
+      movement.serviceAtDistanceMm +
+        Math.max(0, currentSecond - run.serviceEndSecond) * route.nominalSpeedMmPerSecond,
+    );
+  } else {
+    const serviceTravelSeconds = Math.ceil(
+      movement.serviceAtDistanceMm / route.nominalSpeedMmPerSecond,
+    );
+    if (elapsed <= serviceTravelSeconds + movement.serviceDwellSeconds) {
+      distance = movement.serviceAtDistanceMm;
+    } else {
+      distance = Math.min(
+        polylineLengthMm(route),
+        movement.serviceAtDistanceMm +
+          (elapsed - serviceTravelSeconds - movement.serviceDwellSeconds) *
+            route.nominalSpeedMmPerSecond,
+      );
+    }
+  }
+  const position = pointAlongPolyline(route, Math.round(distance));
+  const start = route.points[position.segmentIndex] ?? position.point;
+  const end = route.points[position.segmentIndex + 1] ?? start;
+  return {
+    point: position.point,
+    heading: Math.atan2(end.x - start.x, end.z - start.z),
+  };
+}
+
 function sameConflict(
   baselineEvent: SimulationEvent,
   proposalReport: SimulationReport | undefined,
@@ -342,7 +503,8 @@ function sameConflict(
     proposalReport?.events.some(
       (candidate) =>
         candidate.kind === baselineEvent.kind &&
-        candidate.entityIds.some((id) => baselineEvent.entityIds.includes(id)),
+        candidate.entityIds.length === baselineEvent.entityIds.length &&
+        candidate.entityIds.every((id) => baselineEvent.entityIds.includes(id)),
     ),
   );
 }
@@ -350,6 +512,7 @@ function sameConflict(
 function projectConflicts(
   world: SiteWorld,
   report: SimulationReport | undefined,
+  layer: SiteConflict["layer"],
   proposalReport: SimulationReport | undefined,
   shiftStartMinuteOfDay: number,
 ): SiteConflict[] {
@@ -361,7 +524,10 @@ function projectConflicts(
     startMinute: secondsToMinute(event.startSecond, shiftStartMinuteOfDay),
     endMinute: secondsToMinute(event.endSecond, shiftStartMinuteOfDay),
     involvedObjectIds: event.entityIds,
-    resolvedInProposal: !sameConflict(event, proposalReport),
+    layer,
+    ...(layer === "baseline"
+      ? { resolvedInProposal: Boolean(proposalReport) && !sameConflict(event, proposalReport) }
+      : {}),
   }));
 }
 
@@ -372,7 +538,10 @@ function projectMetrics(report: SimulationReport | undefined): SiteMetricSummary
     blockageMinutes: report.metrics.blockageDurationSeconds / 60,
     reversingCount: report.metrics.reversingCount,
     queueMinutes: report.metrics.totalQueueSeconds / 60,
-    minimumWorkerVehicleDistance: (report.metrics.minimumWorkerVehicleClearanceMm ?? 0) / 1_000,
+    minimumWorkerVehicleDistance:
+      report.metrics.minimumWorkerVehicleClearanceMm === null
+        ? null
+        : report.metrics.minimumWorkerVehicleClearanceMm / 1_000,
     craneZoneViolations: report.metrics.craneZoneViolations,
     averageTruckTurnaroundMinutes: report.metrics.averageTruckTurnaroundSeconds / 60,
   };
@@ -424,6 +593,7 @@ export function projectSpatialWorkspace(input: SpatialProjectionInput): SpatialP
       worldRevision: input.world.revision,
       planRevision: livePlan.revision,
       statusLabel: input.statusLabel ?? "Live site connected",
+      boundary: projectBoundary(input.world),
       gates: projectGates(input.world),
       zones: projectZones(input.world),
       routes,
@@ -436,20 +606,38 @@ export function projectSpatialWorkspace(input: SpatialProjectionInput): SpatialP
         activeReport,
         affectedObjectIds,
       ),
-      crews: projectCrews(input.world, shiftStartMinuteOfDay),
+      crews: projectCrews(input.world, shiftStartMinuteOfDay, input.currentSecond),
       crane: {
         id: input.world.crane.id,
         label: input.world.crane.name,
         position: sitePointToScene(input.world.crane.centre, input.world),
         exclusionRadius: (input.world.crane.exclusionRadiusMm / 1_000) * SCENE_METRES_SCALE,
+        exclusionRadiusMetres: input.world.crane.exclusionRadiusMm / 1_000,
         locked: false,
       },
-      conflicts: projectConflicts(
-        input.world,
-        input.baselineReport ?? activeReport,
-        input.proposalReport,
-        shiftStartMinuteOfDay,
-      ),
+      conflicts: [
+        ...projectConflicts(
+          input.world,
+          activeReport,
+          "live",
+          input.proposalReport,
+          shiftStartMinuteOfDay,
+        ),
+        ...projectConflicts(
+          input.world,
+          input.baselineReport,
+          "baseline",
+          input.proposalReport,
+          shiftStartMinuteOfDay,
+        ),
+        ...projectConflicts(
+          input.world,
+          input.proposalReport,
+          "proposal",
+          undefined,
+          shiftStartMinuteOfDay,
+        ),
+      ],
       constraints: projectConstraints(input.world),
       notes: projectNotes(input.world),
       uncertainties: projectUncertainties(input.world, input.proposal),

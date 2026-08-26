@@ -5,6 +5,7 @@ import "../../styles/site-workspace.css";
 import { AccessibleSiteIndex } from "./AccessibleSiteIndex";
 import { SiteScene } from "./SiteScene";
 import { SiteToolbar, type SiteFocusPreset } from "./SiteToolbar";
+import { conflictIsVisible } from "./site-geometry";
 import type {
   SiteCoordinate,
   SiteFocusRequest,
@@ -37,6 +38,7 @@ function focusPointForObject(
   model: SpatialWorkspaceProps["scene"],
   objectId: string,
 ): SiteCoordinate | undefined {
+  if (objectId === "site" || objectId === model.boundary.id) return model.boundary.center;
   return (
     model.gates.find((item) => item.id === objectId)?.position ??
     model.zones.find((item) => item.id === objectId)?.center ??
@@ -47,6 +49,7 @@ function focusPointForObject(
     model.constraints.find((item) => item.id === objectId)?.position ??
     model.notes.find((item) => item.id === objectId)?.position ??
     model.uncertainties.find((item) => item.id === objectId)?.position ??
+    model.routes.find((item) => item.id === objectId)?.points[0] ??
     (model.crane.id === objectId ? model.crane.position : undefined)
   );
 }
@@ -82,10 +85,14 @@ export function SpatialWorkspace({
     () =>
       scene.conflicts.find(
         (conflict) =>
+          conflictIsVisible(conflict, viewMode) &&
           timeline.currentMinute >= conflict.startMinute &&
           timeline.currentMinute <= conflict.endMinute,
-      ) ?? scene.conflicts.find((conflict) => !conflict.resolvedInProposal),
-    [scene.conflicts, timeline.currentMinute],
+      ) ??
+      scene.conflicts.find(
+        (conflict) => conflictIsVisible(conflict, viewMode) && !conflict.resolvedInProposal,
+      ),
+    [scene.conflicts, timeline.currentMinute, viewMode],
   );
 
   const setFocus = (
@@ -107,66 +114,67 @@ export function SpatialWorkspace({
 
   const focusPreset = (preset: SiteFocusPreset) => {
     if (preset === "overview") {
-      setFocus("site", [0, 0], [27, 33, 35], 47);
+      setFocus("site", scene.boundary.center);
       return;
     }
     if (preset === "active-conflict" && activeConflict) {
-      setFocus(activeConflict.id, activeConflict.position, undefined, 69);
+      setFocus(activeConflict.id, activeConflict.position, undefined, 28);
       onSelectObject?.({ id: activeConflict.id, kind: "conflict", label: activeConflict.label });
       return;
     }
     if (preset === "gate-b") {
       const gateId = findGateB(scene);
-      if (gateId) setFocus(gateId, focusPointForObject(scene, gateId), undefined, 68);
+      if (gateId) setFocus(gateId, focusPointForObject(scene, gateId), undefined, 26);
       return;
     }
     if (preset === "pour-zone") {
       const pourZone = scene.zones.find((zone) => zone.kind === "pour");
-      if (pourZone) setFocus(pourZone.id, pourZone.center, undefined, 66);
+      if (pourZone) setFocus(pourZone.id, pourZone.center, undefined, 27);
       return;
     }
-    setFocus("public-sidewalk", [0, 10.5], [16, 21, 29], 58);
+    const publicSidewalk = scene.zones.find((zone) => zone.kind === "public-sidewalk");
+    if (publicSidewalk) setFocus(publicSidewalk.id, publicSidewalk.center, undefined, 22);
   };
 
   const focusObject = (objectId: string) => {
     const point = focusPointForObject(scene, objectId);
-    setFocus(objectId, point, undefined, 67);
+    setFocus(objectId, point, undefined, 26);
   };
 
   const rootClassName = ["site-workspace", className].filter(Boolean).join(" ");
   const currentConflictCount = scene.conflicts.filter(
     (conflict) =>
+      conflictIsVisible(conflict, viewMode) &&
       timeline.currentMinute >= conflict.startMinute &&
       timeline.currentMinute <= conflict.endMinute,
   ).length;
 
   return (
     <section className={rootClassName} aria-labelledby="spatial-workspace-title">
-      <header className="site-workspace__header">
-        <div>
-          <p className="site-workspace__eyebrow">
-            Shared live site · world revision {scene.worldRevision}
-          </p>
-          <h2 id="spatial-workspace-title">{scene.siteName}</h2>
-          <p>{scene.operationLabel}</p>
-        </div>
-        <div className="site-workspace__live-state" aria-label={`Site state: ${scene.statusLabel}`}>
-          <span aria-hidden="true" />
-          <div>
-            <strong>{scene.statusLabel}</strong>
-            <small>{legendLabel(viewMode)}</small>
-          </div>
-        </div>
-      </header>
-
       <div className="site-workspace__stage">
         <div className="site-workspace__canvas-frame">
+          <header className="site-workspace__header">
+            <div className="site-workspace__identity">
+              <p className="site-workspace__eyebrow">
+                Live site · W{scene.worldRevision} / P{scene.planRevision ?? "—"}
+              </p>
+              <h2 id="spatial-workspace-title">{scene.siteName}</h2>
+              <p className="site-workspace__operation-label">{scene.operationLabel}</p>
+            </div>
+            <div
+              className="site-workspace__live-state"
+              aria-label={`Site state: ${scene.statusLabel}`}
+            >
+              <span aria-hidden="true" />
+              <div>
+                <strong>{scene.statusLabel}</strong>
+                <small className="visually-hidden">{legendLabel(viewMode)}</small>
+              </div>
+            </div>
+          </header>
           <div className="site-workspace__scene-meta" aria-hidden="true">
-            <span>Riverside Medical Center</span>
             <strong>
-              {currentConflictCount > 0
-                ? `${currentConflictCount} active conflict${currentConflictCount === 1 ? "" : "s"}`
-                : "No active conflicts"}
+              {currentConflictCount > 0 ? `${currentConflictCount} active` : "No active risk"}
             </strong>
           </div>
           {notePlacementEnabled ? (
@@ -186,23 +194,23 @@ export function SpatialWorkspace({
             {...(onPlaceNote ? { onPlaceNote } : {})}
           />
           <div className="site-workspace__legend" aria-label="Spatial layer legend">
-            <span>
+            <span aria-label="Live movement">
               <i className="is-live" />
               Live movement
             </span>
-            <span>
+            <span aria-label="Baseline movement ghost">
               <i className="is-baseline" />
               Baseline ghost
             </span>
-            <span>
+            <span aria-label="Proposed movement ghost">
               <i className="is-proposal" />
               Proposal ghost
             </span>
-            <span>
+            <span aria-label="Locked physical constraints">
               <i className="is-constraint" />
               Locked reality
             </span>
-            <span>
+            <span aria-label="Calculated conflict heat">
               <i className="is-conflict" />
               Conflict heat
             </span>
@@ -210,8 +218,10 @@ export function SpatialWorkspace({
           <p className="visually-hidden">
             Isometric construction site for {scene.siteName}. It contains {scene.gates.length}{" "}
             gates, {scene.vehicles.length}
-            vehicles, {scene.crews.length} crews, and {scene.conflicts.length} calculated conflicts.
-            Use the site object index after the canvas for an equivalent structured view.
+            vehicles, {scene.crews.length} crews, and{" "}
+            {scene.conflicts.filter((conflict) => conflictIsVisible(conflict, viewMode)).length}{" "}
+            calculated conflicts in this spatial layer. Use the site object index after the canvas
+            for an equivalent structured view.
           </p>
         </div>
 
@@ -229,6 +239,7 @@ export function SpatialWorkspace({
 
       <AccessibleSiteIndex
         model={scene}
+        viewMode={viewMode}
         onFocusObject={focusObject}
         {...(selectedObjectId ? { selectedObjectId } : {})}
         {...(onSelectObject

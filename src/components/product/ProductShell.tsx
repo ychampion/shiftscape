@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 import { ApprovalPanel, ConstraintEditor } from "./DecisionControls";
 import { BriefingDrawer, GuideStrip, InspectorDrawer, ProductLiveRegion } from "./ProductDrawers";
 import { SiteHeader } from "./SiteHeader";
@@ -10,6 +12,30 @@ import {
 import type { ProductShellProps } from "./types";
 
 import "../../styles/product-shell.css";
+
+type ContextRailView = "decision" | "constraints" | "approval";
+
+interface ContextRailSelection {
+  readonly phase: string;
+  readonly view: ContextRailView;
+}
+
+function preferredRailView({
+  stale,
+  approvalState,
+  placingNote,
+}: {
+  readonly stale: boolean;
+  readonly approvalState: ProductShellProps["approval"]["state"];
+  readonly placingNote: boolean;
+}): ContextRailView {
+  if (stale) return "decision";
+  if (placingNote) return "constraints";
+  if (approvalState === "ready" || approvalState === "approving" || approvalState === "approved") {
+    return "approval";
+  }
+  return "decision";
+}
 
 export function ProductShell({
   header,
@@ -31,6 +57,47 @@ export function ProductShell({
   className,
 }: ProductShellProps) {
   const shellClassName = className ? `ss-product-shell ${className}` : "ss-product-shell";
+  const hasStaleProposal = staleProposal !== undefined;
+  const railPhase = `${hasStaleProposal}:${constraints.spatialNote.isPlacing}:${approval.state}`;
+  const preferredView = preferredRailView({
+    stale: hasStaleProposal,
+    approvalState: approval.state,
+    placingNote: constraints.spatialNote.isPlacing,
+  });
+  const [railSelection, setRailSelection] = useState<ContextRailSelection>(() => ({
+    phase: railPhase,
+    view: preferredView,
+  }));
+  const railView = railSelection.phase === railPhase ? railSelection.view : preferredView;
+  const setRailView = (view: ContextRailView) => {
+    setRailSelection({
+      phase: railPhase,
+      view,
+    });
+  };
+
+  const navigateGuide = (controlId: string) => {
+    const constraintControlIds = [
+      constraints.gateB.id,
+      constraints.publicSidewalk.id,
+      constraints.barrier.id,
+      constraints.spatialNote.id,
+    ];
+
+    if (constraintControlIds.includes(controlId)) {
+      setRailView("constraints");
+    } else if (controlId === "ss-approval-title") {
+      setRailView("approval");
+    } else {
+      setRailView("decision");
+    }
+
+    window.requestAnimationFrame(() => {
+      const target = document.getElementById(controlId);
+      target?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      if (target instanceof HTMLButtonElement || target instanceof HTMLInputElement) target.focus();
+    });
+  };
 
   return (
     <div className={shellClassName}>
@@ -43,7 +110,7 @@ export function ProductShell({
         webMcpActions={webMcpActions}
         {...(onResetWorkspace ? { onResetWorkspace } : {})}
       />
-      <GuideStrip model={guide} />
+      <GuideStrip model={guide} onNavigate={navigateGuide} />
 
       <main className="ss-product-grid" id="site-workspace">
         <section className="ss-site-stage" aria-label="Live spatial site and rehearsal controls">
@@ -55,12 +122,65 @@ export function ProductShell({
           <MetricComparisonStrip model={metrics} />
         </section>
 
-        <DecisionRail model={decision} />
+        <aside className="ss-context-rail" aria-label="Current planning controls">
+          <div className="ss-context-rail__tabs" role="group" aria-label="Planning control view">
+            <button
+              type="button"
+              id="ss-context-tab-decision"
+              aria-controls="ss-context-panel-decision"
+              aria-pressed={railView === "decision"}
+              onClick={() => setRailView("decision")}
+            >
+              Decision
+            </button>
+            <button
+              type="button"
+              id="ss-context-tab-constraints"
+              aria-controls="ss-context-panel-constraints"
+              aria-pressed={railView === "constraints"}
+              onClick={() => setRailView("constraints")}
+            >
+              Site reality
+            </button>
+            <button
+              type="button"
+              id="ss-context-tab-approval"
+              aria-controls="ss-context-panel-approval"
+              aria-pressed={railView === "approval"}
+              onClick={() => setRailView("approval")}
+            >
+              Approval
+            </button>
+          </div>
 
-        <div className="ss-product-grid__decision-controls">
-          <ConstraintEditor model={constraints} />
-          <ApprovalPanel approval={approval} exactUndo={exactUndo} />
-        </div>
+          <div
+            id="ss-context-panel-decision"
+            className="ss-context-rail__panel"
+            role="region"
+            aria-labelledby="ss-context-tab-decision"
+            hidden={railView !== "decision"}
+          >
+            <DecisionRail model={decision} />
+          </div>
+          <div
+            id="ss-context-panel-constraints"
+            className="ss-context-rail__panel"
+            role="region"
+            aria-labelledby="ss-context-tab-constraints"
+            hidden={railView !== "constraints"}
+          >
+            <ConstraintEditor model={constraints} />
+          </div>
+          <div
+            id="ss-context-panel-approval"
+            className="ss-context-rail__panel"
+            role="region"
+            aria-labelledby="ss-context-tab-approval"
+            hidden={railView !== "approval"}
+          >
+            <ApprovalPanel approval={approval} exactUndo={exactUndo} />
+          </div>
+        </aside>
       </main>
 
       <BriefingDrawer model={briefingDrawer} />

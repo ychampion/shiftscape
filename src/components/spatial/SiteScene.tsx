@@ -4,7 +4,12 @@ import { Canvas, useFrame, useThree, type ThreeEvent } from "@react-three/fiber"
 import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 
-import { actorPositionAtMinute } from "./site-geometry";
+import {
+  actorPositionAtMinute,
+  clusterVisibleConflicts,
+  fitOrthographicZoom,
+  type SiteConflictCluster,
+} from "./site-geometry";
 import type {
   SiteCoordinate,
   SiteFocusRequest,
@@ -31,10 +36,8 @@ interface SiteSceneProps {
 type SceneLayerProps = Omit<SiteSceneProps, "focusRequest">;
 
 const COLORS = {
-  asphalt: "#2d3433",
   barrier: "#d65f2d",
   baseline: "#e59738",
-  concrete: "#b8b5aa",
   concreteLight: "#d9d5c8",
   conflict: "#d94b34",
   constraint: "#743b86",
@@ -45,7 +48,6 @@ const COLORS = {
   sidewalk: "#dad4c6",
   soil: "#a8926f",
   staging: "#b6a672",
-  structure: "#7c807a",
   washout: "#668392",
 } as const;
 
@@ -69,6 +71,7 @@ function objectPosition(
   id: string | undefined,
 ): SiteCoordinate | undefined {
   if (!id) return undefined;
+  if (id === "site" || id === model.boundary.id) return model.boundary.center;
 
   const positioned = [
     ...model.gates.map((item) => ({ id: item.id, point: item.position })),
@@ -100,7 +103,8 @@ function CameraDirector({
   request?: SiteFocusRequest | undefined;
   reducedMotion: boolean;
 }) {
-  const { camera } = useThree();
+  const { camera, size } = useThree();
+  const appliedSignature = useRef<string | undefined>(undefined);
   const motion = useRef<{
     active: boolean;
     elapsed: number;
@@ -112,13 +116,28 @@ function CameraDirector({
   } | null>(null);
 
   useEffect(() => {
-    if (!request || !(camera instanceof THREE.OrthographicCamera)) return;
+    if (!(camera instanceof THREE.OrthographicCamera)) return;
 
-    const focus = request.lookAt ?? objectPosition(model, request.targetId) ?? ([0, 0] as const);
+    const signature = request
+      ? `request:${request.id}`
+      : `overview:${model.boundary.points.map((point) => point.join(",")).join(";")}:${size.width}:${size.height}`;
+    if (appliedSignature.current === signature) return;
+    appliedSignature.current = signature;
+
+    const focus =
+      request?.lookAt ?? objectPosition(model, request?.targetId) ?? model.boundary.center;
     const target = new THREE.Vector3(focus[0], 0.5, focus[1]);
-    const fallbackPosition: readonly [number, number, number] = [focus[0] + 15, 24, focus[1] + 18];
-    const toPosition = new THREE.Vector3(...(request.cameraPosition ?? fallbackPosition));
-    const toZoom = request.zoom ?? 61;
+    const overview =
+      !request || request.targetId === "site" || request.targetId === model.boundary.id;
+    const fallbackPosition: readonly [number, number, number] = overview
+      ? [focus[0] + 29, 34, focus[1] + 37]
+      : [focus[0] + 15, 24, focus[1] + 18];
+    const requestedPosition = request?.cameraPosition ?? fallbackPosition;
+    const toPosition = new THREE.Vector3(...requestedPosition);
+    const fittedZoom = fitOrthographicZoom(model.boundary.points, size, requestedPosition, focus);
+    const toZoom = overview
+      ? fittedZoom
+      : Math.min(request?.zoom ?? fittedZoom * 2.15, fittedZoom * 3.2);
 
     if (reducedMotion) {
       camera.position.copy(toPosition);
@@ -138,7 +157,7 @@ function CameraDirector({
       toZoom,
       target,
     };
-  }, [camera, model, reducedMotion, request]);
+  }, [camera, model, reducedMotion, request, size]);
 
   useFrame((_, delta) => {
     const current = motion.current;
@@ -158,157 +177,120 @@ function CameraDirector({
   return null;
 }
 
-function StaticSite({
-  selectedObjectId,
-  onSelectObject,
-}: Pick<SceneLayerProps, "selectedObjectId" | "onSelectObject">) {
-  const structureSelected = selectedObjectId === "east-wing-structure";
-  const gridLines = useMemo(() => Array.from({ length: 8 }, (_, index) => -9 + index * 3), []);
+function polygonShape(points: readonly SiteCoordinate[]): THREE.Shape {
+  const shape = new THREE.Shape();
+  const first = points[0];
+  if (!first) return shape;
+  shape.moveTo(first[0], -first[1]);
+  points.slice(1).forEach(([x, z]) => shape.lineTo(x, -z));
+  shape.closePath();
+  return shape;
+}
+
+function SiteBoundaryLayer({ model, onSelectObject }: SceneLayerProps) {
+  const shape = useMemo(() => polygonShape(model.boundary.points), [model.boundary.points]);
+  const outline = useMemo(
+    () => [
+      ...model.boundary.points.map((point) => toVector3(point, 0.035)),
+      toVector3(model.boundary.points[0] ?? model.boundary.center, 0.035),
+    ],
+    [model.boundary.center, model.boundary.points],
+  );
 
   return (
-    <group>
-      <mesh receiveShadow position={[0, -0.25, 0]}>
-        <boxGeometry args={[62, 0.4, 46]} />
-        <meshStandardMaterial color={COLORS.soil} roughness={0.94} />
-      </mesh>
-
-      <mesh receiveShadow position={[31, -0.08, 0]}>
-        <boxGeometry args={[8, 0.28, 52]} />
-        <meshStandardMaterial color={COLORS.asphalt} roughness={0.88} />
-      </mesh>
-      {[-1, 0, 1].map((offset) => (
-        <Line
-          key={offset}
-          points={[
-            [31 + offset * 2.5, 0.08, -25],
-            [31 + offset * 2.5, 0.08, 25],
-          ]}
-          color={offset === 0 ? "#d6b64c" : "#6d7471"}
-          dashed
-          dashSize={0.8}
-          gapSize={0.65}
-          lineWidth={offset === 0 ? 1.8 : 1}
+    <group
+      onClick={(event) =>
+        selectObject(event, onSelectObject, model.boundary.id, "structure", model.boundary.label)
+      }
+    >
+      <mesh receiveShadow position={[0, -0.24, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+        <extrudeGeometry
+          args={[shape, { depth: 0.26, bevelEnabled: false, curveSegments: 1, steps: 1 }]}
         />
-      ))}
-
-      <mesh receiveShadow position={[26.1, 0.08, 0]}>
-        <boxGeometry args={[2.4, 0.18, 46]} />
-        <meshStandardMaterial color={COLORS.sidewalk} roughness={0.9} />
+        <meshStandardMaterial color={COLORS.soil} roughness={0.96} />
       </mesh>
-      <Line
-        points={[
-          [24.9, 0.19, -23],
-          [24.9, 0.19, 23],
-        ]}
-        color="#f0ece2"
-        lineWidth={2}
+      <Line points={outline} color="#4a554e" lineWidth={2.2} />
+    </group>
+  );
+}
+
+function PolygonSurface({
+  points,
+  color,
+  y,
+  opacity = 1,
+  selected = false,
+}: {
+  points: readonly SiteCoordinate[];
+  color: string;
+  y: number;
+  opacity?: number;
+  selected?: boolean;
+}) {
+  const shape = useMemo(() => polygonShape(points), [points]);
+  return (
+    <mesh receiveShadow position={[0, y, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+      <shapeGeometry args={[shape]} />
+      <meshStandardMaterial
+        color={color}
+        emissive={selected ? color : "#000000"}
+        emissiveIntensity={selected ? 0.35 : 0}
+        transparent={opacity < 1}
+        opacity={opacity}
+        depthWrite={opacity >= 1}
+        roughness={0.9}
+        side={THREE.DoubleSide}
       />
+    </mesh>
+  );
+}
 
-      <group
-        position={[2, 0, 0]}
-        onClick={(event) =>
-          selectObject(
-            event,
-            onSelectObject,
-            "east-wing-structure",
-            "structure",
-            "East wing structure",
-          )
-        }
-      >
-        <mesh castShadow receiveShadow position={[0, 0.18, -3.2]}>
-          <boxGeometry args={[22, 0.45, 12.5]} />
-          <meshStandardMaterial
-            color={structureSelected ? "#d5c274" : COLORS.concreteLight}
-            emissive={structureSelected ? "#5c4a12" : "#000000"}
-            emissiveIntensity={structureSelected ? 0.35 : 0}
-            roughness={0.82}
-          />
-        </mesh>
-
-        {gridLines.map((x) => (
-          <group key={x}>
-            {[-7.5, -3.5, 0.5].map((z) => (
-              <mesh key={`${x}-${z}`} castShadow position={[x, 1.8, z]}>
-                <boxGeometry args={[0.38, 3.2, 0.38]} />
-                <meshStandardMaterial color={COLORS.structure} roughness={0.74} />
-              </mesh>
-            ))}
-          </group>
-        ))}
-
-        <mesh castShadow receiveShadow position={[-5.7, 1.75, -4.7]}>
-          <boxGeometry args={[3.5, 3.1, 3.6]} />
-          <meshStandardMaterial color="#8f9690" roughness={0.8} />
-        </mesh>
-        <mesh castShadow receiveShadow position={[5.4, 1.2, -2.3]}>
-          <boxGeometry args={[3, 2.1, 4]} />
-          <meshStandardMaterial color="#939992" roughness={0.8} />
-        </mesh>
-
-        {[-7.5, -4.5, -1.5, 1.5, 4.5, 7.5].map((x) => (
-          <Line
-            key={`deck-x-${x}`}
-            points={[
-              [x, 0.46, -9.2],
-              [x, 0.46, 2.8],
-            ]}
-            color="#87877f"
-            lineWidth={0.7}
-          />
-        ))}
-        {[-8, -5, -2, 1].map((z) => (
-          <Line
-            key={`deck-z-${z}`}
-            points={[
-              [-10.7, 0.47, z],
-              [10.7, 0.47, z],
-            ]}
-            color="#87877f"
-            lineWidth={0.7}
-          />
-        ))}
-
-        <Html center position={[0, 3.8, -7.2]} transform distanceFactor={16}>
-          <div className="site-scene-label site-scene-label--structure">
-            East wing · Level 02 pour
-          </div>
-        </Html>
-      </group>
-
-      <mesh receiveShadow position={[-10.5, 0.07, -12.5]}>
-        <boxGeometry args={[7, 0.16, 12.5]} />
-        <meshStandardMaterial color="#8aa38e" roughness={0.9} />
+function PourWorkface({
+  zone,
+  selected,
+}: {
+  zone: SpatialSiteModel["zones"][number];
+  selected: boolean;
+}) {
+  const shape = useMemo(() => polygonShape(zone.polygon), [zone.polygon]);
+  const outline = useMemo(
+    () => [
+      ...zone.polygon.map((point) => toVector3(point, 0.5)),
+      toVector3(zone.polygon[0] ?? zone.center, 0.5),
+    ],
+    [zone.center, zone.polygon],
+  );
+  return (
+    <group>
+      <mesh castShadow receiveShadow position={[0, 0.12, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+        <extrudeGeometry
+          args={[shape, { depth: 0.36, bevelEnabled: false, curveSegments: 1, steps: 1 }]}
+        />
+        <meshStandardMaterial
+          color={selected ? "#d8c677" : COLORS.concreteLight}
+          emissive={selected ? "#6a5515" : "#000000"}
+          emissiveIntensity={selected ? 0.28 : 0}
+          roughness={0.82}
+        />
       </mesh>
-      {[-17, -14, -11, -8].map((z) => (
-        <mesh
-          key={`emergency-chevron-${z}`}
-          position={[-10.5, 0.18, z]}
-          rotation={[0, Math.PI / 4, 0]}
-        >
-          <boxGeometry args={[0.15, 0.04, 3.4]} />
-          <meshBasicMaterial color="#dae7d9" />
-        </mesh>
-      ))}
-      <Html center position={[-10.5, 0.7, -12.5]} transform distanceFactor={17}>
-        <div className="site-scene-label site-scene-label--emergency">
-          Emergency access · keep clear
-        </div>
-      </Html>
+      <Line points={outline} color="#777b74" lineWidth={1.5} />
     </group>
   );
 }
 
 function NotePlacementSurface({
+  boundary,
   enabled,
   onPlaceNote,
 }: {
+  boundary: SpatialSiteModel["boundary"];
   enabled: boolean;
   onPlaceNote?: ((position: SiteCoordinate) => void) | undefined;
 }) {
+  const shape = useMemo(() => polygonShape(boundary.points), [boundary.points]);
   return (
     <mesh
-      position={[0, 0.31, 0]}
+      position={[0, 0.56, 0]}
       rotation={[-Math.PI / 2, 0, 0]}
       onClick={(event) => {
         if (!enabled || !onPlaceNote) return;
@@ -316,22 +298,42 @@ function NotePlacementSurface({
         onPlaceNote([event.point.x, event.point.z]);
       }}
     >
-      <planeGeometry args={[62, 46]} />
+      <shapeGeometry args={[shape]} />
       <meshBasicMaterial transparent opacity={0} depthWrite={false} />
     </mesh>
+  );
+}
+
+function zoneCanvasLabel(kind: SpatialSiteModel["zones"][number]["kind"]): string {
+  if (kind === "pour") return "Pour workface";
+  if (kind === "staging") return "Truck staging";
+  if (kind === "washout") return "Washout";
+  if (kind === "emergency-access") return "Emergency access";
+  if (kind === "public-sidewalk") return "Public sidewalk";
+  if (kind === "welfare") return "Crew welfare";
+  if (kind === "restricted") return "Restricted area";
+  return "Site boundary";
+}
+
+function zoneLabelIsPersistent(kind: SpatialSiteModel["zones"][number]["kind"]): boolean {
+  return (
+    kind === "pour" ||
+    kind === "staging" ||
+    kind === "emergency-access" ||
+    kind === "public-sidewalk"
   );
 }
 
 function ZoneLayer({ model, selectedObjectId, onSelectObject }: SceneLayerProps) {
   return (
     <group>
-      {model.zones
-        .filter((zone) => zone.kind !== "site-boundary")
-        .map((zone) => {
-          const selected = selectedObjectId === zone.id;
-          const color =
-            zone.kind === "pour"
-              ? COLORS.proposal
+      {model.zones.map((zone) => {
+        const selected = selectedObjectId === zone.id;
+        const color =
+          zone.kind === "site-boundary"
+            ? "#a99b80"
+            : zone.kind === "pour"
+              ? COLORS.concreteLight
               : zone.kind === "staging"
                 ? COLORS.staging
                 : zone.kind === "washout"
@@ -343,50 +345,54 @@ function ZoneLayer({ model, selectedObjectId, onSelectObject }: SceneLayerProps)
                       : zone.kind === "welfare"
                         ? COLORS.concreteLight
                         : COLORS.conflict;
-          return (
-            <group
-              key={zone.id}
-              position={toVector3(zone.center, 0.13)}
-              rotation={[0, zone.rotation ?? 0, 0]}
-              onClick={(event) =>
-                selectObject(event, onSelectObject, zone.id, "staging-zone", zone.label)
-              }
-            >
-              <mesh receiveShadow>
-                <boxGeometry args={[zone.size[0], 0.13, zone.size[1]]} />
-                <meshStandardMaterial
-                  color={color}
-                  emissive={selected ? color : "#000000"}
-                  emissiveIntensity={selected ? 0.5 : 0}
-                  transparent
-                  opacity={zone.locked ? 0.55 : 0.34}
-                  depthWrite={false}
-                />
-              </mesh>
-              <Line
-                points={[
-                  [-zone.size[0] / 2, 0.09, -zone.size[1] / 2],
-                  [zone.size[0] / 2, 0.09, -zone.size[1] / 2],
-                  [zone.size[0] / 2, 0.09, zone.size[1] / 2],
-                  [-zone.size[0] / 2, 0.09, zone.size[1] / 2],
-                  [-zone.size[0] / 2, 0.09, -zone.size[1] / 2],
-                ]}
-                color={selected ? "#fff4a5" : color}
-                lineWidth={selected ? 3 : 1.5}
-                dashed={zone.kind !== "pour"}
-                dashSize={0.45}
-                gapSize={0.28}
+        const outline = [
+          ...zone.polygon.map((point) => toVector3(point, zone.kind === "pour" ? 0.52 : 0.16)),
+          toVector3(zone.polygon[0] ?? zone.center, zone.kind === "pour" ? 0.52 : 0.16),
+        ];
+        return (
+          <group
+            key={zone.id}
+            onClick={(event) =>
+              selectObject(event, onSelectObject, zone.id, "staging-zone", zone.label)
+            }
+          >
+            {zone.kind === "pour" ? (
+              <PourWorkface zone={zone} selected={selected} />
+            ) : (
+              <PolygonSurface
+                points={zone.polygon}
+                color={color}
+                y={zone.kind === "site-boundary" ? 0.025 : 0.075}
+                opacity={zone.kind === "site-boundary" ? 0.96 : zone.locked ? 0.86 : 0.72}
+                selected={selected}
               />
-              <Html center position={[0, 0.55, 0]} transform distanceFactor={17}>
+            )}
+            <Line
+              points={outline}
+              color={selected ? "#fff4a5" : color}
+              lineWidth={selected ? 3 : 1.5}
+              dashed={zone.kind !== "pour" && zone.kind !== "site-boundary"}
+              dashSize={0.45}
+              gapSize={0.28}
+            />
+            {zone.kind === "site-boundary" ||
+            (!selected && !zone.locked && !zoneLabelIsPersistent(zone.kind)) ? null : (
+              <Html
+                center
+                position={toVector3(zone.center, zone.kind === "pour" ? 1.25 : 0.6)}
+                zIndexRange={[3, 1]}
+              >
                 <div
-                  className={`site-scene-label${zone.locked ? " site-scene-label--locked" : ""}`}
+                  className={`site-scene-label site-scene-label--persistent${selected ? " is-selected" : ""}${zone.locked ? " site-scene-label--locked" : ""}`}
+                  title={zone.label}
                 >
-                  {zone.label}
+                  {zoneCanvasLabel(zone.kind)}
                 </div>
               </Html>
-            </group>
-          );
-        })}
+            )}
+          </group>
+        );
+      })}
     </group>
   );
 }
@@ -397,6 +403,7 @@ function GateLayer({ model, selectedObjectId, onSelectObject }: SceneLayerProps)
       {model.gates.map((gate) => {
         const selected = selectedObjectId === gate.id;
         const closed = gate.status === "closed";
+        const halfWidth = gate.width / 2;
         const gateColor = closed
           ? COLORS.conflict
           : gate.status === "restricted"
@@ -409,34 +416,48 @@ function GateLayer({ model, selectedObjectId, onSelectObject }: SceneLayerProps)
             rotation={[0, gate.rotation ?? 0, 0]}
             onClick={(event) => selectObject(event, onSelectObject, gate.id, "gate", gate.label)}
           >
-            {[-1.75, 1.75].map((x) => (
+            {[-halfWidth, halfWidth].map((x) => (
               <mesh key={x} castShadow position={[x, 1, 0]}>
                 <boxGeometry args={[0.3, 2, 0.3]} />
                 <meshStandardMaterial color="#585f5a" roughness={0.7} />
               </mesh>
             ))}
-            <group rotation={[0, closed ? 0 : -1.14, 0]} position={[-1.6, 0, 0]}>
-              <mesh castShadow position={[1.6, 1.15, 0]}>
-                <boxGeometry args={[3.2, 0.16, 0.16]} />
+            {closed ? (
+              <group>
+                <mesh castShadow position={[0, 1.15, 0]}>
+                  <boxGeometry args={[gate.width, 0.16, 0.16]} />
+                  <meshStandardMaterial
+                    color={selected ? "#fff3a6" : gateColor}
+                    emissive={selected ? gateColor : "#000000"}
+                    emissiveIntensity={selected ? 0.7 : 0}
+                  />
+                </mesh>
+                <mesh castShadow position={[0, 0.35, 0]}>
+                  <boxGeometry args={[gate.width, 0.16, 0.16]} />
+                  <meshStandardMaterial color={gateColor} />
+                </mesh>
+              </group>
+            ) : (
+              <mesh position={[0, 0.12, 0]}>
+                <boxGeometry args={[gate.width, 0.12, 0.32]} />
                 <meshStandardMaterial
                   color={selected ? "#fff3a6" : gateColor}
                   emissive={selected ? gateColor : "#000000"}
                   emissiveIntensity={selected ? 0.7 : 0}
                 />
               </mesh>
-              <mesh castShadow position={[1.6, 0.35, 0]}>
-                <boxGeometry args={[3.2, 0.16, 0.16]} />
-                <meshStandardMaterial color={gateColor} />
-              </mesh>
-            </group>
-            <Html center position={[0, 2.65, 0]} transform distanceFactor={16}>
-              <div
-                className={`site-scene-label site-scene-label--gate site-scene-label--${gate.status}`}
-              >
-                {gate.label} · {gate.status}
-                {gate.locked ? " · locked" : ""}
-              </div>
-            </Html>
+            )}
+            {selected || closed || gate.locked ? (
+              <Html center position={[0, 2.65, 0]} zIndexRange={[3, 1]}>
+                <div
+                  className={`site-scene-label site-scene-label--persistent site-scene-label--gate site-scene-label--${gate.status}${selected ? " is-selected" : ""}`}
+                  title={gate.label}
+                >
+                  {gate.label.split(" · ")[0]} · {gate.status}
+                  {gate.locked ? " · locked" : ""}
+                </div>
+              </Html>
+            ) : null}
           </group>
         );
       })}
@@ -482,10 +503,30 @@ function routeColor(route: SiteRoute): string {
 }
 
 function routeIsVisible(route: SiteRoute, mode: SiteViewMode): boolean {
+  if (route.kind !== "truck") return true;
   if (mode === "live") return route.layer === "live";
   if (mode === "baseline") return route.layer === "baseline";
   if (mode === "proposal") return route.layer === "proposal";
   return route.layer === "baseline" || route.layer === "proposal";
+}
+
+function constraintCanvasLabel(
+  model: SpatialSiteModel,
+  constraint: SpatialSiteModel["constraints"][number],
+): string {
+  const targetLabel =
+    model.gates.find((item) => item.id === constraint.targetId)?.label ??
+    model.zones.find((item) => item.id === constraint.targetId)?.label ??
+    model.barriers.find((item) => item.id === constraint.targetId)?.label;
+  const conciseTarget = targetLabel?.split(" · ")[0];
+  if (constraint.kind === "gate-closed") return `${conciseTarget ?? "Gate"} · locked closed`;
+  if (constraint.kind === "sidewalk-open") {
+    return `${conciseTarget ?? "Public sidewalk"} · locked open`;
+  }
+  if (constraint.kind === "barrier-locked") {
+    return `${conciseTarget ?? "Barrier"} · position locked`;
+  }
+  return `${conciseTarget ?? "No-truck area"} · locked`;
 }
 
 function RouteLayer({
@@ -517,7 +558,7 @@ function RouteLayer({
 
           return (
             <group
-              key={route.id}
+              key={`${route.layer}-${route.id}`}
               onClick={(event) =>
                 selectObject(event, onSelectObject, route.id, "route", route.label)
               }
@@ -557,9 +598,10 @@ function RouteLayer({
                 if (!point) return null;
                 return (
                   <Html
-                    key={`${route.id}-reverse-${segmentIndex}`}
+                    key={`${route.layer}-${route.id}-reverse-${segmentIndex}`}
                     center
                     position={toVector3(point, 0.78)}
+                    zIndexRange={[3, 1]}
                   >
                     <div
                       className="site-scene-marker site-scene-marker--reverse"
@@ -582,45 +624,73 @@ function BarrierLayer({ model, selectedObjectId, onSelectObject }: SceneLayerPro
     <group>
       {model.barriers.map((barrier) => {
         const selected = selectedObjectId === barrier.id;
-        const length = barrier.length ?? 2.4;
+        const segments = barrier.path.slice(1).flatMap((end, index) => {
+          const start = barrier.path[index];
+          if (!start) return [];
+          return [
+            {
+              id: `${barrier.id}-segment-${index}`,
+              start,
+              end,
+              center: [(start[0] + end[0]) / 2, (start[1] + end[1]) / 2] as const,
+              length: Math.hypot(end[0] - start[0], end[1] - start[1]),
+              rotation: Math.atan2(end[0] - start[0], end[1] - start[1]),
+            },
+          ];
+        });
         return (
           <group
             key={barrier.id}
-            position={toVector3(barrier.position)}
-            rotation={[0, barrier.rotation ?? 0, 0]}
             onClick={(event) =>
               selectObject(event, onSelectObject, barrier.id, "barrier", barrier.label)
             }
           >
-            {[-length / 2 + 0.2, length / 2 - 0.2].map((x) => (
-              <group key={x} position={[x, 0, 0]}>
-                <mesh castShadow position={[0, 0.52, 0]}>
-                  <boxGeometry args={[0.16, 1, 0.16]} />
-                  <meshStandardMaterial color="#5a5146" />
+            <Line
+              points={barrier.path.map((point) => toVector3(point, 0.17))}
+              color={selected ? "#fff1a3" : COLORS.barrier}
+              lineWidth={selected ? 4 : 2}
+              transparent
+              opacity={selected ? 0.85 : 0.62}
+              depthWrite={false}
+            />
+            {segments.map((segment) => (
+              <group
+                key={segment.id}
+                position={toVector3(segment.center)}
+                rotation={[0, segment.rotation, 0]}
+              >
+                <mesh receiveShadow position={[0, 0.08, 0]}>
+                  <boxGeometry
+                    args={[segment.length, 0.025, Math.max(0.18, barrier.clearance * 2)]}
+                  />
+                  <meshStandardMaterial
+                    color={COLORS.barrier}
+                    transparent
+                    opacity={selected ? 0.22 : 0.1}
+                    depthWrite={false}
+                  />
                 </mesh>
-                <mesh castShadow position={[0, 0.08, 0]}>
-                  <boxGeometry args={[0.72, 0.12, 0.46]} />
-                  <meshStandardMaterial color="#4a4742" />
+                {[-segment.length / 2, segment.length / 2].map((x) => (
+                  <group key={x} position={[x, 0, 0]}>
+                    <mesh castShadow position={[0, 0.52, 0]}>
+                      <boxGeometry args={[0.16, 1, 0.16]} />
+                      <meshStandardMaterial color="#5a5146" />
+                    </mesh>
+                    <mesh castShadow position={[0, 0.08, 0]}>
+                      <boxGeometry args={[0.72, 0.12, 0.46]} />
+                      <meshStandardMaterial color="#4a4742" />
+                    </mesh>
+                  </group>
+                ))}
+                <mesh castShadow position={[0, 0.65, 0]}>
+                  <boxGeometry args={[segment.length, 0.42, 0.14]} />
+                  <meshStandardMaterial
+                    color={selected ? "#fff1a3" : COLORS.barrier}
+                    emissive={selected ? COLORS.barrier : "#000000"}
+                    emissiveIntensity={selected ? 0.55 : 0}
+                  />
                 </mesh>
               </group>
-            ))}
-            <mesh castShadow position={[0, 0.65, 0]}>
-              <boxGeometry args={[length, 0.42, 0.14]} />
-              <meshStandardMaterial
-                color={selected ? "#fff1a3" : COLORS.barrier}
-                emissive={selected ? COLORS.barrier : "#000000"}
-                emissiveIntensity={selected ? 0.55 : 0}
-              />
-            </mesh>
-            {[-0.75, -0.25, 0.25, 0.75].map((fraction) => (
-              <mesh
-                key={fraction}
-                position={[fraction * (length / 2), 0.65, 0.08]}
-                rotation={[0, 0, -0.65]}
-              >
-                <boxGeometry args={[0.18, 0.48, 0.02]} />
-                <meshBasicMaterial color="#f8e6c2" />
-              </mesh>
             ))}
           </group>
         );
@@ -632,7 +702,7 @@ function BarrierLayer({ model, selectedObjectId, onSelectObject }: SceneLayerPro
 function CraneLayer({ model, selectedObjectId, onSelectObject }: SceneLayerProps) {
   const crane = model.crane;
   const selected = selectedObjectId === crane.id;
-  const boomLength = crane.boomLength ?? 14;
+  const markerHeight = Math.max(3.8, Math.min(6.5, crane.exclusionRadius * 0.82));
   const circle = useMemo(
     () =>
       Array.from({ length: 65 }, (_, index) => {
@@ -668,11 +738,10 @@ function CraneLayer({ model, selectedObjectId, onSelectObject }: SceneLayerProps
       />
       <group
         position={toVector3(crane.position)}
-        rotation={[0, crane.boomHeading ?? -0.45, 0]}
         onClick={(event) => selectObject(event, onSelectObject, crane.id, "crane", crane.label)}
       >
-        <mesh castShadow position={[0, 3.6, 0]}>
-          <boxGeometry args={[0.75, 7.2, 0.75]} />
+        <mesh castShadow position={[0, markerHeight / 2, 0]}>
+          <boxGeometry args={[0.72, markerHeight, 0.72]} />
           <meshStandardMaterial
             color={selected ? "#fff09e" : "#d7a933"}
             emissive={selected ? "#d7a933" : "#000000"}
@@ -680,29 +749,18 @@ function CraneLayer({ model, selectedObjectId, onSelectObject }: SceneLayerProps
             wireframe
           />
         </mesh>
-        <mesh castShadow position={[boomLength / 2 - 0.5, 7.3, 0]}>
-          <boxGeometry args={[boomLength, 0.32, 0.32]} />
-          <meshStandardMaterial color="#d7a933" wireframe />
-        </mesh>
-        <mesh castShadow position={[-2.1, 7.25, 0]}>
-          <boxGeometry args={[4.2, 0.6, 0.72]} />
-          <meshStandardMaterial color="#a77a25" />
-        </mesh>
-        <mesh castShadow position={[1.1, 7, 0]}>
-          <boxGeometry args={[1.35, 0.9, 1]} />
-          <meshStandardMaterial color="#d8bc65" />
-        </mesh>
-        <Line
-          points={[
-            [boomLength - 1.1, 7.2, 0],
-            [boomLength - 1.1, 1.1, 0],
-          ]}
-          color="#494b45"
-          lineWidth={1.4}
-        />
-        <Html center position={[0, 8.5, 0]} transform distanceFactor={17}>
-          <div className="site-scene-label site-scene-label--crane">
-            {crane.label} · exclusion radius
+        {[0.22, 0.48, 0.74].map((heightFraction) => (
+          <mesh key={heightFraction} castShadow position={[0, markerHeight * heightFraction, 0]}>
+            <boxGeometry args={[1.18, 0.12, 1.18]} />
+            <meshStandardMaterial color="#b98825" />
+          </mesh>
+        ))}
+        <Html center position={[0, markerHeight + 1.05, 0]} zIndexRange={[3, 1]}>
+          <div
+            className={selected ? "site-scene-label" : "site-scene-marker site-scene-marker--pill"}
+            title={`${crane.label} · ${crane.exclusionRadiusMetres.toFixed(0)} m exclusion`}
+          >
+            {selected ? crane.label : `${crane.exclusionRadiusMetres.toFixed(0)} m`}
           </div>
         </Html>
       </group>
@@ -746,8 +804,15 @@ function VehicleLayer({ model, timeline, selectedObjectId, onSelectObject }: Sce
   return (
     <group>
       {model.vehicles.map((vehicle) => {
+        if (
+          vehicle.state === "approaching" &&
+          vehicle.startMinute !== undefined &&
+          timeline.currentMinute < vehicle.startMinute
+        ) {
+          return null;
+        }
         const route = vehicle.routeId
-          ? model.routes.find((item) => item.id === vehicle.routeId)
+          ? model.routes.find((item) => item.id === vehicle.routeId && item.layer === "live")
           : undefined;
         const routePosition = actorPositionAtMinute(
           route,
@@ -789,14 +854,16 @@ function VehicleLayer({ model, timeline, selectedObjectId, onSelectObject }: Sce
                 />
               </mesh>
             )}
-            <Html center position={[0, 2.35, 0]} distanceFactor={16}>
-              <div
-                className={`site-scene-label site-scene-label--actor${vehicle.affected ? " is-affected" : ""}`}
-              >
-                {vehicle.label}
-                {vehicle.state ? ` · ${vehicle.state}` : ""}
-              </div>
-            </Html>
+            {selected || vehicle.state === "queued" ? (
+              <Html center position={[0, 2.35, 0]} zIndexRange={[3, 1]}>
+                <div
+                  className={`site-scene-label site-scene-label--actor${selected ? " is-selected" : " site-scene-label--persistent"}${vehicle.affected ? " is-affected" : ""}`}
+                >
+                  {vehicle.label}
+                  {vehicle.state ? ` · ${vehicle.state}` : ""}
+                </div>
+              </Html>
+            ) : null}
           </group>
         );
       })}
@@ -817,7 +884,7 @@ function CrewLayer({ model, timeline, selectedObjectId, onSelectObject }: SceneL
           crew.startMinute,
           crew.endMinute,
         );
-        const position = routePosition?.position ?? crew.position;
+        const position = crew.position ?? routePosition?.position;
         const selected = selectedObjectId === crew.id;
         const count = Math.max(1, Math.min(5, crew.headcount ?? 3));
 
@@ -847,13 +914,15 @@ function CrewLayer({ model, timeline, selectedObjectId, onSelectObject }: SceneL
                 </group>
               );
             })}
-            <Html center position={[0, 1.72, 0]} distanceFactor={16}>
-              <div
-                className={`site-scene-label site-scene-label--actor${crew.affected ? " is-affected" : ""}`}
-              >
-                {crew.label} · {crew.headcount ?? count} people
-              </div>
-            </Html>
+            {selected ? (
+              <Html center position={[0, 1.72, 0]} zIndexRange={[3, 1]}>
+                <div
+                  className={`site-scene-label site-scene-label--actor${crew.affected ? " is-affected" : ""}`}
+                >
+                  {crew.label} · {crew.headcount ?? count} people
+                </div>
+              </Html>
+            ) : null}
           </group>
         );
       })}
@@ -862,21 +931,22 @@ function CrewLayer({ model, timeline, selectedObjectId, onSelectObject }: SceneL
 }
 
 function ConflictMarker({
-  conflict,
-  active,
+  cluster,
   selected,
-  resolved,
+  expanded,
   reducedMotion,
   onSelect,
 }: {
-  conflict: SpatialSiteModel["conflicts"][number];
-  active: boolean;
+  cluster: SiteConflictCluster;
   selected: boolean;
-  resolved: boolean;
+  expanded: boolean;
   reducedMotion: boolean;
   onSelect: (event: ThreeEvent<MouseEvent>) => void;
 }) {
   const ref = useRef<THREE.Mesh>(null);
+  const active = cluster.activeCount > 0;
+  const resolved = cluster.resolved;
+  const conflict = cluster.primary;
 
   useFrame(({ clock }) => {
     if (!ref.current || reducedMotion || resolved) return;
@@ -889,10 +959,11 @@ function ConflictMarker({
     : conflict.severity === "critical"
       ? COLORS.conflict
       : COLORS.baseline;
+  const outerRadius = Math.min(2.1, 0.92 + Math.log2(cluster.conflicts.length + 1) * 0.28);
   return (
-    <group position={toVector3(conflict.position, 0.12)} onClick={onSelect}>
+    <group position={toVector3(cluster.position, 0.12)} onClick={onSelect}>
       <mesh ref={ref} rotation={[-Math.PI / 2, 0, 0]}>
-        <ringGeometry args={[0.45, active || selected ? 1.65 : 1.2, 32]} />
+        <ringGeometry args={[0.45, active || selected ? outerRadius * 1.2 : outerRadius, 32]} />
         <meshBasicMaterial
           color={color}
           transparent
@@ -909,12 +980,37 @@ function ConflictMarker({
           emissiveIntensity={active ? 0.8 : 0.3}
         />
       </mesh>
-      <Html center position={[0, 1.48, 0]} distanceFactor={15}>
-        <div className={`site-conflict-label${resolved ? " is-resolved" : ""}`}>
-          <span>{resolved ? "Resolved in proposal" : conflict.severity}</span>
-          {conflict.label}
-        </div>
-      </Html>
+      {expanded || selected ? (
+        <Html center position={[0, 1.48, 0]} zIndexRange={[3, 1]}>
+          <div
+            className={`site-conflict-label${selected ? "" : " site-conflict-label--summary"}${resolved ? " is-resolved" : ""}`}
+          >
+            {selected ? (
+              <>
+                <span>
+                  {resolved
+                    ? `${cluster.conflicts.length} baseline conflict${cluster.conflicts.length === 1 ? "" : "s"} resolved`
+                    : `${cluster.activeCount} active · ${cluster.criticalCount} critical`}
+                </span>
+                {conflict.label}
+              </>
+            ) : resolved ? (
+              `${cluster.conflicts.length} resolved`
+            ) : (
+              `${cluster.activeCount} active · ${cluster.conflicts.length} episodes`
+            )}
+          </div>
+        </Html>
+      ) : (
+        <Html center position={[0, 1.05, 0]} zIndexRange={[3, 1]}>
+          <div
+            className={`site-conflict-count${resolved ? " is-resolved" : ""}`}
+            title={`${cluster.conflicts.length} calculated conflict episodes`}
+          >
+            {cluster.conflicts.length}
+          </div>
+        </Html>
+      )}
     </group>
   );
 }
@@ -927,25 +1023,37 @@ function OverlayLayer({
   reducedMotion,
   onSelectObject,
 }: SceneLayerProps) {
+  const conflictClusters = useMemo(
+    () =>
+      clusterVisibleConflicts(model.conflicts, timeline.currentMinute, viewMode, selectedObjectId),
+    [model.conflicts, selectedObjectId, timeline.currentMinute, viewMode],
+  );
+  const selectedCluster = conflictClusters.find((cluster) =>
+    cluster.conflicts.some((conflict) => conflict.id === selectedObjectId),
+  );
+  const expandedCluster =
+    selectedCluster ??
+    conflictClusters.find((cluster) => cluster.activeCount > 0 && !cluster.resolved) ??
+    conflictClusters.find((cluster) => cluster.activeCount > 0);
   return (
     <group>
-      {model.conflicts.map((conflict) => {
-        const active =
-          timeline.currentMinute >= conflict.startMinute &&
-          timeline.currentMinute <= conflict.endMinute;
-        const resolved = Boolean(
-          conflict.resolvedInProposal && (viewMode === "proposal" || viewMode === "compare"),
-        );
+      {conflictClusters.map((cluster) => {
+        const selected = cluster.conflicts.some((conflict) => conflict.id === selectedObjectId);
         return (
           <ConflictMarker
-            key={conflict.id}
-            conflict={conflict}
-            active={active}
-            selected={selectedObjectId === conflict.id}
-            resolved={resolved}
+            key={cluster.id}
+            cluster={cluster}
+            selected={selected}
+            expanded={cluster.id === expandedCluster?.id}
             reducedMotion={reducedMotion}
             onSelect={(event) =>
-              selectObject(event, onSelectObject, conflict.id, "conflict", conflict.label)
+              selectObject(
+                event,
+                onSelectObject,
+                cluster.primary.id,
+                "conflict",
+                cluster.primary.label,
+              )
             }
           />
         );
@@ -978,9 +1086,16 @@ function OverlayLayer({
             color={COLORS.constraint}
             lineWidth={2.3}
           />
-          <Html center position={[0, 1.1, 0]} distanceFactor={15}>
-            <div className="site-constraint-label">
-              <span aria-hidden="true">◆</span> Locked · {constraint.label}
+          <Html center position={[0, 1.1, 0]} zIndexRange={[3, 1]}>
+            <div
+              className={
+                selectedObjectId === constraint.id
+                  ? "site-constraint-label"
+                  : "site-scene-marker site-scene-marker--constraint"
+              }
+              title={constraintCanvasLabel(model, constraint)}
+            >
+              {selectedObjectId === constraint.id ? constraintCanvasLabel(model, constraint) : "◆"}
             </div>
           </Html>
         </group>
@@ -1014,10 +1129,23 @@ function OverlayLayer({
             color="#4c4b44"
             lineWidth={1.4}
           />
-          <Html center position={[0, 1.65, 0]} distanceFactor={14}>
-            <div className="site-note-label">
-              <span>Spatial note{note.locked ? " · locked" : ""}</span>
-              {note.label}
+          <Html center position={[0, 1.65, 0]} zIndexRange={[3, 1]}>
+            <div
+              className={
+                selectedObjectId === note.id
+                  ? "site-note-label"
+                  : "site-scene-marker site-scene-marker--note"
+              }
+              title={note.label}
+            >
+              {selectedObjectId === note.id ? (
+                <>
+                  <span>Spatial note{note.locked ? " · locked" : ""}</span>
+                  {note.label}
+                </>
+              ) : (
+                "N"
+              )}
             </div>
           </Html>
         </group>
@@ -1040,9 +1168,18 @@ function OverlayLayer({
               wireframe
             />
           </mesh>
-          <Html center position={[0, 1.45, 0]} distanceFactor={14}>
-            <div className="site-uncertainty-label">
-              ? {uncertainty.label} · {Math.round(uncertainty.confidence * 100)}%
+          <Html center position={[0, 1.45, 0]} zIndexRange={[3, 1]}>
+            <div
+              className={
+                selectedObjectId === uncertainty.id
+                  ? "site-uncertainty-label"
+                  : "site-scene-marker site-scene-marker--uncertainty"
+              }
+              title={`${uncertainty.label} · ${Math.round(uncertainty.confidence * 100)}% confidence`}
+            >
+              {selectedObjectId === uncertainty.id
+                ? `? ${uncertainty.label} · ${Math.round(uncertainty.confidence * 100)}%`
+                : "?"}
             </div>
           </Html>
         </group>
@@ -1092,13 +1229,14 @@ function SceneContents(props: SiteSceneProps) {
         maxPolarAngle={Math.PI / 2.45}
         minAzimuthAngle={-Math.PI * 0.8}
         maxAzimuthAngle={Math.PI * 0.8}
-        minZoom={35}
-        maxZoom={95}
+        minZoom={4}
+        maxZoom={40}
         screenSpacePanning={false}
       />
 
-      <StaticSite selectedObjectId={props.selectedObjectId} onSelectObject={props.onSelectObject} />
+      <SiteBoundaryLayer {...props} />
       <NotePlacementSurface
+        boundary={props.model.boundary}
         enabled={Boolean(props.notePlacementEnabled)}
         onPlaceNote={props.onPlaceNote}
       />
@@ -1121,7 +1259,7 @@ export function SiteScene(props: SiteSceneProps) {
       orthographic
       shadows
       dpr={[1, 1.75]}
-      camera={{ position: [27, 33, 35], zoom: 47, near: 0.1, far: 180 }}
+      camera={{ position: [29, 34, 37], zoom: 12, near: 0.1, far: 180 }}
       gl={{ antialias: true, alpha: false, powerPreference: "high-performance" }}
       fallback={
         <div className="site-workspace__webgl-fallback" role="status">

@@ -244,13 +244,30 @@ export function InspectorDrawer({ model }: { readonly model: InspectorDrawerMode
   );
 }
 
-export function GuideStrip({ model }: { readonly model: GuideStripModel }) {
+export function GuideStrip({
+  model,
+  onNavigate,
+}: {
+  readonly model: GuideStripModel;
+  readonly onNavigate?: (controlId: string) => void;
+}) {
+  const listRef = useRef<HTMLOListElement>(null);
+  const currentStepId = model.steps.find((step) => step.state === "current")?.id;
+
+  useEffect(() => {
+    if (!model.visible || !currentStepId) return;
+    const list = listRef.current;
+    const currentStep = list?.querySelector<HTMLElement>(`[data-guide-step="${currentStepId}"]`);
+    if (!list || !currentStep || typeof list.scrollTo !== "function") return;
+    list.scrollTo({ left: currentStep.offsetLeft - list.offsetLeft, behavior: "auto" });
+  }, [currentStepId, model.visible]);
+
   if (!model.visible) return null;
 
   return (
     <aside className="ss-guide-strip" aria-label="Workspace guide">
       <div className="ss-guide-strip__heading">
-        <span className="ss-kicker">Follow the live operation</span>
+        <span className="ss-kicker">Guide</span>
         <button
           type="button"
           className="ss-icon-button"
@@ -260,10 +277,18 @@ export function GuideStrip({ model }: { readonly model: GuideStripModel }) {
           <span aria-hidden="true">×</span>
         </button>
       </div>
-      <ol>
+      <ol ref={listRef}>
         {model.steps.map((step, index) => (
-          <li key={step.id} data-state={step.state}>
-            <a href={`#${step.controlId}`}>
+          <li key={step.id} data-guide-step={step.id} data-state={step.state}>
+            <a
+              href={`#${step.controlId}`}
+              aria-current={step.state === "current" ? "step" : undefined}
+              onClick={(event) => {
+                if (!onNavigate) return;
+                event.preventDefault();
+                onNavigate(step.controlId);
+              }}
+            >
               <span>{step.state === "complete" ? "✓" : index + 1}</span>
               <span>
                 <strong>{step.label}</strong>
