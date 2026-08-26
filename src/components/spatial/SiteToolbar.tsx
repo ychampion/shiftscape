@@ -20,6 +20,7 @@ interface SiteToolbarProps {
   onTimelineChange?: ((minute: number) => void) | undefined;
   onPlaybackToggle?: (() => void) | undefined;
   onViewModeChange?: ((mode: SiteViewMode) => void) | undefined;
+  compact?: boolean | undefined;
 }
 
 const modes: readonly { value: SiteViewMode; label: string }[] = [
@@ -89,6 +90,7 @@ export function SiteToolbar({
   onTimelineChange,
   onPlaybackToggle,
   onViewModeChange,
+  compact = false,
 }: SiteToolbarProps) {
   const progress =
     ((timeline.currentMinute - timeline.startMinute) /
@@ -96,7 +98,9 @@ export function SiteToolbar({
     100;
 
   return (
-    <div className="site-workspace__control-deck">
+    <div
+      className={`site-workspace__control-deck${compact ? " site-workspace__control-deck--compact" : ""}`}
+    >
       <div className="site-workspace__mode-row">
         <div className="site-workspace__segmented-control" aria-label="Spatial comparison layer">
           {modes.map((mode) => (
@@ -129,42 +133,46 @@ export function SiteToolbar({
         </div>
       </div>
 
-      <div className="site-workspace__timeline-row">
-        {onPlaybackToggle ? (
-          <button
-            type="button"
-            className="site-workspace__playback-button"
-            onClick={onPlaybackToggle}
-            aria-label={isPlaying ? "Pause rehearsal" : "Play rehearsal"}
-          >
-            <span aria-hidden="true">{isPlaying ? "Ⅱ" : "▶"}</span>
-          </button>
-        ) : null}
-        <div className="site-workspace__timecode" aria-live="polite">
-          <span>{timeline.label ?? "Pour rehearsal"}</span>
-          <strong>{minuteLabel(timeline.currentMinute)}</strong>
+      {compact ? null : (
+        <div className="site-workspace__timeline-row">
+          {onPlaybackToggle ? (
+            <button
+              type="button"
+              className="site-workspace__playback-button"
+              onClick={onPlaybackToggle}
+              aria-label={isPlaying ? "Pause rehearsal" : "Play rehearsal"}
+            >
+              <span aria-hidden="true">{isPlaying ? "Ⅱ" : "▶"}</span>
+            </button>
+          ) : null}
+          <div className="site-workspace__timecode" aria-live="polite">
+            <span>{timeline.label ?? "Pour rehearsal"}</span>
+            <strong>{minuteLabel(timeline.currentMinute)}</strong>
+          </div>
+          <label className="site-workspace__scrubber">
+            <span className="visually-hidden">Rehearsal time</span>
+            <input
+              type="range"
+              min={timeline.startMinute}
+              max={timeline.endMinute}
+              value={timeline.currentMinute}
+              disabled={!onTimelineChange}
+              onChange={(event) => onTimelineChange?.(Number(event.target.value))}
+              style={
+                {
+                  "--timeline-progress": `${Math.max(0, Math.min(100, progress))}%`,
+                } as CSSProperties
+              }
+            />
+          </label>
+          <div className="site-workspace__time-range" aria-hidden="true">
+            <span>{minuteLabel(timeline.startMinute)}</span>
+            <span>{minuteLabel(timeline.endMinute)}</span>
+          </div>
         </div>
-        <label className="site-workspace__scrubber">
-          <span className="visually-hidden">Rehearsal time</span>
-          <input
-            type="range"
-            min={timeline.startMinute}
-            max={timeline.endMinute}
-            value={timeline.currentMinute}
-            disabled={!onTimelineChange}
-            onChange={(event) => onTimelineChange?.(Number(event.target.value))}
-            style={
-              { "--timeline-progress": `${Math.max(0, Math.min(100, progress))}%` } as CSSProperties
-            }
-          />
-        </label>
-        <div className="site-workspace__time-range" aria-hidden="true">
-          <span>{minuteLabel(timeline.startMinute)}</span>
-          <span>{minuteLabel(timeline.endMinute)}</span>
-        </div>
-      </div>
+      )}
 
-      <MetricStrip metrics={model.metrics} />
+      {compact ? null : <MetricStrip metrics={model.metrics} />}
     </div>
   );
 }

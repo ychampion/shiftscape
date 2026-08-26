@@ -65,7 +65,7 @@ const gateBRoute: SiteRoute = {
 
 const recoveredRoute: SiteRoute = {
   id: "route-gate-a-recovered-loop",
-  name: "Gate A north-in south-out loop",
+  name: "Gate A north-in, south-out loop",
   entryGateId: "gate-a",
   nominalSpeedMmPerSecond: 500,
   reverseSegmentIndexes: [],
@@ -136,6 +136,17 @@ export function createRiversideWorld(): SiteWorld {
         kind: "pour",
         polygon: { id: "zone-pour-polygon", points: [p(55, 38), p(68, 38), p(68, 51), p(55, 51)] },
         access: "open",
+      },
+      {
+        id: "structure-riverside-hospital",
+        name: "Riverside Medical Center · occupied hospital",
+        kind: "existing_structure",
+        polygon: {
+          id: "structure-riverside-hospital-footprint",
+          points: [p(73, 4), p(98, 4), p(98, 35), p(73, 35)],
+        },
+        access: "closed",
+        heightMm: 22_000,
       },
       {
         id: "zone-public-sidewalk",
@@ -326,6 +337,7 @@ export const riversideGateBProposal: PlanProposal = {
   uncertainties: [
     {
       id: "uncertainty-sidewalk-control",
+      targetId: "gate-b",
       message: "Gate B access depends on temporary control of the Riverside Avenue frontage.",
       position: p(105, 65),
       confidence: "medium",
@@ -382,6 +394,7 @@ export const riversideRecoveredProposal: PlanProposal = {
   uncertainties: [
     {
       id: "uncertainty-north-turn-radius",
+      targetId: "route-gate-a-recovered-loop",
       message: "Survey the north-west corner before the 05:45 gate briefing.",
       position: p(15, 70),
       confidence: "high",

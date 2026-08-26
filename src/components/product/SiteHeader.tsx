@@ -86,7 +86,8 @@ export function SiteHeader({
     <header className="ss-product-header">
       <div className="ss-product-header__identity">
         <a className="ss-wordmark" href="#site-workspace" aria-label="Shiftscape site workspace">
-          Shiftscape
+          <img src="/shiftscape-mark.svg" alt="" width="22" height="29" />
+          <span>Shiftscape</span>
         </a>
         <span className="ss-product-header__rule" aria-hidden="true" />
         <div className="ss-product-header__site">
@@ -113,8 +114,8 @@ export function SiteHeader({
             type="button"
             className="ss-icon-button ss-product-header__reset"
             onClick={onResetWorkspace}
-            aria-label="Restore the current workspace to its opening state"
-            title="Restore workspace"
+            aria-label="Start a fresh workspace while preserving this room's history"
+            title="Start fresh workspace"
           >
             <span aria-hidden="true">↺</span>
           </button>

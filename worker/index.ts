@@ -1,23 +1,36 @@
-import {
-  enforceSameOrigin,
-  jsonResponse,
-  parseRoomRoute,
-  readBoundedJson,
-  readContextQuery,
-} from "./http.js";
 import type { SiteJsonValue } from "../src/webmcp/site-contracts.js";
-import { ShiftRoom } from "./shift-room.js";
+import { HUMAN_SITE_CAPABILITY_HEADER } from "../src/api/site-contracts.js";
 import {
   SITE_ROOM_HTTP_ROUTES,
   type SiteRoomHttpMethod,
   type SiteRoomRouteName,
 } from "./site-contracts.js";
 import { SiteRoom, type SiteRoomRpcResponse } from "./site-room.js";
-import { SiteRoomIdSchema } from "./site-room-schemas.js";
+import {
+  createSiteRoomHandle,
+  roomHandleProvisioningReady,
+  verifySiteRoomClaimBinding,
+  verifySiteRoomHandle,
+} from "./room-handle.js";
+import {
+  HumanClaimBodySchema,
+  ProvisionSiteRoomBodySchema,
+  SiteHumanCapabilitySchema,
+  SiteRoomIdSchema,
+} from "./site-room-schemas.js";
 
-export { ShiftRoom, SiteRoom };
+export { SiteRoom };
 
 const MAX_SITE_REQUEST_BODY_BYTES = 64 * 1024;
+const PROVISIONING_ACTION = "shiftscape_room";
+const DEVELOPMENT_PROVISIONING_TOKEN = "local-development";
+
+interface ShiftscapeEnv extends Env {
+  readonly ROOM_HANDLE_SECRET?: string;
+  readonly SHIFTSCAPE_PROVISIONING_MODE?: "development";
+  readonly TURNSTILE_SITE_KEY?: string;
+  readonly TURNSTILE_SECRET_KEY?: string;
+}
 
 type SiteWireObject = { readonly [key: string]: SiteJsonValue };
 
@@ -25,6 +38,13 @@ interface ParsedSiteRoute {
   readonly roomId: string;
   readonly route: SiteRoomRouteName | "stream";
   readonly method: SiteRoomHttpMethod | "GET";
+}
+
+interface TurnstileVerification {
+  readonly success?: boolean;
+  readonly action?: string;
+  readonly hostname?: string;
+  readonly "error-codes"?: readonly string[];
 }
 
 const siteRouteByPath = new Map<
@@ -53,14 +73,19 @@ function siteJsonResponse(body: SiteWireObject, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: siteApiHeaders() });
 }
 
-function siteFailure(status: number, errorCode: string, summary: string): Response {
+function siteFailure(
+  status: number,
+  errorCode: string,
+  summary: string,
+  retryable = false,
+): Response {
   return siteJsonResponse(
     {
       ok: false,
       status: "rejected",
       summary,
       error_code: errorCode,
-      retryable: false,
+      retryable,
       http_status: status,
     },
     status,
@@ -308,9 +333,224 @@ function siteOriginFailure(request: Request, url: URL, required: boolean): Respo
   return undefined;
 }
 
+async function rateKey(label: string, value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  const fingerprint = [...digest]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("")
+    .slice(0, 32);
+  return `${label}:${fingerprint}`;
+}
+
+function accessScope(route: ParsedSiteRoute): "agent" | "human" | "stream" {
+  if (route.route === "stream") return "stream";
+  if (route.route === "read_full_site_context" || route.route.startsWith("human_")) {
+    return "human";
+  }
+  return "agent";
+}
+
+export async function siteRoomAccessRateKeys(
+  route: ParsedSiteRoute,
+  request: Request,
+): Promise<readonly [string, string]> {
+  const scope = accessScope(route);
+  return Promise.all([
+    rateKey(`room-${scope}`, route.roomId),
+    rateKey(`access-source-${scope}`, clientSource(request)),
+  ]);
+}
+
+function clientSource(request: Request): string {
+  return request.headers.get("CF-Connecting-IP")?.trim() || "cloudflare-source-unavailable";
+}
+
+export async function siteRoomProvisionRateKeys(
+  request: Request,
+  humanCapability: string,
+): Promise<readonly [string, string]> {
+  return Promise.all([
+    rateKey("provision-principal", humanCapability),
+    rateKey("provision-source", clientSource(request)),
+  ]);
+}
+
+function rateLimited(errorCode: string, summary: string): Response {
+  const response = siteFailure(429, errorCode, summary, true);
+  response.headers.set("Retry-After", "60");
+  return response;
+}
+
+function provisioningUnavailable(): Response {
+  return siteFailure(
+    503,
+    "room_provisioning_unavailable",
+    "New workspace creation is not configured on this deployment.",
+    true,
+  );
+}
+
+async function verifyProvisioningChallenge(
+  request: Request,
+  env: ShiftscapeEnv,
+  token: string | undefined,
+): Promise<Response | undefined> {
+  if (env.SHIFTSCAPE_PROVISIONING_MODE === "development") {
+    return token === undefined || token === DEVELOPMENT_PROVISIONING_TOKEN
+      ? undefined
+      : siteFailure(
+          403,
+          "room_provisioning_rejected",
+          "The local workspace provisioning token was rejected.",
+        );
+  }
+  if (!env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET_KEY) return provisioningUnavailable();
+  if (token === undefined) {
+    return siteFailure(
+      403,
+      "room_provisioning_challenge_required",
+      "Complete the workspace security check before creating this room.",
+      true,
+    );
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort("turnstile_timeout"), 5_000);
+  let response: Response;
+  try {
+    response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        secret: env.TURNSTILE_SECRET_KEY,
+        response: token,
+        ...(request.headers.get("CF-Connecting-IP")?.trim()
+          ? { remoteip: request.headers.get("CF-Connecting-IP")?.trim() }
+          : {}),
+        idempotency_key: crypto.randomUUID(),
+      }),
+      signal: controller.signal,
+    });
+  } catch {
+    return siteFailure(
+      503,
+      "room_provisioning_verification_unavailable",
+      "The workspace security check could not be verified. Retry shortly.",
+      true,
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  if (!response.ok) {
+    return siteFailure(
+      503,
+      "room_provisioning_verification_unavailable",
+      "The workspace security check could not be verified. Retry shortly.",
+      true,
+    );
+  }
+  let verification: TurnstileVerification;
+  try {
+    verification = (await response.json()) as TurnstileVerification;
+  } catch {
+    return siteFailure(
+      503,
+      "room_provisioning_verification_unavailable",
+      "The workspace security check returned an invalid response. Retry shortly.",
+      true,
+    );
+  }
+  if (
+    verification.success !== true ||
+    verification.action !== PROVISIONING_ACTION ||
+    verification.hostname !== new URL(request.url).hostname
+  ) {
+    return siteFailure(
+      403,
+      "room_provisioning_rejected",
+      "The workspace security check was rejected or expired. Complete it again.",
+      true,
+    );
+  }
+  return undefined;
+}
+
+function provisioningConfiguration(env: ShiftscapeEnv): Response {
+  if (env.SHIFTSCAPE_PROVISIONING_MODE === "development") {
+    return siteJsonResponse({
+      ok: true,
+      provider: "development",
+      action: PROVISIONING_ACTION,
+    });
+  }
+  if (!env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET_KEY || !roomHandleProvisioningReady(env)) {
+    return provisioningUnavailable();
+  }
+  return siteJsonResponse({
+    ok: true,
+    provider: "turnstile",
+    site_key: env.TURNSTILE_SITE_KEY,
+    action: PROVISIONING_ACTION,
+  });
+}
+
+async function provisionSiteRoom(
+  request: Request,
+  env: ShiftscapeEnv,
+  url: URL,
+): Promise<Response> {
+  const originFailure = siteOriginFailure(request, url, true);
+  if (originFailure !== undefined) return originFailure;
+  const humanCapability = request.headers.get(HUMAN_SITE_CAPABILITY_HEADER);
+  const capability = SiteHumanCapabilitySchema.safeParse(humanCapability);
+  if (!capability.success) {
+    return siteFailure(
+      403,
+      "human_capability_invalid",
+      "A valid superintendent capability is required to create a workspace.",
+    );
+  }
+  const parsed = await readSiteBoundedJson(request);
+  if (!parsed.ok) return parsed.response;
+  const body = ProvisionSiteRoomBodySchema.safeParse(parsed.value);
+  if (!body.success) {
+    return siteFailure(
+      400,
+      "validation_failed",
+      "The workspace provisioning request contains invalid fields.",
+    );
+  }
+  const provisionKeys = await siteRoomProvisionRateKeys(request, capability.data);
+  const provisionResults = await Promise.all(
+    provisionKeys.map((key) => env.ROOM_PROVISION_LIMITER.limit({ key })),
+  );
+  if (provisionResults.some((result) => !result.success)) {
+    return rateLimited(
+      "room_provisioning_rate_limited",
+      "New workspace creation is temporarily rate limited. Retry in one minute.",
+    );
+  }
+  const challengeFailure = await verifyProvisioningChallenge(
+    request,
+    env,
+    body.data.provisioning_token,
+  );
+  if (challengeFailure !== undefined) return challengeFailure;
+  const roomId = await createSiteRoomHandle(env, capability.data);
+  if (!roomId) return provisioningUnavailable();
+  return siteJsonResponse({
+    ok: true,
+    status: "room_handle_issued",
+    summary: "A verified Riverside workspace is ready to initialize.",
+    room_id: roomId,
+  });
+}
+
 async function invokeSiteRoom(
   request: Request,
-  env: Env,
+  env: ShiftscapeEnv,
   url: URL,
   route: ParsedSiteRoute,
 ): Promise<Response> {
@@ -329,8 +569,28 @@ async function invokeSiteRoom(
     request.method !== "GET" || route.route === "stream",
   );
   if (originFailure !== undefined) return originFailure;
-  const room = env.SITE_ROOMS.getByName(route.roomId);
+  const handle = await verifySiteRoomHandle(env, route.roomId);
+  if (handle === "unavailable") return provisioningUnavailable();
+  if (handle === "invalid") {
+    return siteFailure(404, "room_not_found", "The requested site room does not exist.");
+  }
+  const accessKeys = await siteRoomAccessRateKeys(route, request);
+  const roomAccess = await env.ROOM_ACCESS_LIMITER.limit({ key: accessKeys[0] });
+  if (!roomAccess.success) {
+    return rateLimited(
+      "room_access_rate_limited",
+      "Site-room access is temporarily rate limited. Retry in one minute.",
+    );
+  }
+  const sourceAccess = await env.ROOM_ACCESS_LIMITER.limit({ key: accessKeys[1] });
+  if (!sourceAccess.success) {
+    return rateLimited(
+      "room_access_rate_limited",
+      "Site-room access is temporarily rate limited. Retry in one minute.",
+    );
+  }
   if (route.route === "stream") {
+    const room = env.SITE_ROOMS.getByName(route.roomId);
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return siteFailure(426, "websocket_upgrade_required", "Upgrade: websocket is required.");
     }
@@ -346,28 +606,58 @@ async function invokeSiteRoom(
     if (!parsed.ok) return parsed.response;
     body = parsed.value;
   }
+  if (route.route === "human_claim") {
+    const humanCapability = request.headers.get(HUMAN_SITE_CAPABILITY_HEADER);
+    const capability = SiteHumanCapabilitySchema.safeParse(humanCapability);
+    if (!capability.success) {
+      return siteFailure(
+        403,
+        "human_capability_invalid",
+        "A valid superintendent capability is required.",
+      );
+    }
+    const claimBody = HumanClaimBodySchema.safeParse(body);
+    if (!claimBody.success) {
+      return siteFailure(
+        400,
+        "validation_failed",
+        "The workspace claim request contains invalid fields.",
+      );
+    }
+    if (!(await verifySiteRoomClaimBinding(env, route.roomId, capability.data))) {
+      return siteFailure(
+        403,
+        "human_capability_invalid",
+        "This workspace handle is bound to a different superintendent capability.",
+      );
+    }
+  }
+  const room = env.SITE_ROOMS.getByName(route.roomId);
   const result: SiteRoomRpcResponse = await room.invoke({
     roomId: route.roomId,
     route: route.route,
     body,
+    ...(request.headers.get(HUMAN_SITE_CAPABILITY_HEADER) === null
+      ? {}
+      : { humanCapability: request.headers.get(HUMAN_SITE_CAPABILITY_HEADER) as string }),
   });
   return siteJsonResponse(result.body, result.status);
 }
 
 function methodNotAllowed(method: "GET" | "POST"): Response {
-  const response = jsonResponse(
+  const response = siteJsonResponse(
     {
       ok: false,
-      error: { code: "method_not_allowed", allowed_method: method },
+      status: "rejected",
+      summary: `${method} is required for this route.`,
+      error_code: "method_not_allowed",
+      retryable: false,
+      allowed_method: method,
     },
     405,
   );
   response.headers.set("Allow", method);
   return response;
-}
-
-function requestOriginRequired(request: Request, route: "stream" | string): boolean {
-  return request.method !== "GET" || route === "stream";
 }
 
 export default {
@@ -377,6 +667,26 @@ export default {
     if (url.pathname === "/api/health") {
       if (request.method !== "GET") return methodNotAllowed("GET");
       return siteJsonResponse({ status: "ok", service: "shiftscape" });
+    }
+
+    if (url.pathname === "/api/provisioning") {
+      if (request.method === "GET") return provisioningConfiguration(env);
+      if (request.method === "POST") {
+        try {
+          return await provisionSiteRoom(request, env, url);
+        } catch (error) {
+          console.error(
+            JSON.stringify({
+              message: "Site-room provisioning failed",
+              error: error instanceof Error ? error.message : "Unknown provisioning error",
+            }),
+          );
+          return siteFailure(500, "internal_error", "The site room could not be provisioned.");
+        }
+      }
+      const response = methodNotAllowed("GET");
+      response.headers.set("Allow", "GET, POST");
+      return response;
     }
 
     if (url.pathname.startsWith("/api/site-rooms/")) {
@@ -390,7 +700,8 @@ export default {
         console.error(
           JSON.stringify({
             message: "Site-room request failed",
-            path: url.pathname,
+            route: siteRoute.route,
+            method: request.method,
             error: error instanceof Error ? error.message : "Unknown site-room error",
           }),
         );
@@ -398,61 +709,6 @@ export default {
       }
     }
 
-    const parsedRoute = parseRoomRoute(url);
-    if (!parsedRoute.ok) return jsonResponse(parsedRoute.error, parsedRoute.status);
-    const { roomId, route, method } = parsedRoute.value;
-    if (request.method !== method) return methodNotAllowed(method);
-
-    const originFailure = enforceSameOrigin(request, url, requestOriginRequired(request, route));
-    if (originFailure) return originFailure;
-
-    if (request.headers.get("Sec-Fetch-Site") === "cross-site") {
-      return jsonResponse(
-        { ok: false, error: { code: "origin_rejected", message: "Cross-site request rejected." } },
-        403,
-      );
-    }
-
-    const room = env.SHIFT_ROOMS.getByName(roomId);
-    if (route === "stream") {
-      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-        return jsonResponse({ ok: false, error: { code: "websocket_upgrade_required" } }, 426);
-      }
-      return room.fetch(request);
-    }
-
-    let body: unknown;
-    if (method === "GET") {
-      const parsedQuery = readContextQuery(url);
-      if (!parsedQuery.ok) return parsedQuery.response;
-      body = parsedQuery.value;
-    } else {
-      const parsedBody = await readBoundedJson(request);
-      if (!parsedBody.ok) return parsedBody.response;
-      body = parsedBody.value;
-    }
-
-    try {
-      const result = await room.invoke({ roomId, route, body });
-      return jsonResponse(result.body, result.status);
-    } catch (error) {
-      console.error(
-        JSON.stringify({
-          message: "Room request failed",
-          path: url.pathname,
-          error: error instanceof Error ? error.message : "Unknown room error",
-        }),
-      );
-      return jsonResponse(
-        {
-          ok: false,
-          error: {
-            code: "internal_error",
-            message: "The shift room could not complete the request.",
-          },
-        },
-        500,
-      );
-    }
+    return siteFailure(404, "not_found", "The requested route does not exist.");
   },
-} satisfies ExportedHandler<Env>;
+} satisfies ExportedHandler<ShiftscapeEnv>;

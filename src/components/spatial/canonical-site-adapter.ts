@@ -43,6 +43,9 @@ export interface SpatialProjectionInput {
   proposal?: PlanProposal | undefined;
   baselineReport?: SimulationReport | undefined;
   proposalReport?: SimulationReport | undefined;
+  /** Evidence that belongs to the issued live plan, independent of the selected comparison view. */
+  liveReport?: SimulationReport | undefined;
+  /** Metrics selected by the current baseline/proposal/compare/live view. */
   activeReport?: SimulationReport | undefined;
   shiftStartMinuteOfDay?: number | undefined;
   statusLabel?: string | undefined;
@@ -152,13 +155,15 @@ function projectZones(world: SiteWorld): SiteZone[] {
     const kind: SiteZone["kind"] =
       zone.kind === "emergency_access"
         ? "emergency-access"
-        : zone.kind === "public_sidewalk"
-          ? "public-sidewalk"
-          : zone.kind === "site_boundary"
-            ? "site-boundary"
-            : zone.kind === "no_truck"
-              ? "restricted"
-              : zone.kind;
+        : zone.kind === "existing_structure"
+          ? "existing-structure"
+          : zone.kind === "public_sidewalk"
+            ? "public-sidewalk"
+            : zone.kind === "site_boundary"
+              ? "site-boundary"
+              : zone.kind === "no_truck"
+                ? "restricted"
+                : zone.kind;
     return {
       id: zone.id,
       label: zone.name,
@@ -167,6 +172,12 @@ function projectZones(world: SiteWorld): SiteZone[] {
       polygon,
       kind,
       locked,
+      ...(zone.heightMm === undefined
+        ? {}
+        : {
+            height: (zone.heightMm / 1_000) * SCENE_METRES_SCALE,
+            heightMetres: zone.heightMm / 1_000,
+          }),
     };
   });
 }
@@ -431,6 +442,26 @@ function projectVehicles(
   });
 }
 
+function projectPumpVehicle(world: SiteWorld, plan: ShiftPlan): SiteVehicle | undefined {
+  const movement = plan.movements[0];
+  if (!movement) return undefined;
+  const route = world.routes.find((candidate) => candidate.id === movement.routeId);
+  if (!route) return undefined;
+  const pumpPosition = pointAlongPolyline(route, Math.max(0, movement.serviceAtDistanceMm - 6_000));
+  const start = route.points[pumpPosition.segmentIndex] ?? pumpPosition.point;
+  const end = route.points[pumpPosition.segmentIndex + 1] ?? start;
+  return {
+    id: "pump-east-wing",
+    label: "East-wing concrete pump",
+    kind: "pump-truck",
+    routeId: route.id,
+    position: sitePointToScene(pumpPosition.point, world),
+    heading: Math.atan2(end.x - start.x, end.z - start.z),
+    state: "unloading",
+    affected: false,
+  };
+}
+
 function vehiclePositionAtSecond(
   route: CanonicalSiteRoute,
   movement: TruckMovementPlan,
@@ -563,6 +594,7 @@ function projectUncertainties(
 ): SiteUncertainty[] {
   return (proposal?.uncertainties ?? []).map((uncertainty) => ({
     id: uncertainty.id,
+    targetId: uncertainty.targetId,
     label: uncertainty.message,
     position: sitePointToScene(uncertainty.position, world),
     confidence:
@@ -582,8 +614,18 @@ export function projectSpatialWorkspace(input: SpatialProjectionInput): SpatialP
     ...projectPlanRoutes(input.world, livePlan, "live", affectedObjectIds),
     ...projectCrewRoutes(input.world, shiftStartMinuteOfDay),
   ];
+  const liveReport = input.liveReport ?? input.baselineReport;
   const activeReport = input.activeReport ?? input.baselineReport;
   const metrics = projectMetrics(activeReport);
+  const projectedVehicles = projectVehicles(
+    input.world,
+    livePlan,
+    shiftStartMinuteOfDay,
+    input.currentSecond,
+    liveReport,
+    affectedObjectIds,
+  );
+  const pump = projectPumpVehicle(input.world, livePlan);
 
   return {
     scene: {
@@ -598,14 +640,7 @@ export function projectSpatialWorkspace(input: SpatialProjectionInput): SpatialP
       zones: projectZones(input.world),
       routes,
       barriers: projectBarriers(input.world),
-      vehicles: projectVehicles(
-        input.world,
-        livePlan,
-        shiftStartMinuteOfDay,
-        input.currentSecond,
-        activeReport,
-        affectedObjectIds,
-      ),
+      vehicles: pump ? [pump, ...projectedVehicles] : projectedVehicles,
       crews: projectCrews(input.world, shiftStartMinuteOfDay, input.currentSecond),
       crane: {
         id: input.world.crane.id,
@@ -618,7 +653,7 @@ export function projectSpatialWorkspace(input: SpatialProjectionInput): SpatialP
       conflicts: [
         ...projectConflicts(
           input.world,
-          activeReport,
+          liveReport,
           "live",
           input.proposalReport,
           shiftStartMinuteOfDay,

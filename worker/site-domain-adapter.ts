@@ -35,7 +35,6 @@ import type {
   FocusRehearsalEventQuery,
   ReadShiftBriefingQuery,
   RequestPlanReviewBody,
-  ResetSiteRoomBody,
   RevisePourProposalBody,
   RunPourRehearsalBody,
   UndoAgentChangeBody,
@@ -134,12 +133,6 @@ export interface HumanUndoCommand {
   readonly expectedPlanRevision: number;
   readonly targetActivityId: string;
   readonly reason: string;
-}
-
-export interface ResetRoomCommand {
-  readonly operationId: string;
-  readonly expectedWorldRevision: number;
-  readonly expectedPlanRevision: number;
 }
 
 /**
@@ -355,14 +348,6 @@ export function mapHumanUndo(body: HumanExactUndoBody): HumanUndoCommand {
   };
 }
 
-export function mapReset(body: ResetSiteRoomBody): ResetRoomCommand {
-  return {
-    operationId: body.operation_id,
-    expectedWorldRevision: body.expected_world_revision,
-    expectedPlanRevision: body.expected_plan_revision,
-  };
-}
-
 function snakeKey(key: string): string {
   return key.replace(/([A-Z])/g, "_$1").toLowerCase();
 }
@@ -517,6 +502,7 @@ export function projectFullSiteContext(
 function compactUncertainty(uncertainty: ProposalUncertainty): SiteJsonValue {
   return {
     id: uncertainty.id,
+    target_id: uncertainty.targetId,
     message: uncertainty.message,
     confidence: uncertainty.confidence,
     position_mm: toSiteWireValue(uncertainty.position),
@@ -657,6 +643,7 @@ function contextSection(
           name: zone.name,
           kind: zone.kind,
           access: zone.access,
+          ...(zone.heightMm === undefined ? {} : { height_mm: zone.heightMm }),
         })),
         barriers: world.barriers.map((barrier) => ({
           id: barrier.id,
@@ -711,6 +698,7 @@ function exactObjectProjection(world: SiteWorld, objectId: string): SiteJsonValu
       zone_kind: zone.kind,
       access: zone.access,
       polygon_mm: zone.polygon.points.map((point) => toSiteWireValue(point)),
+      ...(zone.heightMm === undefined ? {} : { height_mm: zone.heightMm }),
     };
   }
   const barrier = world.barriers.find((candidate) => candidate.id === objectId);
@@ -780,6 +768,20 @@ export function projectCompactSiteState(
     status: "site_state_ready",
     summary: `${context.world.snapshot.name} is at W${head.world_revision}/P${head.plan_revision}.`,
     ...wireObject(head),
+    ...(context.latestReversibleChange === undefined
+      ? {}
+      : {
+          latest_reversible_change: {
+            activity_id: context.latestReversibleChange.activityId,
+            kind: context.latestReversibleChange.kind,
+            label: context.latestReversibleChange.label,
+            from_revision: context.latestReversibleChange.fromRevision,
+            to_revision: context.latestReversibleChange.toRevision,
+            actor_id: context.latestReversibleChange.actor.id,
+            actor_kind: context.latestReversibleChange.actor.kind,
+            agent_undo_allowed: context.latestReversibleChange.agentUndoAllowed,
+          },
+        }),
   };
   const uniqueObjectIds = [...new Set(objectIds)];
   const projectedObjects = uniqueObjectIds.flatMap((objectId) => {

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { ApprovalPanel, ConstraintEditor } from "./DecisionControls";
 import { BriefingDrawer, GuideStrip, InspectorDrawer, ProductLiveRegion } from "./ProductDrawers";
@@ -58,7 +58,7 @@ export function ProductShell({
 }: ProductShellProps) {
   const shellClassName = className ? `ss-product-shell ${className}` : "ss-product-shell";
   const hasStaleProposal = staleProposal !== undefined;
-  const railPhase = `${hasStaleProposal}:${constraints.spatialNote.isPlacing}:${approval.state}`;
+  const railPhase = `${header.revisions.worldRevision}:${header.revisions.planRevision}:${hasStaleProposal}:${constraints.spatialNote.isPlacing}:${approval.state}`;
   const preferredView = preferredRailView({
     stale: hasStaleProposal,
     approvalState: approval.state,
@@ -69,12 +69,20 @@ export function ProductShell({
     view: preferredView,
   }));
   const railView = railSelection.phase === railPhase ? railSelection.view : preferredView;
+  const railRef = useRef<HTMLElement>(null);
   const setRailView = (view: ContextRailView) => {
     setRailSelection({
       phase: railPhase,
       view,
     });
   };
+
+  useEffect(() => {
+    const rail = railRef.current;
+    if (!rail) return;
+    if (typeof rail.scrollTo === "function") rail.scrollTo({ top: 0, behavior: "auto" });
+    else rail.scrollTop = 0;
+  }, [railPhase, railView]);
 
   const navigateGuide = (controlId: string) => {
     const constraintControlIds = [
@@ -113,16 +121,16 @@ export function ProductShell({
       <GuideStrip model={guide} onNavigate={navigateGuide} />
 
       <main className="ss-product-grid" id="site-workspace">
-        <section className="ss-site-stage" aria-label="Live spatial site and rehearsal controls">
-          <div className="ss-site-stage__canvas" id="spatial-workspace">
-            {canvas}
-            {staleProposal ? <StaleProposalNotice model={staleProposal} /> : null}
-          </div>
-          <TimelineControls model={timeline} />
-          <MetricComparisonStrip model={metrics} />
+        <section
+          className="ss-site-stage__canvas"
+          id="spatial-workspace"
+          aria-label="Live spatial construction site"
+        >
+          {canvas}
+          {staleProposal ? <StaleProposalNotice model={staleProposal} /> : null}
         </section>
 
-        <aside className="ss-context-rail" aria-label="Current planning controls">
+        <aside ref={railRef} className="ss-context-rail" aria-label="Current planning controls">
           <div className="ss-context-rail__tabs" role="group" aria-label="Planning control view">
             <button
               type="button"
@@ -181,6 +189,9 @@ export function ProductShell({
             <ApprovalPanel approval={approval} exactUndo={exactUndo} />
           </div>
         </aside>
+
+        <TimelineControls model={timeline} />
+        <MetricComparisonStrip model={metrics} />
       </main>
 
       <BriefingDrawer model={briefingDrawer} />

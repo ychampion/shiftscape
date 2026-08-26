@@ -287,6 +287,38 @@ describe("site WebMCP surface", () => {
     await expect(pending).resolves.toBe(successResult);
   });
 
+  it("presents a rehearsal as the primary surface while retaining its event focus point", async () => {
+    const result: SiteToolResult = {
+      ok: true,
+      status: "rehearsal_ready",
+      summary: "Candidate rehearsal recorded seven warning events.",
+      rehearsal_id: "rehearsal-2",
+      focus: {
+        target_id: "event-warning-1",
+        point_mm: { x: 42_000, z: 38_000 },
+      },
+    };
+    const bridge = createBridge();
+    const { modelContext, registrations } = createModelContext();
+    const registration = registerSiteTools(createApi(result), bridge, { modelContext });
+    await registration.ready;
+
+    await getTool(registrations, "run_pour_rehearsal").execute(
+      { target: "candidate" },
+      { signal: new AbortController().signal },
+    );
+
+    expect(vi.mocked(bridge.presentToolActivity).mock.calls.at(-1)?.[0]).toMatchObject({
+      phase: "settled",
+      outcome: "success",
+      focus: {
+        surface: "rehearsal",
+        target_id: "rehearsal-2",
+        point_mm: { x: 42_000, z: 38_000 },
+      },
+    });
+  });
+
   it("makes stale, rejected, and thrown errors visible before returning", async () => {
     const stale: SiteToolResult = {
       ok: false,

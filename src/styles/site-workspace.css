@@ -29,6 +29,36 @@
   background: var(--site-panel);
 }
 
+.site-workspace--embedded,
+.site-workspace--embedded .site-workspace__stage,
+.site-workspace--embedded .site-workspace__canvas-frame {
+  height: 100%;
+  min-height: 100%;
+}
+
+.site-workspace--embedded .site-object-index {
+  position: absolute;
+  z-index: 7;
+  right: 0.5rem;
+  bottom: 3.05rem;
+  width: min(22rem, calc(100% - 1rem));
+  max-height: calc(100% - 5rem);
+  overflow: auto;
+  border: 1px solid rgb(246 242 233 / 34%);
+  background: rgb(12 17 18 / 94%);
+  box-shadow: 0 0.6rem 1.5rem rgb(0 0 0 / 22%);
+}
+
+.site-workspace--embedded .site-object-index > summary {
+  min-height: 2.45rem;
+  padding: 0.45rem 0.6rem;
+  font-size: 0.75rem;
+}
+
+.site-workspace--embedded .site-object-index > summary small {
+  font-size: 0.68rem;
+}
+
 .site-workspace__canvas-frame {
   position: relative;
   container-name: site-canvas;
@@ -52,12 +82,26 @@
 
 .site-workspace__webgl-fallback {
   display: grid;
+  position: absolute;
+  inset: 0;
+  align-content: center;
+  gap: 0.5rem;
   min-height: 34rem;
   place-items: center;
   padding: 2rem;
   background: #d9e0dc;
   color: #142a25;
   text-align: center;
+}
+
+.site-workspace__webgl-fallback strong {
+  font-size: 1rem;
+}
+
+.site-workspace__webgl-fallback span {
+  max-width: 32rem;
+  color: #34564e;
+  font-size: 0.82rem;
 }
 
 .site-workspace__header {
@@ -257,6 +301,76 @@
   border-top: 1px solid var(--site-rule);
   background: rgb(21 28 30 / 98%);
   box-shadow: 0 -1rem 2rem rgb(0 0 0 / 12%);
+}
+
+.site-workspace__control-deck--compact {
+  position: absolute;
+  z-index: 6;
+  top: 3.1rem;
+  left: 0.5rem;
+  width: min(42rem, calc(100% - 1rem));
+  padding: 0.3rem;
+  border: 1px solid rgb(246 242 233 / 34%);
+  background: rgb(12 17 18 / 90%);
+  box-shadow: 0 0.45rem 1.1rem rgb(0 0 0 / 16%);
+  backdrop-filter: blur(0.55rem);
+}
+
+.site-workspace__control-deck.site-workspace__control-deck--compact {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.site-workspace__control-deck--compact .site-workspace__mode-row {
+  grid-column: 1 / -1;
+  grid-template-columns: minmax(0, 1fr) minmax(8.5rem, 0.55fr);
+  gap: 0.3rem;
+}
+
+.site-workspace__control-deck--compact .site-workspace__segmented-control button {
+  min-width: 0;
+  min-height: 2rem;
+  padding: 0.34rem 0.42rem;
+  font-size: 0.68rem;
+}
+
+.site-workspace__control-deck--compact .site-workspace__segmented-control {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  overflow: visible;
+}
+
+.site-workspace__control-deck--compact .site-workspace__focus-control {
+  gap: 0.35rem;
+}
+
+.site-workspace__control-deck--compact .site-workspace__focus-control label {
+  font-size: 0.68rem;
+}
+
+.site-workspace__control-deck--compact .site-workspace__focus-control select {
+  min-height: 2rem;
+  padding: 0.3rem 1.65rem 0.3rem 0.42rem;
+  font-size: 0.7rem;
+}
+
+@container site-canvas (max-width: 38rem) {
+  .site-workspace__control-deck--compact {
+    width: calc(100% - 1rem);
+  }
+
+  .site-workspace__control-deck--compact .site-workspace__mode-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .site-workspace__control-deck--compact .site-workspace__focus-control {
+    display: none;
+  }
+
+  .site-workspace__scene-meta {
+    top: 5.65rem;
+    max-width: calc(100% - 1rem);
+    text-align: right;
+  }
 }
 
 .site-workspace__mode-row,

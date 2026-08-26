@@ -93,6 +93,35 @@ export function StaleProposalNotice({ model }: { readonly model: StaleProposalMo
 }
 
 export function MetricComparisonStrip({ model }: { readonly model: MetricComparisonModel }) {
+  if (!model.proposalAvailable) {
+    return (
+      <section
+        className="ss-metric-strip ss-metric-strip--baseline"
+        aria-labelledby="ss-metric-strip-title"
+      >
+        <div className="ss-metric-strip__legend">
+          <h2 id="ss-metric-strip-title">Opening baseline</h2>
+          <span>
+            <i className="ss-metric-key ss-metric-key--baseline" aria-hidden="true" />
+            {model.baselineLabel}
+          </span>
+          <small>Candidate comparison appears after the agent rehearses a ghost plan.</small>
+        </div>
+        <div className="ss-baseline-metrics" aria-label="Opening rehearsal metrics">
+          {model.items.slice(0, 4).map((item) => (
+            <article key={item.id}>
+              <h3>{item.label}</h3>
+              <strong aria-label={item.baseline.accessibleLabel ?? metricText(item.baseline)}>
+                {item.baseline.value}
+                {item.baseline.unit ? <small>{item.baseline.unit}</small> : null}
+              </strong>
+            </article>
+          ))}
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section className="ss-metric-strip" aria-labelledby="ss-metric-strip-title">
       <div className="ss-metric-strip__legend">

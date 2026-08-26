@@ -33,6 +33,7 @@ export type SiteZoneKind =
   | "pour"
   | "public_sidewalk"
   | "emergency_access"
+  | "existing_structure"
   | "no_truck"
   | "welfare";
 
@@ -42,6 +43,8 @@ export interface SiteZone {
   readonly kind: SiteZoneKind;
   readonly polygon: PolygonMm;
   readonly access: "open" | "closed";
+  /** Required for existing structures; omitted for ground-plane operational zones. */
+  readonly heightMm?: Millimetres;
 }
 
 export interface SiteGate {
@@ -206,6 +209,7 @@ export interface ShiftPlan {
 
 export interface ProposalUncertainty {
   readonly id: string;
+  readonly targetId: string;
   readonly message: string;
   readonly position: PointMm;
   readonly confidence: "low" | "medium" | "high";

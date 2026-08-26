@@ -16,9 +16,9 @@ const server = await createServer({
 });
 
 try {
-  const module = await server.ssrLoadModule("/src/webmcp/register-shift-tools.ts");
-  const names = module.SHIFT_TOOL_NAMES;
-  const metadata = module.SHIFT_TOOL_METADATA;
+  const module = await server.ssrLoadModule("/src/webmcp/site-register-tools.ts");
+  const names = module.SITE_TOOL_NAMES;
+  const metadata = module.SITE_TOOL_METADATA;
 
   if (!Array.isArray(names) || metadata === null || typeof metadata !== "object") {
     throw new TypeError("The WebMCP tool manifest could not be loaded.");

@@ -124,13 +124,31 @@ export const SiteZoneSchema = z
       "pour",
       "public_sidewalk",
       "emergency_access",
+      "existing_structure",
       "no_truck",
       "welfare",
     ]),
     polygon: PolygonMmSchema,
     access: z.enum(["open", "closed"]),
+    heightMm: z.number().int().min(1_000).max(120_000).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((zone, context) => {
+    if (zone.kind === "existing_structure" && zone.heightMm === undefined) {
+      context.addIssue({
+        code: "custom",
+        path: ["heightMm"],
+        message: "Existing structures require a height.",
+      });
+    }
+    if (zone.kind !== "existing_structure" && zone.heightMm !== undefined) {
+      context.addIssue({
+        code: "custom",
+        path: ["heightMm"],
+        message: "Only existing structures may define a height.",
+      });
+    }
+  });
 
 export const SiteBarrierSchema = z
   .object({
@@ -355,6 +373,7 @@ export const ShiftPlanSchema = z
 const ProposalUncertaintySchema = z
   .object({
     id: IdentifierSchema,
+    targetId: IdentifierSchema,
     message: boundedText(500),
     position: PointMmSchema,
     confidence: z.enum(["low", "medium", "high"]),
@@ -558,6 +577,13 @@ export const ProposalRecordSchema = z
     worldDigest: DigestSchema,
     parentPlanDigest: DigestSchema,
     proposedPlanDigest: DigestSchema,
+    restoration: z
+      .object({
+        sourceProposalId: IdentifierSchema,
+        compensatesActivityId: IdentifierSchema,
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 

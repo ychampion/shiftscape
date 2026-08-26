@@ -6,22 +6,32 @@
   "durable_objects": {
     "bindings": [
       {
-        "name": "SHIFT_ROOMS",
-        "class_name": "ShiftRoom",
-      },
-      {
         "name": "SITE_ROOMS",
         "class_name": "SiteRoom",
       },
     ],
   },
+  "ratelimits": [
+    {
+      "name": "ROOM_ACCESS_LIMITER",
+      "namespace_id": "1002",
+      "simple": {
+        "limit": 240,
+        "period": 60,
+      },
+    },
+    {
+      "name": "ROOM_PROVISION_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 6,
+        "period": 60,
+      },
+    },
+  ],
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["ShiftRoom"],
-    },
-    {
-      "tag": "v2",
       "new_sqlite_classes": ["SiteRoom"],
     },
   ],

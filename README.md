@@ -1,72 +1,126 @@
 # Shiftscape
 
-Revision-safe shift planning for people and browser agents.
+Spatial construction-shift rehearsal for people and browser agents.
 
-Shiftscape is a shared rehearsal room for operational change. A human operator and a
-WebMCP-capable agent work from the same versioned facility context, test a proposed shift
-plan, resolve conflicts, verify assumptions, and produce an approved planning briefing.
+Shiftscape gives a construction superintendent and a WebMCP-capable agent the same live,
+versioned site to rehearse tomorrow's concrete-pour movements before anyone enters the
+work zone. The product combines a React Three Fiber site workspace, deterministic movement
+simulation, human-locked field constraints, revision-safe proposals, and a human-approved
+shift briefing.
 
-The central guarantee is simple: **a plan cannot be approved after the world it was based
-on has changed**. The rejected approval is recorded as a visible decision gate, and no
-approval artifact is written.
+The included operation is Riverside Medical Center's east-wing pour: eight 10 yd³ concrete
+mixers must deliver 80 yd³ through a constrained urban site while the plan protects the
+public sidewalk, hospital emergency access, worker paths, barriers, and the crane exclusion
+zone. The canonical world also contains the occupied 22 m hospital mass, the east-wing
+formwork and rebar deck, and the pump position derived from the selected route's service
+geometry.
 
-> Shiftscape is a planning and rehearsal aid. It does not dispatch people, control
-> equipment, or actuate real-world systems.
+> Shiftscape is a planning and rehearsal aid. It does not dispatch workers or trucks,
+> control equipment, or actuate any physical system. Field conditions and superintendent
+> authority remain decisive.
 
-The project is under active development. There is no hosted instance yet.
+The repository is currently private and the application has not been deployed.
 
-## The Cedar Point rehearsal
+## What the product does
 
-The included synthetic scenario coordinates a night shift at Cedar Point Distribution:
+- Projects the exact server-owned site into an interactive isometric Three.js workspace.
+- Animates truck movement, worker paths, ghost proposal routes, queues, uncertainty markers,
+  conflict heat, and before/after plan overlays.
+- Calculates conflicts and performance from route and site geometry on a fixed one-second
+  timestep.
+- Lets the superintendent close Gate B, keep the public sidewalk open, move and lock the
+  water-main barrier, or place a structured no-truck field note directly in the site.
+- Makes every physical edit a typed locked constraint and a new world revision.
+- Rejects an agent proposal when its source world is no longer current, without silently
+  rebasing or recording a decision.
+- Leaves approval human-only and binds the resulting briefing to the exact site, world,
+  plan, and rehearsal fingerprint.
+- Preserves append-only history and implements undo as an exact compensating revision.
 
-- replace sorter belt B-17 inside a technician availability window;
-- dispatch 48 outbound pallets before the 02:00 cutoff;
-- resolve a forklift double-booking and verify that the replacement kit is on site;
-- rehearse the exact current plan against a server-defined baseline; and
-- reject an approval when Dock 3 closes after review was requested, then reconcile the
-  plan through Dock 5 and generate a new approved briefing.
+## Current rehearsal results
 
-This is not a generic scheduling demo. World revisions, plan revisions, rehearsal
-artifacts, assumptions, evidence, approval requests, approvals, and undo activity remain
-explicit throughout the decision.
+The versioned golden tests reproduce these metrics from the canonical Riverside world and
+plans:
 
-## Why WebMCP matters here
+| Metric                          | Issued baseline P4 | Gate B ghost P5 | Gate A recovery P6 |
+| ------------------------------- | -----------------: | --------------: | -----------------: |
+| Calculated conflicts            |                264 |               7 |                  0 |
+| Critical / blocking conflicts   |          235 / 235 |           0 / 0 |              0 / 0 |
+| Protected-access blockage       |              583 s |             0 s |                0 s |
+| Reversing movements             |                 16 |               0 |                  0 |
+| Total queue time                |            5,712 s |             0 s |                0 s |
+| Worker–vehicle proximity events |                172 |               0 |                  0 |
+| Crane-zone violations           |                 15 |               0 |                  0 |
+| Physical vehicle overlaps       |                 16 |               0 |                  0 |
+| Average truck turnaround        |            1,567 s |           942 s |              894 s |
+| Delivered concrete              |        80 / 80 yd³ |     80 / 80 yd³ |        80 / 80 yd³ |
 
-Shiftscape registers nine domain-specific tools through `document.modelContext`. Agents
-can read context, propose or revise a plan, inspect conflicts, run bounded simulations,
-attach evidence, compensate the latest eligible agent-authored draft, request human review,
-and read a current approved briefing. Agent undo cannot cross evidence, verification,
-checkpoint, or operator-change boundaries.
+The world defines a capacity-one pump at 75 yd³/h. The server therefore derives a 480-second
+unload for every 10 yd³ mixer; agents cannot provide or shorten pump dwell. The baseline's
+five-minute mixer cadence creates 5,712 seconds of pump-service queue. The passing plans
+space arrivals by 504 seconds and retain all eight required loads.
 
-There is deliberately no agent-callable approval tool. Verification and approval are
-operator controls, while the Worker rechecks the same revision, digest, conflict, and
-baseline-rehearsal gates for every request. See the [WebMCP contract](docs/webmcp.md).
+The Gate B plan is a valid spatial improvement before field reality changes. When the
+superintendent locks Gate B closed, the world advances from W12 to W13 while the proposal
+remains P5 and becomes stale. The agent must read W13 and rebuild the route through Gate A
+as P6 before another rehearsal or review request can succeed.
 
-The versioned [tool-selection eval dataset](evals/README.md) defines stateless model cases
-for choosing those tools in the right order and respecting the boundary between evidence,
-rehearsal, review, and approval. Real tool execution remains covered by the Worker and
-browser suites.
+## WebMCP collaboration
+
+Shiftscape registers exactly eight domain tools through `document.modelContext`:
+
+1. `read_site_state`
+2. `create_pour_proposal`
+3. `revise_pour_proposal`
+4. `run_pour_rehearsal`
+5. `focus_rehearsal_event`
+6. `request_plan_review`
+7. `read_shift_briefing`
+8. `undo_agent_change`
+
+These tools operate on the same room and command boundary as the human interface. They can
+read exact object geometry, create non-destructive ghost plans, run and focus rehearsals,
+request review, read a current approved briefing, and compensate an eligible agent change.
+They cannot modify physical site state, approve a plan, reset a room, or dispatch work.
+
+Every call visibly changes or focuses the shared page before its result settles. Agent
+outputs are capped at 1,500 serialized characters, so `read_site_state` supports bounded
+sections and up to 12 exact `object_ids` for geometry reads.
+
+See [docs/webmcp.md](docs/webmcp.md) for the contracts and
+[evals/README.md](evals/README.md) for the tool-trajectory dataset.
 
 ## Architecture
 
-One Cloudflare Worker serves the React application and routes each capability room to one
-SQLite-backed Durable Object. That room serializes mutations, persists the authoritative
-domain state and idempotency records atomically, and broadcasts committed revision heads
-to connected browsers.
+The Cloudflare target uses one SQLite-backed Durable Object per provisioned room. The room
+serializes mutations, applies exact W/P revision preconditions, validates and replays its
+append-only state, stores state and idempotency results atomically, and broadcasts committed
+heads to connected browsers over hibernatable WebSockets.
 
-The UI and WebMCP adapter are clients of the same command boundary; neither owns a second
-copy of the business rules. See [architecture](docs/architecture.md) and the
-[security model](docs/security-model.md).
+The first superintendent browser creates a local 256-bit capability and completes the
+production Turnstile check. The Worker then issues an HMAC-signed room handle bound to a
+fingerprint of that capability. Every room route verifies the handle before Durable Object
+lookup, and the first bound `human/claim` allocates and seeds the room. Only the capability's
+SHA-256 digest is stored. Full-context reads and human field, approval, and undo routes require
+the separate capability header; registered WebMCP tools never receive it. Hashed room/surface
+and Cloudflare-source access keys, plus separate provisioning-principal/source keys, isolate
+abuse controls before provisioning. Bounded agent state and operation capacity preserve
+headroom for human decisions.
 
-For the complete stale-plan journey, follow the [product walkthrough](docs/walkthrough.md).
+The React application reads full room context for the human workspace. The WebMCP adapter
+uses compact projections from the same authority boundary. Neither the UI nor the tool
+registration owns a second planning engine.
+
+Read [docs/architecture.md](docs/architecture.md) and
+[docs/security-model.md](docs/security-model.md) for the full design.
 
 ## Local development
 
 Requirements:
 
 - Node.js 22.12 or newer;
-- pnpm 11.23.0 (declared by `packageManager`); and
-- a current Chromium browser for browser-level checks.
+- pnpm 11.23.0 through Corepack; and
+- a current Chromium browser.
 
 ```bash
 corepack enable
@@ -74,57 +128,67 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-Open the local URL shown by Vite. A high-entropy room identifier is generated by default
-and can be shared deliberately with another participant. Treat the room URL as a
-capability: a person who receives it can use the room's operator controls. Caller-supplied
-room identifiers are accepted for development and must not be assumed unguessable.
+Open the URL printed by Vite. Shiftscape creates a separate 256-bit superintendent capability
+in local storage, obtains a signed room handle, and adds it to the page URL as `?room=...`.
+The URL routes the bounded agent surface; it cannot call full-context or human mutation routes.
+This is role authority, not an authenticated user account. Local Vite development enables an
+explicit development-only provisioning grant. Production fails closed until
+`TURNSTILE_SITE_KEY`, the `TURNSTILE_SECRET_KEY` Worker secret, and an independent
+`ROOM_HANDLE_SECRET` of at least 32 characters are configured. Set secrets with
+`wrangler secret put`; never commit them. Use synthetic data only.
 
-Run the complete source, Worker, and production-bundle verification:
+## Verification
+
+Run the complete source, Worker, browser-listing, bundle, and dry-run deployment checks:
 
 ```bash
 pnpm check
 ```
 
-Browser tests use an isolated Playwright configuration:
+Run the stateful browser flows against isolated Worker rooms:
 
 ```bash
 pnpm exec playwright install chromium
 pnpm test:e2e
 ```
 
-For manual agent testing, enable the WebMCP testing flag in a compatible Chrome build and
-inspect the registered tools in the page's agent surface. The full human flow remains
-available when `document.modelContext` is absent.
+Run the native WebMCP path in Chrome with the testing feature enabled:
 
-## Safety and scope
+```bash
+pnpm test:webmcp:chrome
+```
 
-- Demo data is synthetic and contains no private workforce information.
-- Capability rooms are not user accounts and do not prove human identity.
-- Agent-facing tools cannot verify assumptions or grant approval.
-- Server-owned safety and demand operations, plus their prerequisite closure, cannot be
-  removed, relabeled, shortened below baseline work, stripped of required capabilities,
-  reduced below baseline demand quantity, moved outside approved fulfillment zones, or
-  split from a linked same-zone handoff by a proposed plan.
-- Full-plan drafts cannot forge evidence, human verification, or checkpoint completion;
-  persisted lifecycle changes must match their dedicated activity, exact resource subject,
-  and server-authorized actor provenance, and verified meaning cannot be relabeled while
-  retaining old evidence.
-- Every mutation uses exact world and plan revision preconditions.
-- A server-defined passing baseline rehearsal is required before review and approval.
-- Agent undo is limited to the named latest eligible agent-authored draft. Operator undo
-  appends a compensating revision; neither path rewrites history.
-- Arbitrary what-if simulations remain useful but cannot authorize approval.
+That script discovers the eight registered tools through `document.modelContext.getTools()`,
+executes the stale-recovery path through `executeTool()`, checks the unsupported-browser
+state without the feature flag, captures the central product states, and writes local
+evidence under `test-results/chrome-webmcp-native/`.
 
-Do not post suspected vulnerabilities in public issues. The repository's current reporting
-status and publication gate are documented in [SECURITY.md](SECURITY.md).
+To inspect the tool metadata used by the application:
+
+```bash
+pnpm eval:tools
+```
+
+## Project boundaries
+
+- The Riverside site and names are fictional; no real project or workforce data is included.
+- Human routes require a separate browser-held superintendent capability, while the room ID
+  grants access to the bounded agent surface. Neither capability proves a named person's
+  identity, and the current product has no invitation, revocation, recovery, or account model.
+- Field notes and operator text are untrusted content. The UI renders them as data, and every
+  WebMCP tool carries `untrustedContentHint`.
+- Approval requires a fresh proposal, a current passing rehearsal, and an agent review request
+  that all reference the same fingerprint.
+- Undo appends a compensating revision. It never deletes audit history or rewrites an earlier
+  world or plan revision.
+
+Report security issues according to [SECURITY.md](SECURITY.md). Development guidance is in
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Development
 
-Shiftscape is built with OpenAI Codex as an engineering collaborator. The product
-contracts, implementation, and verification remain visible in the repository and subject
-to normal human review.
-
-Contributions are welcome; start with [CONTRIBUTING.md](CONTRIBUTING.md).
+Shiftscape is built with OpenAI Codex as an engineering collaborator. Product decisions,
+contracts, implementation, and verification remain subject to normal human review.
 
 ## License
 

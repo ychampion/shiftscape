@@ -8,6 +8,7 @@ import type {
   RoomFailure,
   RoomResult,
   SiteRoomState,
+  SiteRoomStateStamp,
 } from "../src/room/contracts.js";
 import { SiteRoomEngine } from "../src/room/engine.js";
 import { sha256Hex } from "../src/room/immutability.js";
@@ -30,7 +31,6 @@ import {
   mapHumanUndo,
   mapHumanWorldEvent,
   mapReadBriefing,
-  mapReset,
   mapReviseProposal,
   mapRunRehearsal,
   mapRequestReview,
@@ -49,16 +49,17 @@ import {
 import {
   CreatePourProposalBodySchema,
   FocusRehearsalEventQuerySchema,
+  HumanClaimBodySchema,
   HumanApprovePlanBodySchema,
   HumanExactUndoBodySchema,
   HumanLockedWorldEventBodySchema,
   ReadShiftBriefingQuerySchema,
   ReadSiteStateQuerySchema,
   RequestPlanReviewBodySchema,
-  ResetSiteRoomBodySchema,
   RevisePourProposalBodySchema,
   RunPourRehearsalBodySchema,
   SiteOperationIdSchema,
+  SiteHumanCapabilitySchema,
   SiteRoomIdSchema,
   UndoAgentChangeBodySchema,
   type CreatePourProposalBody,
@@ -69,6 +70,48 @@ import {
 const HUMAN_ACTOR_ID = "superintendent-maya-chen";
 const AGENT_ACTOR_ID = "codex-planning-agent";
 const SYSTEM_ACTOR_ID = "room-system";
+export const MAX_SITE_ROOM_OPERATIONS = 512;
+export const MAX_AGENT_SITE_ROOM_OPERATIONS = 384;
+export const MAX_HUMAN_SITE_ROOM_OPERATIONS = 128;
+const MAX_SITE_ROOM_ACTIVITY = 512;
+const MAX_SITE_ROOM_WORLD_REVISIONS = 96;
+const MAX_SITE_ROOM_PLAN_REVISIONS = 192;
+const MAX_SITE_ROOM_PROPOSALS = 128;
+const MAX_SITE_ROOM_REHEARSALS = 128;
+const MAX_SITE_ROOM_DECISIONS = 96;
+const MAX_AGENT_SITE_ROOM_ACTIVITY = 384;
+const MAX_AGENT_SITE_ROOM_PLAN_REVISIONS = 128;
+export const MAX_AGENT_SITE_ROOM_PROPOSALS = 96;
+const MAX_AGENT_SITE_ROOM_REHEARSALS = 96;
+const MAX_AGENT_SITE_ROOM_REVIEW_REQUESTS = 64;
+
+export function siteRoomStateExceedsCapacity(stamp: SiteRoomStateStamp): boolean {
+  return (
+    stamp.activityCount > MAX_SITE_ROOM_ACTIVITY ||
+    stamp.worldHistoryLength > MAX_SITE_ROOM_WORLD_REVISIONS ||
+    stamp.planHistoryLength > MAX_SITE_ROOM_PLAN_REVISIONS ||
+    stamp.proposalCount > MAX_SITE_ROOM_PROPOSALS ||
+    stamp.rehearsalCount > MAX_SITE_ROOM_REHEARSALS ||
+    stamp.reviewRequestCount > MAX_SITE_ROOM_DECISIONS ||
+    stamp.approvalCount > MAX_SITE_ROOM_DECISIONS ||
+    stamp.briefingCount > MAX_SITE_ROOM_DECISIONS
+  );
+}
+
+export function siteRoomStateExceedsMutationCapacity(
+  stamp: SiteRoomStateStamp,
+  route: SiteRoomInvocation["route"],
+): boolean {
+  if (siteRoomStateExceedsCapacity(stamp)) return true;
+  if (route.startsWith("human_")) return false;
+  return (
+    stamp.activityCount > MAX_AGENT_SITE_ROOM_ACTIVITY ||
+    stamp.planHistoryLength > MAX_AGENT_SITE_ROOM_PLAN_REVISIONS ||
+    stamp.proposalCount > MAX_AGENT_SITE_ROOM_PROPOSALS ||
+    stamp.rehearsalCount > MAX_AGENT_SITE_ROOM_REHEARSALS ||
+    stamp.reviewRequestCount > MAX_AGENT_SITE_ROOM_REVIEW_REQUESTS
+  );
+}
 
 export const riversideRoomAuthorityPolicy: RoomAuthorityPolicy = Object.freeze({
   id: "riverside-room-authority",
@@ -106,6 +149,7 @@ interface StoredStateRow {
 interface StoredRoomRow {
   readonly [key: string]: SqlStorageValue;
   readonly room_id: string;
+  readonly human_capability_hash: string | null;
 }
 
 interface MutationMetadata {
@@ -345,6 +389,7 @@ function uncertaintiesFromInput(
     }
     uncertainties.push({
       id: `uncertainty-${identity}-${index + 1}`,
+      targetId: uncertainty.target_id,
       message: uncertainty.summary,
       position,
       confidence: uncertainty.confidence,
@@ -476,24 +521,45 @@ function reviseProposalEngineCommand(
     if (!applied.ok) return applied;
     movements = applied.value;
   }
-  const carriedUncertainties = active.proposal.uncertainties.map((uncertainty, index) => ({
-    ...uncertainty,
-    id: `uncertainty-${identity}-${index + 1}`,
-  }));
+  const routeNames = [
+    ...new Set(
+      movements
+        .map((movement) =>
+          engine.world.snapshot.routes.find((route) => route.id === movement.routeId),
+        )
+        .filter((route) => route !== undefined)
+        .map((route) => route.name),
+    ),
+  ];
+  const title =
+    routeNames.length === 1
+      ? `${routeNames[0]?.replace(/\s+loop$/iu, "") ?? "Recovered pour"} sequence`
+      : "Revised concrete-pour sequence";
+  const affectedObjectIds = affectedObjects(engine.world.snapshot, movements);
+  const carriedUncertainties = active.proposal.uncertainties
+    .filter((uncertainty) => affectedObjectIds.includes(uncertainty.targetId))
+    .map((uncertainty, index) => ({
+      ...uncertainty,
+      id: `uncertainty-${identity}-${index + 1}`,
+    }));
   return success({
     actorId: AGENT_ACTOR_ID,
     expectedWorldRevision: mapped.expectedWorldRevision,
     expectedPlanRevision: mapped.expectedPlanRevision,
     occurredAt: metadata.occurredAt,
     proposalId: `proposal-${identity}`,
-    title: active.proposal.title,
+    title,
     plan: {
       id: `plan-${identity}`,
-      title: active.proposal.plan.title,
+      title,
       movements,
     },
-    rationale: [...active.proposal.rationale, body.reason],
-    affectedObjectIds: affectedObjects(engine.world.snapshot, movements),
+    rationale: [
+      body.reason,
+      `All ${movements.length} mixers now use ${routeNames.join(" and ")}.`,
+      `Rebuilt from live W${mapped.expectedWorldRevision} while retaining every human-locked constraint.`,
+    ],
+    affectedObjectIds,
     uncertainties: carriedUncertainties,
   });
 }
@@ -531,9 +597,16 @@ export class SiteRoom extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    void this.ctx.blockConcurrencyWhile(async () => {
-      this.migrateSchema();
-    });
+  }
+
+  private schemaReady(): boolean {
+    return (
+      this.ctx.storage.sql
+        .exec<{ readonly name: string }>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'site_room_metadata'",
+        )
+        .toArray().length === 1
+    );
   }
 
   private migrateSchema(): void {
@@ -549,8 +622,8 @@ export class SiteRoom extends DurableObject<Env> {
           "SELECT COALESCE(MAX(id), 0) AS version FROM _sql_schema_migrations",
         )
         .one().version;
-      if (current >= 1) return;
-      this.ctx.storage.sql.exec(`
+      if (current < 1) {
+        this.ctx.storage.sql.exec(`
         CREATE TABLE site_room_metadata (
           singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
           room_id TEXT NOT NULL
@@ -570,6 +643,13 @@ export class SiteRoom extends DurableObject<Env> {
         );
         INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (1, datetime('now'));
       `);
+      }
+      if (current < 2) {
+        this.ctx.storage.sql.exec(`
+          ALTER TABLE site_room_metadata ADD COLUMN human_capability_hash TEXT;
+          INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (2, datetime('now'));
+        `);
+      }
     });
   }
 
@@ -596,6 +676,103 @@ export class SiteRoom extends DurableObject<Env> {
     if (stored.room_id !== roomId) {
       throw new Error("Durable Object room identity does not match its persisted binding.");
     }
+  }
+
+  private roomProvisioned(roomId: string): boolean {
+    if (!this.schemaReady()) return false;
+    const stored = this.ctx.storage.sql
+      .exec<StoredRoomRow>(
+        "SELECT room_id, human_capability_hash FROM site_room_metadata WHERE singleton = 1",
+      )
+      .toArray()[0];
+    if (stored === undefined) return false;
+    if (stored.room_id !== roomId) {
+      throw new Error("Durable Object room identity does not match its persisted binding.");
+    }
+    return stored.human_capability_hash !== null;
+  }
+
+  private roomNotProvisionedFailure(): SiteRoomRpcResponse {
+    return {
+      status: 409,
+      body: {
+        ok: false,
+        status: "rejected",
+        summary:
+          "This workspace has not been opened by a superintendent browser. Open Shiftscape in the room before using its site tools.",
+        error_code: "room_not_provisioned",
+        retryable: true,
+        http_status: 409,
+      },
+    };
+  }
+
+  private capabilityFailure(): SiteRoomRpcResponse {
+    return {
+      status: 403,
+      body: {
+        ok: false,
+        status: "rejected",
+        summary: "A valid superintendent capability is required for this room action.",
+        error_code: "human_capability_required",
+        retryable: false,
+        http_status: 403,
+      },
+    };
+  }
+
+  private async capabilityDigest(capability: string | undefined): Promise<string | undefined> {
+    const parsed = SiteHumanCapabilitySchema.safeParse(capability);
+    return parsed.success ? sha256Hex(parsed.data) : undefined;
+  }
+
+  private storedHumanCapabilityHash(): string | null {
+    return this.ctx.storage.sql
+      .exec<StoredRoomRow>(
+        "SELECT room_id, human_capability_hash FROM site_room_metadata WHERE singleton = 1",
+      )
+      .one().human_capability_hash;
+  }
+
+  private sameDigest(left: string, right: string): boolean {
+    if (left.length !== right.length) return false;
+    let difference = 0;
+    for (let index = 0; index < left.length; index += 1) {
+      difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
+    }
+    return difference === 0;
+  }
+
+  private async claimHumanCapability(capability: string | undefined): Promise<SiteRoomRpcResponse> {
+    const digest = await this.capabilityDigest(capability);
+    if (digest === undefined) return this.capabilityFailure();
+    const stored = this.storedHumanCapabilityHash();
+    if (stored === null) {
+      this.ctx.storage.sql.exec(
+        "UPDATE site_room_metadata SET human_capability_hash = ? WHERE singleton = 1",
+        digest,
+      );
+    } else if (!this.sameDigest(stored, digest)) {
+      return this.capabilityFailure();
+    }
+    const engine = await this.loadEngine();
+    return {
+      status: 200,
+      body: wireObject({
+        ok: true,
+        status: "human_access_ready",
+        summary: "This browser holds the superintendent capability for the site room.",
+        ...projectSiteContextHead(currentContext(engine, HUMAN_ACTOR_ID)),
+      }),
+    };
+  }
+
+  private async hasHumanCapability(capability: string | undefined): Promise<boolean> {
+    const [digest, stored] = await Promise.all([
+      this.capabilityDigest(capability),
+      Promise.resolve(this.storedHumanCapabilityHash()),
+    ]);
+    return digest !== undefined && stored !== null && this.sameDigest(stored, digest);
   }
 
   private persistState(state: SiteRoomState, occurredAt: string): void {
@@ -638,6 +815,45 @@ export class SiteRoom extends DurableObject<Env> {
       JSON.stringify(response.body),
       occurredAt,
     );
+  }
+
+  private operationCount(scope: "all" | "agent" | "human" = "all"): number {
+    const where =
+      scope === "human"
+        ? " WHERE route LIKE 'human_%'"
+        : scope === "agent"
+          ? " WHERE route NOT LIKE 'human_%'"
+          : "";
+    return this.ctx.storage.sql
+      .exec<{ readonly count: number }>(
+        `SELECT COUNT(*) AS count FROM site_room_operations${where}`,
+      )
+      .one().count;
+  }
+
+  private operationCapacityReached(route: SiteRoomInvocation["route"]): boolean {
+    if (this.operationCount() >= MAX_SITE_ROOM_OPERATIONS) return true;
+    const humanRoute = route.startsWith("human_");
+    return humanRoute
+      ? this.operationCount("human") >= MAX_HUMAN_SITE_ROOM_OPERATIONS
+      : this.operationCount("agent") >= MAX_AGENT_SITE_ROOM_OPERATIONS;
+  }
+
+  private capacityFailure(operationId: string, head?: SiteWireObject): SiteRoomRpcResponse {
+    return {
+      status: 429,
+      body: {
+        ok: false,
+        status: "rejected",
+        summary:
+          "This site room reached its bounded planning history. Start a fresh workspace to continue without rewriting this audit trail.",
+        error_code: "room_capacity_reached",
+        retryable: false,
+        http_status: 429,
+        operation_id: operationId,
+        ...(head === undefined ? {} : head),
+      },
+    };
   }
 
   private async createSeedEngine(occurredAt: string): Promise<SiteRoomEngine> {
@@ -774,21 +990,26 @@ export class SiteRoom extends DurableObject<Env> {
     const payloadHash = await sha256Hex({ route: invocation.route, body: invocation.body });
     const replay = this.replayOrConflict(operationId, payloadHash);
     if (replay !== undefined) return replay;
-    if (!parsed.success) {
-      const occurredAt = new Date().toISOString();
-      const response = this.schemaFailure(parsed.error, operationId);
+    if (!parsed.success) return this.schemaFailure(parsed.error, operationId);
+    if (this.operationCapacityReached(invocation.route)) {
+      return this.capacityFailure(operationId);
+    }
+
+    const engine = await this.loadEngine();
+    const beforeHead = wireObject(projectSiteContextHead(currentContext(engine)));
+    const beforeState = JSON.stringify(engine.exportState());
+    const occurredAt = new Date().toISOString();
+    const result = await mutate(engine, parsed.data, { occurredAt, payloadHash });
+    if (!result.ok) {
+      const response = this.failureResponse(result.error, engine, operationId);
       this.ctx.storage.transactionSync(() => {
         this.insertOperation(operationId, invocation.route, payloadHash, response, occurredAt);
       });
       return response;
     }
 
-    const engine = await this.loadEngine();
-    const beforeState = JSON.stringify(engine.exportState());
-    const occurredAt = new Date().toISOString();
-    const result = await mutate(engine, parsed.data, { occurredAt, payloadHash });
-    if (!result.ok) {
-      const response = this.failureResponse(result.error, engine, operationId);
+    if (siteRoomStateExceedsMutationCapacity(engine.stateStamp, invocation.route)) {
+      const response = this.capacityFailure(operationId, beforeHead);
       this.ctx.storage.transactionSync(() => {
         this.insertOperation(operationId, invocation.route, payloadHash, response, occurredAt);
       });
@@ -877,96 +1098,29 @@ export class SiteRoom extends DurableObject<Env> {
     return response;
   }
 
-  private async executeReset(invocation: SiteRoomInvocation): Promise<SiteRoomRpcResponse> {
-    const operationId = operationIdFrom(invocation.body);
-    const parsed = ResetSiteRoomBodySchema.safeParse(invocation.body);
-    if (operationId === undefined) {
-      return this.schemaFailure(
-        parsed.success
-          ? new z.ZodError([
-              {
-                code: "custom",
-                path: ["operation_id"],
-                message: "A valid operation_id is required.",
-              },
-            ])
-          : parsed.error,
-      );
-    }
-    const payloadHash = await sha256Hex({ route: invocation.route, body: invocation.body });
-    const replay = this.replayOrConflict(operationId, payloadHash);
-    if (replay !== undefined) return replay;
-    if (!parsed.success) {
-      const occurredAt = new Date().toISOString();
-      const response = this.schemaFailure(parsed.error, operationId);
-      this.ctx.storage.transactionSync(() => {
-        this.insertOperation(operationId, invocation.route, payloadHash, response, occurredAt);
-      });
-      return response;
-    }
-    const current = await this.loadEngine();
-    const command = mapReset(parsed.data);
-    if (
-      command.expectedWorldRevision !== current.world.revision ||
-      command.expectedPlanRevision !== current.plan.revision
-    ) {
-      const error: RoomFailure =
-        command.expectedWorldRevision !== current.world.revision
-          ? {
-              code: "revision_conflict",
-              resource: "world",
-              expected: command.expectedWorldRevision,
-              actual: current.world.revision,
-            }
-          : {
-              code: "revision_conflict",
-              resource: "plan",
-              expected: command.expectedPlanRevision,
-              actual: current.plan.revision,
-            };
-      const response = this.failureResponse(error, current, operationId);
-      this.ctx.storage.transactionSync(() => {
-        this.insertOperation(
-          operationId,
-          invocation.route,
-          payloadHash,
-          response,
-          new Date().toISOString(),
-        );
-      });
-      return response;
-    }
-    const occurredAt = new Date().toISOString();
-    const resetEngine = await this.createSeedEngine(occurredAt);
-    const resetContext = currentContext(resetEngine);
-    const response: SiteRoomRpcResponse = {
-      status: 200,
-      body: wireObject(
-        projectCompactMutation({
-          operationId,
-          status: "room_reset",
-          summary: "Restored the canonical Riverside site and opening pour rehearsal.",
-          context: resetContext,
-          ...(resetContext.baselineRehearsal === undefined
-            ? {}
-            : { rehearsalId: resetContext.baselineRehearsal.id }),
-          nextAction: "Read the live site state before creating a new ghost proposal.",
-        }),
-      ),
-    };
-    this.ctx.storage.transactionSync(() => {
-      this.persistState(resetEngine.exportState(), occurredAt);
-      this.insertOperation(operationId, invocation.route, payloadHash, response, occurredAt);
-    });
-    this.broadcastChange(resetEngine, operationId);
-    return response;
-  }
-
   private async readCompactContext(input: unknown): Promise<SiteRoomRpcResponse> {
     const parsed = ReadSiteStateQuerySchema.safeParse(input);
     if (!parsed.success) return this.schemaFailure(parsed.error);
     const engine = await this.loadEngine();
     const context = currentContext(engine, AGENT_ACTOR_ID);
+    const head = projectSiteContextHead(context);
+    const hasRequestedProjection =
+      (parsed.data.include?.length ?? 0) > 0 || (parsed.data.object_ids?.length ?? 0) > 0;
+    if (
+      !hasRequestedProjection &&
+      parsed.data.known_world_revision === head.world_revision &&
+      parsed.data.known_plan_revision === head.plan_revision
+    ) {
+      return {
+        status: 200,
+        body: wireObject({
+          ok: true,
+          status: "unchanged",
+          summary: `${context.world.snapshot.name} remains at W${head.world_revision}/P${head.plan_revision}.`,
+          ...head,
+        }),
+      };
+    }
     return {
       status: 200,
       body: wireObject(
@@ -1091,7 +1245,19 @@ export class SiteRoom extends DurableObject<Env> {
     return this.enqueue(async () => {
       const roomId = SiteRoomIdSchema.safeParse(invocation.roomId);
       if (!roomId.success) return this.schemaFailure(roomId.error);
-      this.bindRoomId(roomId.data);
+      if (invocation.route === "human_claim") {
+        const body = HumanClaimBodySchema.safeParse(invocation.body);
+        if (!body.success) return this.schemaFailure(body.error);
+        this.migrateSchema();
+        this.bindRoomId(roomId.data);
+        return this.claimHumanCapability(invocation.humanCapability);
+      }
+      if (!this.roomProvisioned(roomId.data)) return this.roomNotProvisionedFailure();
+      const requiresHumanCapability =
+        invocation.route === "read_full_site_context" || invocation.route.startsWith("human_");
+      if (requiresHumanCapability && !(await this.hasHumanCapability(invocation.humanCapability))) {
+        return this.capabilityFailure();
+      }
       switch (invocation.route) {
         case "read_site_state":
           return this.readCompactContext(invocation.body);
@@ -1416,8 +1582,6 @@ export class SiteRoom extends DurableObject<Env> {
               });
             },
           );
-        case "human_reset":
-          return this.executeReset(invocation);
       }
     });
   }
@@ -1440,9 +1604,12 @@ export class SiteRoom extends DurableObject<Env> {
     }
     const parsed = SiteRoomIdSchema.safeParse(roomId);
     if (!parsed.success) return new Response("Not found", { status: 404 });
-    await this.enqueue(async () => {
-      this.bindRoomId(parsed.data);
-    });
+    const provisioned = await this.enqueue(async () => this.roomProvisioned(parsed.data));
+    if (!provisioned) {
+      return new Response("Open this workspace in Shiftscape before connecting to its stream.", {
+        status: 409,
+      });
+    }
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     if (client === undefined || server === undefined) {

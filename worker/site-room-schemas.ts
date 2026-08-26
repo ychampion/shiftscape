@@ -13,6 +13,13 @@ const identifier = z
   .max(80)
   .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 
+const roomIdentifier = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
+
 const operationId = z
   .string()
   .trim()
@@ -57,8 +64,17 @@ const polygon = z
   })
   .strict();
 
-export const SiteRoomIdSchema = identifier;
+export const SiteRoomIdSchema = roomIdentifier;
 export const SiteOperationIdSchema = operationId;
+export const SiteHumanCapabilitySchema = z.string().regex(/^[a-f0-9]{64}$/);
+
+export const HumanClaimBodySchema = z.object({}).strict();
+
+export const ProvisionSiteRoomBodySchema = z
+  .object({
+    provisioning_token: z.string().trim().min(1).max(2_048).optional(),
+  })
+  .strict();
 
 export const SiteContextSectionSchema = z.enum([
   "activity",
@@ -298,12 +314,6 @@ export const HumanExactUndoBodySchema = z
   })
   .strict();
 
-export const ResetSiteRoomBodySchema = z
-  .object({
-    ...mutationFields,
-  })
-  .strict();
-
 export type SiteContextSection = z.infer<typeof SiteContextSectionSchema>;
 export type ReadSiteStateQuery = z.infer<typeof ReadSiteStateQuerySchema>;
 export type PourMovementInput = z.infer<typeof PourMovementInputSchema>;
@@ -320,4 +330,3 @@ export type HumanWorldEdit = z.infer<typeof HumanWorldEditSchema>;
 export type HumanLockedWorldEventBody = z.infer<typeof HumanLockedWorldEventBodySchema>;
 export type HumanApprovePlanBody = z.infer<typeof HumanApprovePlanBodySchema>;
 export type HumanExactUndoBody = z.infer<typeof HumanExactUndoBodySchema>;
-export type ResetSiteRoomBody = z.infer<typeof ResetSiteRoomBodySchema>;

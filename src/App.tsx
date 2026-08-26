@@ -41,15 +41,20 @@ import {
   workspaceStatus,
 } from "./ui/site-product-models";
 import {
+  createFreshSiteRoomUrl,
+  createHumanCapability,
   createSiteOperationId,
   decodeSiteWorkspaceContext,
   formatDuration,
   formatRehearsalTime,
   formatSiteTimestamp,
-  resolveSiteRoom,
+  persistSiteRoomSession,
+  resolveSiteRoomSession,
   shortDigest,
+  type SiteRoomSession,
   type SiteWorkspaceContext,
 } from "./ui/site-runtime";
+import { provisionSiteRoom } from "./ui/site-provisioning";
 import {
   getNormalizedSiteTools,
   registerSiteTools,
@@ -274,11 +279,15 @@ function SiteProductShell({
   );
 }
 
-export function App() {
-  const [roomId] = useState(() => resolveSiteRoom(window.location, window.localStorage));
+function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSession }) {
+  const { roomId, humanCapability } = roomSession;
   const api = useMemo(() => new SiteApiClient({ roomId }), [roomId]);
-  const humanApi = useMemo(() => new HumanSiteApiClient({ roomId }), [roomId]);
+  const humanApi = useMemo(
+    () => new HumanSiteApiClient({ roomId, humanCapability }),
+    [humanCapability, roomId],
+  );
   const [context, setContext] = useState<SiteWorkspaceContext | null>(null);
+  const roomReady = context !== null;
   const contextRef = useRef<SiteWorkspaceContext | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -319,21 +328,49 @@ export function App() {
   const [liveMessage, setLiveMessage] = useState("Loading the authoritative Riverside site room.");
   const contextRequestSequence = useRef(0);
   const appliedContextSequence = useRef(0);
+  const humanAccessReady = useRef(false);
+  const humanAccessClaim = useRef<Promise<void> | null>(null);
   const humanController = useRef<AbortController | null>(null);
   const [toolExchanges] = useState(() => new Map<SiteToolName, ToolExchange>());
+
+  const ensureHumanAccess = useCallback(
+    async (signal: AbortSignal): Promise<void> => {
+      if (humanAccessReady.current) return;
+      humanAccessClaim.current ??= (async () => {
+        const claimed = await humanApi.claimAccess({}, { signal });
+        if (!claimed.ok) throw new Error(claimed.summary);
+        humanAccessReady.current = true;
+      })().catch((error: unknown) => {
+        humanAccessClaim.current = null;
+        throw error;
+      });
+      await humanAccessClaim.current;
+    },
+    [humanApi],
+  );
 
   const fetchContext = useCallback(
     async (signal: AbortSignal): Promise<FetchedContext> => {
       const sequence = ++contextRequestSequence.current;
-      const response = await api.readFullContext({ include: fullContextSections }, { signal });
+      let response = await humanApi.readFullContext({ include: fullContextSections }, { signal });
+      if (!response.ok && response.error_code === "room_not_provisioned") {
+        await ensureHumanAccess(signal);
+        response = await humanApi.readFullContext({ include: fullContextSections }, { signal });
+      }
       if (!response.ok) throw new Error(response.summary);
+      humanAccessReady.current = true;
       return { sequence, value: decodeSiteWorkspaceContext(response.context) };
     },
-    [api],
+    [ensureHumanAccess, humanApi],
   );
 
   const installFetchedContext = useCallback((fetched: FetchedContext): boolean => {
     if (fetched.sequence < appliedContextSequence.current) return false;
+    const previous = contextRef.current;
+    const sharedHeadChanged =
+      previous !== null &&
+      (previous.worldRevision !== fetched.value.worldRevision ||
+        previous.planRevision !== fetched.value.planRevision);
     appliedContextSequence.current = fetched.sequence;
     contextRef.current = fetched.value;
     setContext(fetched.value);
@@ -350,6 +387,8 @@ export function App() {
     }
     setLastSyncedAt(new Date().toISOString());
     setLoadError(null);
+    if (sharedHeadChanged) setActiveToolEffect(null);
+    if (!fetched.value.currentApproval || !fetched.value.latestBriefing) setBriefingOpen(false);
     if (fetched.value.proposalFresh) setStaleToolRejection(null);
     return true;
   }, []);
@@ -419,10 +458,12 @@ export function App() {
   }, [context, isPlaying, playbackSpeed]);
 
   useEffect(() => {
+    if (!roomReady) return;
     let socket: WebSocket | undefined;
     let retryTimer: number | undefined;
     let stopped = false;
     let connectedOnce = false;
+    let reconnectAttempt = 0;
     const lifecycle = new AbortController();
 
     const refresh = () => {
@@ -459,16 +500,24 @@ export function App() {
       }
       socket.addEventListener("open", () => {
         connectedOnce = true;
+        reconnectAttempt = 0;
         setConnection("live");
       });
       socket.addEventListener("close", () => {
         if (stopped || lifecycle.signal.aborted || !navigator.onLine) return;
         setConnection("reconnecting");
-        retryTimer = window.setTimeout(connect, 900);
+        const baseDelay = Math.min(30_000, 1_000 * 2 ** Math.min(reconnectAttempt, 5));
+        const jitteredDelay = Math.round(baseDelay * (0.8 + Math.random() * 0.4));
+        reconnectAttempt += 1;
+        retryTimer = window.setTimeout(connect, jitteredDelay);
       });
     };
 
-    const online = () => connect();
+    const online = () => {
+      reconnectAttempt = 0;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      connect();
+    };
     const offline = () => setConnection("offline");
     window.addEventListener("online", online);
     window.addEventListener("offline", offline);
@@ -481,7 +530,7 @@ export function App() {
       window.removeEventListener("online", online);
       window.removeEventListener("offline", offline);
     };
-  }, [api, fetchContext, installFetchedContext]);
+  }, [api, fetchContext, installFetchedContext, roomReady]);
 
   const observedToolApi = useMemo(
     () => createObservedToolApi(api, toolExchanges),
@@ -668,6 +717,7 @@ export function App() {
         const fetched = await fetchContext(controller.signal);
         await commitVisible(() => {
           installFetchedContext(fetched);
+          setActiveToolEffect(null);
           afterSuccess?.(fetched.value);
           setLiveMessage(result.summary);
         }, controller.signal);
@@ -853,35 +903,8 @@ export function App() {
   }, [humanApi, runHumanMutation]);
 
   const resetWorkspace = useCallback(() => {
-    void runHumanMutation(
-      "reset-workspace",
-      (activeContext, options) =>
-        humanApi.reset(
-          {
-            operation_id: createSiteOperationId("reset-workspace"),
-            expected_world_revision: activeContext.worldRevision,
-            expected_plan_revision: activeContext.planRevision,
-          },
-          options,
-        ),
-      () => {
-        setCurrentSecond(0);
-        setIsPlaying(false);
-        setHasPlayedBaseline(false);
-        setViewMode("baseline");
-        setSelection(null);
-        setFocusRequest(null);
-        setBarrierOffsetMetres(0);
-        setNoteText("");
-        setNotePlacementEnabled(false);
-        setBriefingOpen(false);
-        setInspectorOpen(false);
-        setStaleToolRejection(null);
-        setActiveToolEffect(null);
-        setToolCalls([]);
-      },
-    );
-  }, [humanApi, runHumanMutation]);
+    window.location.assign(createFreshSiteRoomUrl(window.location, window.localStorage));
+  }, []);
 
   const retryLoad = useCallback(() => {
     const controller = new AbortController();
@@ -912,6 +935,11 @@ export function App() {
             {loadError ??
               "Loading exact site geometry, current revisions, the opening rehearsal, and human-locked constraints."}
           </p>
+          <div
+            id="shiftscape-provisioning-challenge"
+            className="provisioning-challenge"
+            aria-label="Workspace security check"
+          />
           {loadError ? (
             <button type="button" className="button button--primary" onClick={retryLoad}>
               Retry site room
@@ -928,30 +956,46 @@ export function App() {
   const candidateReport = context.candidateRehearsal?.report;
   const status = workspaceStatus(context);
   const previewWorld = constrainedWorldPreview(world, barrierOffsetMetres);
+  const issuedPlan = context.currentApproval ? context.plan.snapshot : baselinePlan;
+  const issuedReport = context.currentApproval
+    ? (candidateReport ?? baselineReport)
+    : baselineReport;
   const activeReport =
-    viewMode === "baseline" ? baselineReport : (candidateReport ?? baselineReport);
+    viewMode === "live"
+      ? issuedReport
+      : viewMode === "baseline"
+        ? baselineReport
+        : (candidateReport ?? baselineReport);
   const projection = projectSpatialWorkspace({
     world: previewWorld,
     baselinePlan,
     currentSecond,
-    livePlan: context.currentApproval ? context.plan.snapshot : baselinePlan,
+    livePlan: issuedPlan,
     ...(context.activeProposal ? { proposal: context.activeProposal.proposal } : {}),
     ...(baselineReport ? { baselineReport } : {}),
     ...(candidateReport ? { proposalReport: candidateReport } : {}),
+    ...(issuedReport ? { liveReport: issuedReport } : {}),
     ...(activeReport ? { activeReport } : {}),
     statusLabel: status.label,
   });
   const exactPrompt = exactSitePrompt(context);
   const baselineMetrics = baselineReport?.metrics;
   const proposalMetrics = candidateReport?.metrics;
-  const stale = Boolean(
-    context.activeProposal && (!context.proposalFresh || staleToolRejection !== null),
-  );
+  const firstCriticalEvent = baselineReport?.events
+    .filter((event) => event.severity === "critical")
+    .toSorted((left, right) => left.startSecond - right.startSecond)[0];
+  const stale =
+    context.planWorldRevision !== context.worldRevision ||
+    Boolean(context.activeProposal && (!context.proposalFresh || staleToolRejection !== null));
   const toolRunning = activeToolEffect?.phase === "started";
   const busy = pendingAction !== null || toolRunning;
   const latestWorldChange = [...context.activity]
     .reverse()
     .find((activity) => activity.type === "world_changed");
+  const latestWorldChangeLabel = latestWorldChange?.summary.replace(
+    /\s+W\d+→W\d+; P\d+ is now stale\.$/,
+    ` Live site is W${context.worldRevision}.`,
+  );
 
   const header: SiteHeaderModel = {
     siteName: displaySiteName(world.name),
@@ -1073,10 +1117,22 @@ export function App() {
       disabled: baselineReport === undefined,
       onAction: () => {
         setViewMode("baseline");
-        setCurrentSecond(0);
+        setCurrentSecond(Math.max(0, (firstCriticalEvent?.startSecond ?? 5) - 5));
+        if (firstCriticalEvent) {
+          setSelection({
+            id: firstCriticalEvent.id,
+            kind: "conflict",
+            label: firstCriticalEvent.message,
+          });
+          focusSiteTarget(firstCriticalEvent.id, context, firstCriticalEvent.focus);
+        }
         setIsPlaying(true);
         setHasPlayedBaseline(true);
-        setLiveMessage("Opening baseline rehearsal playing from the operation start.");
+        setLiveMessage(
+          firstCriticalEvent
+            ? `Opening baseline rehearsal approaching the first critical event at ${formatRehearsalTime(firstCriticalEvent.startSecond)}.`
+            : "Opening baseline rehearsal playing from the operation start.",
+        );
       },
     };
   } else {
@@ -1116,8 +1172,8 @@ export function App() {
       },
       {
         id: "agent-activity",
-        label: "Latest WebMCP effect",
-        value: activeToolEffect?.summary ?? "No tool call yet",
+        label: "Current WebMCP effect",
+        value: activeToolEffect?.summary ?? "No current tool effect",
         tone:
           activeToolEffect?.outcome === "error" || activeToolEffect?.outcome === "stale"
             ? "critical"
@@ -1134,6 +1190,7 @@ export function App() {
     proposalLabel: context.activeProposal
       ? `${stale ? "Stale " : ""}proposal P${context.activeProposal.proposal.plan.revision}`
       : "No proposal yet",
+    proposalAvailable: proposalMetrics !== undefined,
     items: baselineMetrics ? rehearsalMetricItems(baselineMetrics, proposalMetrics) : [],
   };
 
@@ -1413,7 +1470,7 @@ export function App() {
         currentWorldRevision: context.worldRevision,
         rejectionSummary: `${staleToolRejection?.summary ?? "The proposal fingerprint no longer matches the live site."} No decision was recorded.`,
         changedRealityLabel:
-          latestWorldChange?.summary ??
+          latestWorldChangeLabel ??
           `${context.lockedConstraintCount} human-locked site constraint${context.lockedConstraintCount === 1 ? "" : "s"} now define W${context.worldRevision}.`,
         replanLabel: "Copy recovery prompt",
         pending: toolRunning,
@@ -1424,9 +1481,11 @@ export function App() {
 
   const canvas = (
     <SpatialWorkspace
+      embedded
       scene={projection.scene}
       timeline={projection.timeline}
       viewMode={viewMode}
+      candidateRehearsalPresent={context.candidateRehearsal !== undefined}
       isPlaying={isPlaying}
       notePlacementEnabled={notePlacementEnabled}
       {...(selection ? { selectedObjectId: selection.id } : {})}
@@ -1476,4 +1535,84 @@ export function App() {
       onResetWorkspace={resetWorkspace}
     />
   );
+}
+
+function ProvisioningWorkspace({
+  error,
+  onRetry,
+}: {
+  readonly error: string | null;
+  readonly onRetry: () => void;
+}) {
+  return (
+    <div className="app-shell">
+      <main className={error ? "error-state" : "loading-state"}>
+        {error ? null : <span className="loading-mark" aria-hidden="true" />}
+        <p className="eyebrow">Shiftscape · Riverside Medical Center</p>
+        <h1>
+          {error ? "A secure workspace could not be created" : "Preparing the live site room"}
+        </h1>
+        <p>
+          {error ??
+            "Verifying this browser before creating a private, revision-safe workspace for the east-wing pour."}
+        </p>
+        <div
+          id="shiftscape-provisioning-challenge"
+          className="provisioning-challenge"
+          aria-label="Workspace security check"
+        />
+        {error ? (
+          <button type="button" className="button button--primary" onClick={onRetry}>
+            Retry workspace creation
+          </button>
+        ) : null}
+      </main>
+    </div>
+  );
+}
+
+export function App() {
+  const [roomSession, setRoomSession] = useState<SiteRoomSession | undefined>(() =>
+    resolveSiteRoomSession(window.location, window.localStorage),
+  );
+  const [provisioningError, setProvisioningError] = useState<string | null>(null);
+  const [provisioningAttempt, setProvisioningAttempt] = useState(0);
+  const inFlightProvisioning = useRef<Promise<SiteRoomSession> | null>(null);
+
+  useEffect(() => {
+    if (roomSession) return;
+    let active = true;
+    const controller = new AbortController();
+    inFlightProvisioning.current ??= (async () => {
+      const humanCapability = createHumanCapability();
+      const roomId = await provisionSiteRoom(humanCapability, controller.signal);
+      return persistSiteRoomSession(window.location, window.localStorage, roomId, humanCapability);
+    })();
+    void inFlightProvisioning.current.then(
+      (session) => {
+        if (!active) return;
+        setProvisioningError(null);
+        setRoomSession(session);
+      },
+      (error: unknown) => {
+        if (!active || isAbortError(error)) return;
+        inFlightProvisioning.current = null;
+        setProvisioningError(errorSummary(error));
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [provisioningAttempt, roomSession]);
+
+  const retryProvisioning = useCallback(() => {
+    inFlightProvisioning.current = null;
+    setProvisioningError(null);
+    setProvisioningAttempt((attempt) => attempt + 1);
+  }, []);
+
+  if (!roomSession) {
+    return <ProvisioningWorkspace error={provisioningError} onRetry={retryProvisioning} />;
+  }
+  return <SiteWorkspaceApp roomSession={roomSession} />;
 }

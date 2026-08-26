@@ -65,6 +65,10 @@ export interface ProposalRecord {
   readonly worldDigest: string;
   readonly parentPlanDigest: string;
   readonly proposedPlanDigest: string;
+  readonly restoration?: {
+    readonly sourceProposalId: string;
+    readonly compensatesActivityId: string;
+  };
 }
 
 export interface RehearsalArtifact {

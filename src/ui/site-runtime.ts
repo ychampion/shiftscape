@@ -22,8 +22,14 @@ import {
 import type { ProposalFreshness } from "../spatial/contracts";
 import type { SiteFullContext } from "../api/site-contracts";
 
-const roomPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
+const roomPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const roomStorageKey = "shiftscape.capability-room";
+const humanCapabilityStoragePrefix = "shiftscape.human-capability.";
+
+export interface SiteRoomSession {
+  readonly roomId: string;
+  readonly humanCapability: string;
+}
 
 export interface SiteWorkspaceContext {
   readonly siteDigest: string;
@@ -54,6 +60,23 @@ function createUuid(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
+export function createHumanCapability(): string {
+  if (typeof crypto.getRandomValues !== "function") {
+    throw new Error("Secure browser randomness is required to create a site-room capability.");
+  }
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function resolveHumanCapability(storage: Storage, roomId: string): string {
+  const key = `${humanCapabilityStoragePrefix}${roomId}`;
+  const stored = storage.getItem(key);
+  if (stored && /^[a-f0-9]{64}$/.test(stored)) return stored;
+  const capability = createHumanCapability();
+  storage.setItem(key, capability);
+  return capability;
+}
+
 export function isValidSiteRoomId(value: string | null): value is string {
   return value !== null && roomPattern.test(value);
 }
@@ -61,19 +84,52 @@ export function isValidSiteRoomId(value: string | null): value is string {
 export function resolveSiteRoom(location: Location, storage: Storage): string {
   const requested = new URLSearchParams(location.search).get("room");
   const stored = storage.getItem(roomStorageKey);
-  const roomId = isValidSiteRoomId(requested)
-    ? requested
-    : isValidSiteRoomId(stored)
-      ? stored
-      : `room-${createUuid()}`;
+  const roomId = isValidSiteRoomId(requested) ? requested : isValidSiteRoomId(stored) ? stored : "";
 
-  storage.setItem(roomStorageKey, roomId);
-  if (requested !== roomId) {
+  if (roomId) storage.setItem(roomStorageKey, roomId);
+  if (roomId && requested !== roomId) {
     const url = new URL(location.href);
     url.searchParams.set("room", roomId);
     history.replaceState(null, "", url);
   }
   return roomId;
+}
+
+export function resolveSiteRoomSession(
+  location: Location,
+  storage: Storage,
+): SiteRoomSession | undefined {
+  const roomId = resolveSiteRoom(location, storage);
+  if (!roomId) return undefined;
+  return { roomId, humanCapability: resolveHumanCapability(storage, roomId) };
+}
+
+export function persistSiteRoomSession(
+  location: Location,
+  storage: Storage,
+  roomId: string,
+  humanCapability: string,
+): SiteRoomSession {
+  if (!isValidSiteRoomId(roomId) || !/^[a-f0-9]{64}$/.test(humanCapability)) {
+    throw new TypeError("Workspace provisioning returned an invalid room session.");
+  }
+  storage.setItem(roomStorageKey, roomId);
+  storage.setItem(`${humanCapabilityStoragePrefix}${roomId}`, humanCapability);
+  const url = new URL(location.href);
+  url.searchParams.set("room", roomId);
+  history.replaceState(null, "", url);
+  return { roomId, humanCapability };
+}
+
+/**
+ * Starts over without rewriting a room's append-only history or reusing its
+ * revision namespace. The prior capability URL remains an exact audit record.
+ */
+export function createFreshSiteRoomUrl(location: Location, storage: Storage): string {
+  storage.removeItem(roomStorageKey);
+  const url = new URL(location.href);
+  url.searchParams.delete("room");
+  return url.toString();
 }
 
 export function createSiteOperationId(action: string): string {

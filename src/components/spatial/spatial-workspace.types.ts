@@ -54,12 +54,15 @@ export interface SiteZone {
     | "staging"
     | "washout"
     | "emergency-access"
+    | "existing-structure"
     | "public-sidewalk"
     | "site-boundary"
     | "welfare"
     | "restricted";
   rotation?: number;
   locked?: boolean;
+  height?: number;
+  heightMetres?: number;
 }
 
 export interface SiteRoute {
@@ -151,6 +154,7 @@ export interface SiteNote {
 
 export interface SiteUncertainty {
   id: string;
+  targetId: string;
   label: string;
   position: SiteCoordinate;
   confidence: number;
@@ -209,10 +213,14 @@ export interface SpatialWorkspaceProps {
   scene: SpatialSiteModel;
   timeline: SiteTimeline;
   viewMode: SiteViewMode;
+  /** True only when the room has persisted calculated evidence for the current candidate. */
+  candidateRehearsalPresent?: boolean | undefined;
   selectedObjectId?: string | undefined;
   focusRequest?: SiteFocusRequest | undefined;
   isPlaying?: boolean | undefined;
   className?: string | undefined;
+  /** Product shells provide their own synchronized timeline and comparison controls. */
+  embedded?: boolean | undefined;
   notePlacementEnabled?: boolean | undefined;
   onTimelineChange?: ((minute: number) => void) | undefined;
   onPlaybackToggle?: (() => void) | undefined;

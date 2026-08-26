@@ -94,6 +94,7 @@ export interface MetricComparisonItem {
 export interface MetricComparisonModel {
   readonly baselineLabel: string;
   readonly proposalLabel: string;
+  readonly proposalAvailable: boolean;
   readonly items: readonly MetricComparisonItem[];
 }
 

@@ -21,6 +21,19 @@ import type {
   SpatialSiteModel,
 } from "./spatial-workspace.types";
 
+function browserSupportsWebGl(): boolean {
+  if (typeof document === "undefined") return false;
+  try {
+    const canvas = document.createElement("canvas");
+    return Boolean(
+      canvas.getContext("webgl2", { failIfMajorPerformanceCaveat: false }) ??
+      canvas.getContext("webgl", { failIfMajorPerformanceCaveat: false }),
+    );
+  } catch {
+    return false;
+  }
+}
+
 interface SiteSceneProps {
   model: SpatialSiteModel;
   timeline: SiteTimeline;
@@ -50,6 +63,14 @@ const COLORS = {
   staging: "#b6a672",
   washout: "#668392",
 } as const;
+
+const SITE_CANVAS_CAMERA = { position: [29, 34, 37] as const, zoom: 12, near: 0.1, far: 180 };
+const SITE_CANVAS_DPR: [number, number] = [1, 1.75];
+const SITE_CANVAS_GL = {
+  antialias: true,
+  alpha: false,
+  powerPreference: "high-performance" as const,
+};
 
 function toVector3(point: SiteCoordinate, y = 0): [number, number, number] {
   return [point[0], y, point[1]];
@@ -94,6 +115,26 @@ function objectPosition(
   return route?.points[0];
 }
 
+function operationOverviewPoints(model: SpatialSiteModel): readonly SiteCoordinate[] {
+  const zonePoints = model.zones
+    .filter((zone) =>
+      ["pour", "staging", "emergency-access", "existing-structure"].includes(zone.kind),
+    )
+    .flatMap((zone) => zone.polygon);
+  const points = [
+    ...zonePoints,
+    ...model.barriers.flatMap((barrier) => barrier.path),
+    model.crane.position,
+  ];
+  return points.length >= 3 ? points : model.boundary.points;
+}
+
+function pointCloudCenter(points: readonly SiteCoordinate[]): SiteCoordinate {
+  const xs = points.map((point) => point[0]);
+  const zs = points.map((point) => point[1]);
+  return [(Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...zs) + Math.max(...zs)) / 2];
+}
+
 function CameraDirector({
   model,
   request,
@@ -104,6 +145,8 @@ function CameraDirector({
   reducedMotion: boolean;
 }) {
   const { camera, size } = useThree();
+  const operationPoints = useMemo(() => operationOverviewPoints(model), [model]);
+  const operationCenter = useMemo(() => pointCloudCenter(operationPoints), [operationPoints]);
   const appliedSignature = useRef<string | undefined>(undefined);
   const motion = useRef<{
     active: boolean;
@@ -120,24 +163,35 @@ function CameraDirector({
 
     const signature = request
       ? `request:${request.id}`
-      : `overview:${model.boundary.points.map((point) => point.join(",")).join(";")}:${size.width}:${size.height}`;
+      : `operation:${operationPoints.map((point) => point.join(",")).join(";")}:${size.width}:${size.height}`;
     if (appliedSignature.current === signature) return;
     appliedSignature.current = signature;
 
     const focus =
-      request?.lookAt ?? objectPosition(model, request?.targetId) ?? model.boundary.center;
+      request?.lookAt ??
+      objectPosition(model, request?.targetId) ??
+      (!request ? operationCenter : model.boundary.center);
     const target = new THREE.Vector3(focus[0], 0.5, focus[1]);
-    const overview =
-      !request || request.targetId === "site" || request.targetId === model.boundary.id;
+    const overview = request?.targetId === "site" || request?.targetId === model.boundary.id;
+    const operationOverview = !request;
     const fallbackPosition: readonly [number, number, number] = overview
       ? [focus[0] + 29, 34, focus[1] + 37]
-      : [focus[0] + 15, 24, focus[1] + 18];
+      : operationOverview
+        ? [focus[0] + 22, 29, focus[1] + 27]
+        : [focus[0] + 15, 24, focus[1] + 18];
     const requestedPosition = request?.cameraPosition ?? fallbackPosition;
     const toPosition = new THREE.Vector3(...requestedPosition);
-    const fittedZoom = fitOrthographicZoom(model.boundary.points, size, requestedPosition, focus);
+    const fittedZoom = fitOrthographicZoom(
+      operationOverview ? operationPoints : model.boundary.points,
+      size,
+      requestedPosition,
+      focus,
+    );
     const toZoom = overview
       ? fittedZoom
-      : Math.min(request?.zoom ?? fittedZoom * 2.15, fittedZoom * 3.2);
+      : operationOverview
+        ? fittedZoom * 1.08
+        : Math.min(request?.zoom ?? fittedZoom * 2.15, fittedZoom * 3.2);
 
     if (reducedMotion) {
       camera.position.copy(toPosition);
@@ -157,7 +211,7 @@ function CameraDirector({
       toZoom,
       target,
     };
-  }, [camera, model, reducedMotion, request, size]);
+  }, [camera, model, operationCenter, operationPoints, reducedMotion, request, size]);
 
   useFrame((_, delta) => {
     const current = motion.current;
@@ -253,6 +307,25 @@ function PourWorkface({
   selected: boolean;
 }) {
   const shape = useMemo(() => polygonShape(zone.polygon), [zone.polygon]);
+  const rebar = useMemo(() => {
+    const [width, depth] = zone.size;
+    return [
+      ...Array.from({ length: 5 }, (_, index) => {
+        const x = zone.center[0] - width / 2 + (width * (index + 1)) / 6;
+        return [
+          [x, 0.51, zone.center[1] - depth / 2],
+          [x, 0.51, zone.center[1] + depth / 2],
+        ] as const;
+      }),
+      ...Array.from({ length: 5 }, (_, index) => {
+        const z = zone.center[1] - depth / 2 + (depth * (index + 1)) / 6;
+        return [
+          [zone.center[0] - width / 2, 0.51, z],
+          [zone.center[0] + width / 2, 0.51, z],
+        ] as const;
+      }),
+    ];
+  }, [zone.center, zone.size]);
   const outline = useMemo(
     () => [
       ...zone.polygon.map((point) => toVector3(point, 0.5)),
@@ -273,7 +346,70 @@ function PourWorkface({
           roughness={0.82}
         />
       </mesh>
+      {rebar.map((points, index) => (
+        <Line
+          key={index}
+          points={points}
+          color="#596963"
+          lineWidth={0.8}
+          transparent
+          opacity={0.58}
+        />
+      ))}
       <Line points={outline} color="#777b74" lineWidth={1.5} />
+    </group>
+  );
+}
+
+function ExistingStructure({
+  zone,
+  selected,
+}: {
+  zone: SpatialSiteModel["zones"][number];
+  selected: boolean;
+}) {
+  const height = zone.height ?? 8;
+  const shape = useMemo(() => polygonShape(zone.polygon), [zone.polygon]);
+  const roofOutline = useMemo(
+    () => [
+      ...zone.polygon.map((point) => toVector3(point, height + 0.12)),
+      toVector3(zone.polygon[0] ?? zone.center, height + 0.12),
+    ],
+    [height, zone.center, zone.polygon],
+  );
+  const [width, depth] = zone.size;
+
+  return (
+    <group>
+      <mesh castShadow receiveShadow position={[0, 0.08, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+        <extrudeGeometry
+          args={[shape, { depth: height, bevelEnabled: false, curveSegments: 1, steps: 1 }]}
+        />
+        <meshStandardMaterial
+          color={selected ? "#f1d988" : "#d8dedb"}
+          emissive={selected ? "#7c6418" : "#000000"}
+          emissiveIntensity={selected ? 0.25 : 0}
+          roughness={0.74}
+        />
+      </mesh>
+      {[0.24, 0.46, 0.68].map((fraction) => (
+        <mesh
+          key={fraction}
+          position={[zone.center[0], height * fraction, zone.center[1] - depth / 2 - 0.05]}
+        >
+          <boxGeometry args={[width * 0.78, 0.28, 0.1]} />
+          <meshStandardMaterial color="#5c7d82" emissive="#274c53" emissiveIntensity={0.12} />
+        </mesh>
+      ))}
+      <mesh position={[zone.center[0], height + 0.18, zone.center[1]]}>
+        <boxGeometry args={[Math.min(3.2, width * 0.3), 0.22, 0.72]} />
+        <meshStandardMaterial color="#c94a37" />
+      </mesh>
+      <mesh position={[zone.center[0], height + 0.19, zone.center[1]]}>
+        <boxGeometry args={[0.72, 0.24, Math.min(3.2, depth * 0.3)]} />
+        <meshStandardMaterial color="#c94a37" />
+      </mesh>
+      <Line points={roofOutline} color="#697772" lineWidth={1.4} />
     </group>
   );
 }
@@ -309,6 +445,7 @@ function zoneCanvasLabel(kind: SpatialSiteModel["zones"][number]["kind"]): strin
   if (kind === "staging") return "Truck staging";
   if (kind === "washout") return "Washout";
   if (kind === "emergency-access") return "Emergency access";
+  if (kind === "existing-structure") return "Occupied hospital";
   if (kind === "public-sidewalk") return "Public sidewalk";
   if (kind === "welfare") return "Crew welfare";
   if (kind === "restricted") return "Restricted area";
@@ -319,6 +456,7 @@ function zoneLabelIsPersistent(kind: SpatialSiteModel["zones"][number]["kind"]):
   return (
     kind === "pour" ||
     kind === "staging" ||
+    kind === "existing-structure" ||
     kind === "emergency-access" ||
     kind === "public-sidewalk"
   );
@@ -332,22 +470,30 @@ function ZoneLayer({ model, selectedObjectId, onSelectObject }: SceneLayerProps)
         const color =
           zone.kind === "site-boundary"
             ? "#a99b80"
+            : zone.kind === "existing-structure"
+              ? "#d8dedb"
+              : zone.kind === "pour"
+                ? COLORS.concreteLight
+                : zone.kind === "staging"
+                  ? COLORS.staging
+                  : zone.kind === "washout"
+                    ? COLORS.washout
+                    : zone.kind === "emergency-access"
+                      ? COLORS.emergency
+                      : zone.kind === "public-sidewalk"
+                        ? COLORS.sidewalk
+                        : zone.kind === "welfare"
+                          ? COLORS.concreteLight
+                          : COLORS.conflict;
+        const outlineHeight =
+          zone.kind === "existing-structure"
+            ? (zone.height ?? 8) + 0.12
             : zone.kind === "pour"
-              ? COLORS.concreteLight
-              : zone.kind === "staging"
-                ? COLORS.staging
-                : zone.kind === "washout"
-                  ? COLORS.washout
-                  : zone.kind === "emergency-access"
-                    ? COLORS.emergency
-                    : zone.kind === "public-sidewalk"
-                      ? COLORS.sidewalk
-                      : zone.kind === "welfare"
-                        ? COLORS.concreteLight
-                        : COLORS.conflict;
+              ? 0.52
+              : 0.16;
         const outline = [
-          ...zone.polygon.map((point) => toVector3(point, zone.kind === "pour" ? 0.52 : 0.16)),
-          toVector3(zone.polygon[0] ?? zone.center, zone.kind === "pour" ? 0.52 : 0.16),
+          ...zone.polygon.map((point) => toVector3(point, outlineHeight)),
+          toVector3(zone.polygon[0] ?? zone.center, outlineHeight),
         ];
         return (
           <group
@@ -358,6 +504,8 @@ function ZoneLayer({ model, selectedObjectId, onSelectObject }: SceneLayerProps)
           >
             {zone.kind === "pour" ? (
               <PourWorkface zone={zone} selected={selected} />
+            ) : zone.kind === "existing-structure" ? (
+              <ExistingStructure zone={zone} selected={selected} />
             ) : (
               <PolygonSurface
                 points={zone.polygon}
@@ -371,7 +519,11 @@ function ZoneLayer({ model, selectedObjectId, onSelectObject }: SceneLayerProps)
               points={outline}
               color={selected ? "#fff4a5" : color}
               lineWidth={selected ? 3 : 1.5}
-              dashed={zone.kind !== "pour" && zone.kind !== "site-boundary"}
+              dashed={
+                zone.kind !== "pour" &&
+                zone.kind !== "site-boundary" &&
+                zone.kind !== "existing-structure"
+              }
               dashSize={0.45}
               gapSize={0.28}
             />
@@ -379,7 +531,14 @@ function ZoneLayer({ model, selectedObjectId, onSelectObject }: SceneLayerProps)
             (!selected && !zone.locked && !zoneLabelIsPersistent(zone.kind)) ? null : (
               <Html
                 center
-                position={toVector3(zone.center, zone.kind === "pour" ? 1.25 : 0.6)}
+                position={toVector3(
+                  zone.center,
+                  zone.kind === "existing-structure"
+                    ? (zone.height ?? 8) + 1
+                    : zone.kind === "pour"
+                      ? 1.25
+                      : 0.6,
+                )}
                 zIndexRange={[3, 1]}
               >
                 <div
@@ -703,6 +862,13 @@ function CraneLayer({ model, selectedObjectId, onSelectObject }: SceneLayerProps
   const crane = model.crane;
   const selected = selectedObjectId === crane.id;
   const markerHeight = Math.max(3.8, Math.min(6.5, crane.exclusionRadius * 0.82));
+  const pourCenter = model.zones.find((zone) => zone.kind === "pour")?.center ?? crane.position;
+  const jibDelta: SiteCoordinate = [
+    pourCenter[0] - crane.position[0],
+    pourCenter[1] - crane.position[1],
+  ];
+  const jibLength = Math.max(4, Math.hypot(...jibDelta));
+  const jibHeading = Math.atan2(jibDelta[0], jibDelta[1]);
   const circle = useMemo(
     () =>
       Array.from({ length: 65 }, (_, index) => {
@@ -755,6 +921,25 @@ function CraneLayer({ model, selectedObjectId, onSelectObject }: SceneLayerProps
             <meshStandardMaterial color="#b98825" />
           </mesh>
         ))}
+        <group rotation={[0, jibHeading, 0]}>
+          <mesh castShadow position={[0, markerHeight - 0.25, jibLength / 2]}>
+            <boxGeometry args={[0.24, 0.24, jibLength]} />
+            <meshStandardMaterial color="#d7a933" />
+          </mesh>
+          <mesh castShadow position={[0, markerHeight - 0.25, -1.7]}>
+            <boxGeometry args={[0.32, 0.3, 3.4]} />
+            <meshStandardMaterial color="#b98825" />
+          </mesh>
+        </group>
+        <Line
+          points={[
+            [0, markerHeight - 0.25, 0],
+            [jibDelta[0], markerHeight - 0.25, jibDelta[1]],
+            [jibDelta[0], 0.8, jibDelta[1]],
+          ]}
+          color="#b98825"
+          lineWidth={1.2}
+        />
         <Html center position={[0, markerHeight + 1.05, 0]} zIndexRange={[3, 1]}>
           <div
             className={selected ? "site-scene-label" : "site-scene-marker site-scene-marker--pill"}
@@ -801,8 +986,21 @@ function MixerTruck({ color, selected }: { color: string; selected: boolean }) {
 }
 
 function VehicleLayer({ model, timeline, selectedObjectId, onSelectObject }: SceneLayerProps) {
+  const pump = model.vehicles.find((vehicle) => vehicle.kind === "pump-truck");
+  const pour = model.zones.find((zone) => zone.kind === "pour");
   return (
     <group>
+      {pump?.position && pour ? (
+        <Line
+          points={[
+            toVector3(pump.position, 1.65),
+            [(pump.position[0] + pour.center[0]) / 2, 3.3, (pump.position[1] + pour.center[1]) / 2],
+            toVector3(pour.center, 0.72),
+          ]}
+          color="#31a9c0"
+          lineWidth={3}
+        />
+      ) : null}
       {model.vehicles.map((vehicle) => {
         if (
           vehicle.state === "approaching" &&
@@ -946,6 +1144,7 @@ function ConflictMarker({
   const ref = useRef<THREE.Mesh>(null);
   const active = cluster.activeCount > 0;
   const resolved = cluster.resolved;
+  const muted = !active && !selected && !expanded;
   const conflict = cluster.primary;
 
   useFrame(({ clock }) => {
@@ -967,17 +1166,19 @@ function ConflictMarker({
         <meshBasicMaterial
           color={color}
           transparent
-          opacity={resolved ? 0.22 : active ? 0.45 : 0.18}
+          opacity={resolved ? 0.16 : active ? 0.45 : muted ? 0.07 : 0.18}
           side={THREE.DoubleSide}
           depthWrite={false}
         />
       </mesh>
-      <mesh position={[0, 0.38, 0]}>
+      <mesh position={[0, muted ? 0.18 : 0.38, 0]} scale={muted ? 0.55 : 1}>
         <cylinderGeometry args={[0.35, 0.62, 0.75, 8]} />
         <meshStandardMaterial
           color={color}
           emissive={color}
-          emissiveIntensity={active ? 0.8 : 0.3}
+          emissiveIntensity={active ? 0.8 : muted ? 0.08 : 0.3}
+          transparent={muted}
+          opacity={muted ? 0.42 : 1}
         />
       </mesh>
       {expanded || selected ? (
@@ -1001,7 +1202,7 @@ function ConflictMarker({
             )}
           </div>
         </Html>
-      ) : (
+      ) : active ? (
         <Html center position={[0, 1.05, 0]} zIndexRange={[3, 1]}>
           <div
             className={`site-conflict-count${resolved ? " is-resolved" : ""}`}
@@ -1010,7 +1211,7 @@ function ConflictMarker({
             {cluster.conflicts.length}
           </div>
         </Html>
-      )}
+      ) : null}
     </group>
   );
 }
@@ -1253,14 +1454,25 @@ function SceneContents(props: SiteSceneProps) {
 }
 
 export function SiteScene(props: SiteSceneProps) {
+  const supportsWebGl = useMemo(() => browserSupportsWebGl(), []);
+
+  if (!supportsWebGl) {
+    return (
+      <div className="site-workspace__webgl-fallback" role="status">
+        <strong>Spatial view unavailable in this browser.</strong>
+        <span>WebGL is required. The structured live site index remains available below.</span>
+      </div>
+    );
+  }
+
   return (
     <Canvas
       className="site-workspace__canvas"
       orthographic
-      shadows
-      dpr={[1, 1.75]}
-      camera={{ position: [29, 34, 37], zoom: 12, near: 0.1, far: 180 }}
-      gl={{ antialias: true, alpha: false, powerPreference: "high-performance" }}
+      shadows="basic"
+      dpr={SITE_CANVAS_DPR}
+      camera={SITE_CANVAS_CAMERA}
+      gl={SITE_CANVAS_GL}
       fallback={
         <div className="site-workspace__webgl-fallback" role="status">
           The spatial view needs WebGL. The complete site object list remains available below.

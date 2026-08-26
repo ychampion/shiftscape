@@ -4,5 +4,12 @@
     "composite": false,
     "types": ["../../worker-configuration.d.ts", "@cloudflare/vitest-plugin/types"]
   },
-  "include": ["./**/*.ts", "../../worker", "../../src/domain", "../../src/demo"]
+  "include": [
+    "./**/*.ts",
+    "../../worker",
+    "../../src/room",
+    "../../src/site",
+    "../../src/spatial",
+    "../../src/webmcp/site-contracts.ts"
+  ]
 }

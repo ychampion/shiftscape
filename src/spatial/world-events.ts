@@ -21,16 +21,38 @@ function assertChangeReferences(world: SiteWorld, change: WorldChange): void {
       if (!world.gates.some((gate) => gate.id === change.gateId)) {
         throw new Error(`Unknown gate ${change.gateId}.`);
       }
+      if (
+        world.lockedConstraints.some(
+          (constraint) => constraint.kind === "gate_state" && constraint.gateId === change.gateId,
+        )
+      ) {
+        throw new Error(`Gate ${change.gateId} already has an active locked constraint.`);
+      }
       break;
     case "lock_zone_access":
       if (!world.zones.some((zone) => zone.id === change.zoneId)) {
         throw new Error(`Unknown zone ${change.zoneId}.`);
+      }
+      if (
+        world.lockedConstraints.some(
+          (constraint) => constraint.kind === "zone_access" && constraint.zoneId === change.zoneId,
+        )
+      ) {
+        throw new Error(`Zone ${change.zoneId} already has an active locked constraint.`);
       }
       break;
     case "move_barrier": {
       const barrier = world.barriers.find((candidate) => candidate.id === change.barrierId);
       if (barrier === undefined) throw new Error(`Unknown barrier ${change.barrierId}.`);
       if (!barrier.movable) throw new Error(`Barrier ${change.barrierId} is not movable.`);
+      if (
+        world.lockedConstraints.some(
+          (constraint) =>
+            constraint.kind === "barrier_position" && constraint.barrierId === change.barrierId,
+        )
+      ) {
+        throw new Error(`Barrier ${change.barrierId} already has an active locked constraint.`);
+      }
       assertPolyline(change.path);
       break;
     }
@@ -41,6 +63,19 @@ function assertChangeReferences(world: SiteWorld, change: WorldChange): void {
       assertPointMm(change.position, `${change.noteId}.position`);
       assertPolygon(change.area);
       break;
+  }
+}
+
+function lockedTargetKey(change: WorldChange): string | undefined {
+  switch (change.kind) {
+    case "set_gate_state":
+      return `gate:${change.gateId}`;
+    case "lock_zone_access":
+      return `zone:${change.zoneId}`;
+    case "move_barrier":
+      return `barrier:${change.barrierId}`;
+    case "add_no_truck_note":
+      return undefined;
   }
 }
 
@@ -106,6 +141,13 @@ export function applyWorldEvent(
   if (event.changes.length === 0) throw new Error(`World event ${event.id} has no changes.`);
   if (new Set(event.changes.map((change) => change.constraintId)).size !== event.changes.length) {
     throw new Error(`World event ${event.id} contains duplicate constraint identities.`);
+  }
+  const lockedTargets = event.changes.flatMap((change) => {
+    const target = lockedTargetKey(change);
+    return target === undefined ? [] : [target];
+  });
+  if (new Set(lockedTargets).size !== lockedTargets.length) {
+    throw new Error(`World event ${event.id} contains multiple locks for the same site target.`);
   }
   event.changes.forEach((change) => assertChangeReferences(world, change));
 

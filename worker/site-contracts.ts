@@ -11,7 +11,7 @@ export const SITE_ROOM_HTTP_ROUTES = {
   human_locked_world_event: { method: "POST", path: "human/world-events" },
   human_approve_plan: { method: "POST", path: "human/approvals" },
   human_exact_undo: { method: "POST", path: "human/undo" },
-  human_reset: { method: "POST", path: "human/reset" },
+  human_claim: { method: "POST", path: "human/claim" },
 } as const;
 
 export type SiteRoomRouteName = keyof typeof SITE_ROOM_HTTP_ROUTES;
@@ -21,4 +21,5 @@ export interface SiteRoomInvocation {
   readonly roomId: string;
   readonly route: SiteRoomRouteName;
   readonly body: unknown;
+  readonly humanCapability?: string;
 }

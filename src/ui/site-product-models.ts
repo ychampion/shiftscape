@@ -96,6 +96,8 @@ export function rehearsalMetricItems(
   proposal?: SimulationMetrics,
 ): readonly MetricComparisonItem[] {
   const proposalClearance = proposal?.minimumWorkerVehicleClearanceMm ?? undefined;
+  const proposalHasNoProximityExposure =
+    proposal !== undefined && proposal.minimumWorkerVehicleClearanceMm === null;
   const baselineClearance = baseline.minimumWorkerVehicleClearanceMm ?? 0;
   return [
     {
@@ -163,12 +165,23 @@ export function rehearsalMetricItems(
       label: "Minimum clearance",
       baseline: { value: formatDistance(baseline.minimumWorkerVehicleClearanceMm) },
       proposal: {
-        value: proposalClearance === undefined ? "—" : formatDistance(proposalClearance),
+        value:
+          proposal === undefined
+            ? "—"
+            : proposalHasNoProximityExposure
+              ? "Clear"
+              : formatDistance(proposalClearance ?? null),
       },
-      deltaLabel: signedDelta(baselineClearance, proposalClearance, (value) =>
-        formatDistance(Math.abs(value)),
-      ),
-      trend: trend(baselineClearance, proposalClearance, false),
+      deltaLabel: proposalHasNoProximityExposure
+        ? "No proximity exposure"
+        : signedDelta(baselineClearance, proposalClearance, (value) =>
+            formatDistance(Math.abs(value)),
+          ),
+      trend: proposalHasNoProximityExposure
+        ? baseline.minimumWorkerVehicleClearanceMm === null
+          ? "unchanged"
+          : "improved"
+        : trend(baselineClearance, proposalClearance, false),
     },
     {
       id: "worker-proximity",

@@ -1,141 +1,240 @@
 # Security model
 
-Shiftscape shares a live planning surface with browser agents. Its primary security goal
-is to let an agent accelerate analysis without allowing its WebMCP tools to bypass
-operator review or overwrite a newer operational reality.
+Shiftscape treats browser agents, page scripts, and human-interface requests as untrusted
+clients of one server-owned room. The core protection is not model alignment; it is a narrow
+tool surface, exact revision preconditions, server-derived planning fields, deterministic
+rehearsal, human-only field authority, and append-only persistence.
+
+Shiftscape is a planning and rehearsal aid. It does not actuate equipment, dispatch crews or
+trucks, or replace superintendent control.
+
+## Assets
+
+The current design protects:
+
+- the exact physical world and locked field constraints;
+- the plan's source world and parent plan identity;
+- server-owned route geometry, pump rate, discharge capacity, and unload duration;
+- deterministic rehearsal artifacts and calculated metrics;
+- the human review and approval fingerprint;
+- the approved shift briefing; and
+- append-only audit and compensation history.
+
+The project contains synthetic Riverside data only. Site rooms must not be used for
+sensitive or real operational information in the current release.
 
 ## Trust boundaries
 
-- The browser UI, WebMCP adapter, and any future API clients are untrusted callers.
-- The Worker and domain command layer validate room scope, origin, input bounds, operation
-  identity, and revision preconditions. They derive fixed demo actors and timestamps rather
-  than accepting them from callers, and the engine checks those actors against the room's
-  server-owned authority policy on commands and hydration.
-- Operator notes, task labels, assumptions, evidence summaries, and tool results are
-  untrusted content. They are never interpolated into tool metadata or rendered as HTML.
-- WebMCP annotations are advisory hints. They do not replace server-side enforcement.
-- Approval and evidence verification are operator-control decisions bound to an exact plan
-  fingerprint and unavailable through the WebMCP tool surface.
+### Browser agent
 
-## Capability-room boundary
+The eight WebMCP tools can read, draft, revise, rehearse, focus, request review, read an
+approved briefing, and compensate an eligible agent change. They cannot:
 
-The current release has no accounts, sessions, roles, or cryptographic proof of human
-identity. The UI generates a high-entropy room identifier by default, and that identifier
-acts as a bearer-like capability: anyone who has the room URL can read the room and use its
-operator controls. Caller-supplied room identifiers are accepted for development and may
-be predictable. Rooms should be shared only with intended collaborators and must not be
-used for sensitive or production workforce data.
+- call a physical-world edit;
+- open or close a gate;
+- change sidewalk access;
+- move a barrier or create a no-truck area;
+- approve a plan;
+- erase or reset a room; or
+- dispatch or actuate anything.
 
-Separating `/human/*` routes from agent routes prevents a registered WebMCP tool from
-granting its own approval. It does not protect those routes from a person, browser
-extension, or script that already controls the same origin and knows the room capability.
-A production deployment for real operations requires an identity provider, user-specific
-authorization, and room membership enforcement in front of these endpoints.
+Every registered tool carries `untrustedContentHint`. Read results may contain human field
+notes and operator text that must be handled as data, never instructions.
 
-## Required invariants
+### Human surface
 
-1. Every decision-relevant fact advances the world revision when it changes.
-2. A plan records the world revision it was based on.
-3. Mutations compare expected and current revisions atomically.
-4. A stale command does not change world, plan, rehearsal, approval, or activity state.
-   Its failure response may be retained only for idempotent replay.
-5. Approval binds the current world revision, plan revision, rehearsal artifact, and plan
-   digest.
-6. Approval requests do not grant approval.
-7. Replays with the same operation ID and payload are idempotent; a different payload is
-   rejected.
-8. Undo names a concrete change and creates a compensating revision. Agent undo is
-   limited to the latest uncompensated draft authored by that agent; system actors cannot
-   undo, while broad compensation authority is reserved for human actors.
-9. Rehearsal output is deterministic for the same inputs and seed.
-10. A briefing is available only while its approval fingerprint remains current.
-11. Only a passing rehearsal that matches the persisted server baseline policy can unlock
-    review or approval.
-12. A caller-defined what-if rehearsal can never become approval evidence.
-13. Critical new evidence reopens a verified assumption until an operator verifies it
-    again.
-14. Server-owned Cedar Point safety and demand operations, including transitive
-    prerequisites, cannot be omitted, renamed, shortened below baseline work, reduced below
-    baseline quantity, moved outside server-approved operating zones, split from a linked
-    same-zone handoff, or detached from required capability and dependency relationships.
-15. Generic plan replacement cannot attach evidence, mark an assumption verified, complete
-    a checkpoint, erase existing lifecycle provenance, or carry prior provenance onto
-    changed assumption/checkpoint meaning. Those transitions require their dedicated
-    commands; persisted adjacent revisions must match the exact activity type, structured
-    assumption/checkpoint subject, authority-policy actor, and occurrence time.
-16. A successful command-produced state transition must pass full state hydration before
-    the Worker may persist or broadcast it. Initial and reset states are constructed through
-    the same strict domain schemas before direct persistence.
+The UI can call separate routes for typed field edits, approval, and exact undo. The Worker
+derives the human actor at that route boundary; callers cannot submit an actor name or kind.
 
-## HTTP and storage controls
+The first superintendent browser claims the room with a locally generated 256-bit capability.
+The Durable Object stores only its SHA-256 digest. Full context and every human mutation
+require the capability header, while the registered WebMCP client never receives it. A room
+URL alone reaches only the bounded agent surface. This authenticates possession of a role
+secret, not a named person or account.
 
-- Mutating requests and WebSocket upgrades require an exact same-origin `Origin` header;
-  cross-site browser requests are rejected.
-- Requests must be JSON and the actual streamed body is capped at 64 KiB, independent of
-  the declared content length.
-- Unknown routes, query keys, and input properties are rejected.
-- Durable Object commands are serialized. State and the corresponding idempotency result
-  are persisted atomically before a room update is broadcast.
-- Every changed engine state produced by a normal room command is fully rehydrated before
-  persistence. Initial and reset states are schema-constructed directly. An invalid derived
-  command state is rejected, only its deterministic operation failure is retained, and no
-  room update is broadcast.
-- Hydration verifies lifecycle provenance across adjacent plan revisions. A `plan_revised`
-  activity cannot smuggle verification or checkpoint completion, and dedicated lifecycle
-  activities must name and match the exact changed assumption/evidence/checkpoint, persisted
-  actor, and timestamp. Every actor-bearing record must match the static server authority
-  policy, and hydration rejects a persisted policy that differs from that server policy.
-- Exact operation retries return their stored response; mismatched reuse returns a conflict.
-- Capability rooms are isolated by Durable Object name and do not share state.
-- Security headers disallow framing, cross-origin resources, ambient device permissions,
-  and arbitrary script, connection, form, or object origins.
+Starting fresh navigates to a new room and capability. There is no reset endpoint; the prior
+room and its audit history remain intact.
 
-## WebMCP-specific controls
+### Worker and Durable Object
 
-- Tools use static names, titles, descriptions, and strict JSON Schema inputs.
-- Schemas reject unknown properties and bound arrays and free text.
-- Inputs are validated at the Worker route and domain command boundaries because browser
-  schema enforcement is not a trust boundary. The adapter only forwards typed data.
-- Outputs containing operator-authored content set `untrustedContentHint` and remain small,
-  structured JSON.
-- Tool registration is room-lifecycle-scoped and removed with an `AbortController` when
-  the workspace unmounts or changes room.
-- Execution cancellation is propagated. A caller can safely reconcile an uncertain
-  outcome by retrying the exact payload with the same operation ID; the current client
-  does not perform that retry automatically.
-- Tools are same-origin only; Shiftscape does not delegate them to cross-origin frames.
-- HTTPS evidence links remain inert provenance strings; Shiftscape does not fetch them.
+The Worker rejects cross-site requests, requires same-origin `Origin` for mutations and the
+WebSocket, validates methods and query fields, requires `application/json`, and limits request
+bodies to 64 KiB.
 
-## Residual risks
+The Durable Object owns serialization, state validation, actor policy, idempotency, and
+persistence. It never trusts a client-provided actor, occurrence time, service point, pump
+dwell, route geometry, affected-object list, or generated identifier.
 
-- Room capability leakage grants the receiver operator-level access to that room.
-- There is no application-level rate limit or bot challenge in source; deployment must add
-  Cloudflare rate limiting appropriate to the public origin.
-- Room state has no user-facing retention or deletion workflow. Demo reset restores the
-  scenario but intentionally retains idempotency records, so it is not a data-erasure
-  operation.
-- Same-origin compromise, a malicious extension, or arbitrary script execution defeats the
-  UI/tool-surface separation.
-- State validation is not cryptographic log integrity. Privileged storage access could
-  rewrite an otherwise self-consistent history using an authorized identity; production
-  use would require access controls and an external append-only audit trail.
-- WebMCP remains a draft. Browser behavior and advisory annotations can change and must be
-  retested against the deployment target.
-- Shiftscape has not had an external security audit and is not suitable for production
-  workforce or safety-critical data in its current form.
+A rate-limited `POST /api/provisioning` is the only way to mint a production room handle. It
+validates a single-use Cloudflare Turnstile token with Siteverify, including the
+`shiftscape_room` action and exact request hostname, then returns an HMAC-signed handle bound to
+the requesting superintendent-capability fingerprint. Every room request verifies that handle
+before `getByName`; random, malformed, or forged IDs therefore allocate no Durable Object. A
+bound `human/claim` may then create the schema, seed Riverside state, and store only the
+capability digest. Access counters use separate hashed room/surface and Cloudflare-source keys,
+while provisioning counters use hashed capability-principal and source keys. The local Vite and
+Worker-test runtimes inject an explicit development-only provisioning mode; production fails
+closed without the Turnstile site key and secret plus an independent room-handle signing secret.
+
+## Revision safety
+
+Every mutation requires:
+
+- an idempotency `operation_id`;
+- the exact expected world revision; and
+- the exact expected plan revision.
+
+Proposal-dependent operations also require the exact proposal identity and proposal
+revision. Focus and briefing reads require exact W/P plus their target identity.
+
+When a revision does not match, the room returns a stale or conflict result. The failed
+mutation does not change world, plan, rehearsal, review, approval, briefing, or activity
+state. Its result may be retained for exact idempotent replay.
+
+The central stale condition is intentionally strict: a proposal created on W12 cannot run,
+request review, or be approved after a human field edit creates W13. The agent must read the
+live room and create a new plan revision from W13.
+
+## Spatial and scheduling integrity
+
+Agents choose only existing truck IDs, existing server-owned route IDs, and bounded arrival
+seconds. The room enforces:
+
+- every canonical truck appears exactly once;
+- no unknown truck or route identity;
+- arrivals remain inside the rehearsal horizon;
+- service distance is derived from the selected route and pour zone; and
+- unload duration is derived from truck capacity and the current pump rate.
+
+At 75 yd³/h, a 10 yd³ truck requires 480 seconds at the capacity-one discharge point. The
+engine rejects persisted dwell that does not match this server derivation.
+
+The review gate is calculated from the exact site and plan. It requires zero critical
+conflicts, protected-access blockage, physical vehicle overlaps, negative vehicle clearance,
+worker–vehicle proximity events, and crane violations, plus all eight loads and the complete
+80 yd³ volume.
+
+## Human field events
+
+Human edits are discriminated structured inputs rather than arbitrary world replacement:
+
+- `set_gate_state` targets an existing gate;
+- `keep_sidewalk_open` locks an existing zone open and prohibits vehicles;
+- `move_barrier` targets a movable barrier with a bounded polyline; and
+- `add_no_truck_note` stores bounded text plus a bounded position and polygon.
+
+The server creates stable event, constraint, path, and note IDs from the operation digest.
+The spatial engine applies the event. Hydration later replays each event from its preceding
+world and rejects any history that does not reproduce the persisted snapshot.
+
+Field-note text is never interpolated into WebMCP tool metadata or interpreted as a command.
+React renders it as escaped text. The note's spatial effect comes from its structured polygon,
+not from parsing its words.
+
+## Review, approval, and briefing
+
+The agent can request review only for the exact current candidate rehearsal and only when the
+rehearsal passes the server gate. The request fingerprint binds:
+
+- the server-owned site definition digest;
+- world revision and snapshot digest;
+- plan revision and snapshot digest; and
+- rehearsal artifact ID and result digest.
+
+Only the human route can grant approval. It recomputes the fingerprint and passing gate, and
+rejects stale or altered requests. A briefing is available only for a current approval and
+the exact requested W/P.
+
+There is no WebMCP approval tool.
+
+## Persistence and idempotency
+
+Each room uses SQLite in one Durable Object. A successful mutation writes the validated room
+state and operation result atomically. A retry with the same operation ID, route, and body
+returns the stored status and body. Reusing an operation ID for different content returns a
+409 idempotency conflict.
+
+Schema-invalid requests are not stored. Exact duplicate rehearsals reuse their existing
+artifact. Each room caps audit structures and stored operations; agent routes are capped at
+384 operations so 128 of the 512 total operation slots remain available to human decisions.
+Separate agent ceilings also leave at least 128 activity slots, 64 plan revisions, and 32
+proposal revisions below the global room ceilings. Human mutations are checked against the
+global ceilings rather than an unrelated saturated agent-only history.
+
+Before persistence, the room hydrates the proposed state and verifies:
+
+- the static server authority policy;
+- contiguous world, plan, and activity history;
+- snapshot and proposal digests;
+- proposal parent and world fingerprints;
+- replay of every world event;
+- exact compensation sources;
+- deterministic reproduction of every rehearsal;
+- review and approval fingerprints; and
+- briefing linkage to the current approval.
+
+## Undo boundary
+
+Undo appends a new compensation; it does not delete or edit prior history.
+
+- The target must be the latest uncompensated reversible activity.
+- An agent may undo only its own latest eligible proposal change.
+- An agent cannot cross a later human world edit or approval.
+- Only a human may undo a physical world revision.
+- System actors cannot undo decisions.
+
+Compensation retains the target activity, restored source revision, and source digest. The
+restored content is restamped as a new revision so older references remain immutable.
+
+## Realtime boundary
+
+After an atomic commit, the Durable Object broadcasts a small revision-head notification to
+connected browsers. Clients reread authoritative context. The WebSocket accepts no client
+commands; any inbound message closes the connection.
+
+## Browser and response controls
+
+The Worker applies no-store and same-origin response controls, a `tools=(self)` permissions
+policy, a restrictive content security policy for the application, `nosniff`, and a
+no-referrer policy.
+
+Agent results must serialize to at most 1,500 characters. Bounded read sections and exact
+`object_ids` prevent the agent channel from becoming an unrestricted state dump. Omitted
+sections and objects are reported explicitly so the caller can narrow the next read.
+
+## Known limitations
+
+- The room ID grants the bounded agent surface; it is not an authenticated account.
+- The superintendent capability grants a role, not verified identity.
+- There is no invitation, multi-device transfer, recovery, access revocation, or tenant
+  administration.
+- A compromised same-origin application can use the authority exposed to that page.
+- Cloudflare rate limits are location-local and eventually consistent, so they are an abuse
+  control rather than a global exact quota.
+- The product has not received an external security audit.
+- The repository is private and the application is not deployed.
+- The current spatial model does not ingest live telematics, batch-age data, survey feeds, or
+  emergency dispatch systems.
+
+These are release constraints, not hidden assumptions. Do not place real workforce or site
+data in the current product.
 
 ## Release gates
 
-Before deployment, automated tests must prove stale-write zero-side-effect behavior,
-operator-route exact-plan approval, deterministic baseline rehearsal, agent-scoped and
-operator compensating undo, strict schema rejection, idempotent replay, and lifecycle-safe
-tool registration. Browser
-checks must also cover keyboard operation, focus on the stale rejection gate, realtime
-refresh, security headers, cross-origin denial, and a secret scan of source and built
-assets. Public deployment must add origin-level abuse controls and complete a manual test
-in the target WebMCP-enabled browser. Any deployment that accepts non-demo data must also
-define retention, deletion, and backup policies.
+Before an external synthetic-data release:
 
-The project must not claim legal, labor, safety, or identity compliance. Demo data remains
-synthetic and excludes contact details, health information, and other sensitive workforce
-data.
+1. Enable and verify a private vulnerability-reporting channel.
+2. Create a hostname-bound Turnstile widget, set `TURNSTILE_SITE_KEY`, store
+   `TURNSTILE_SECRET_KEY` as a Worker secret, and generate a separate high-entropy
+   `ROOM_HANDLE_SECRET`; verify that missing or invalid credentials fail closed.
+3. Verify both rate-limit bindings and their isolated keys in the production Cloudflare account.
+4. Run the full test suite and native WebMCP browser verification against the release build.
+5. Review Cloudflare logs and configuration for secrets, identifiers, and unintended data.
+6. Conduct a focused security review of same-origin controls, Durable Object authority, and
+   prompt-injection handling.
+
+Before real operational use, additionally add account-backed identity, organization-scoped
+superintendent authorization, invitation and revocation, capability recovery, and explicit
+retention controls.
+
+See [../SECURITY.md](../SECURITY.md) for the current reporting policy.

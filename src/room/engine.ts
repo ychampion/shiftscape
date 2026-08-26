@@ -583,6 +583,41 @@ export class SiteRoomEngine {
               "Plan compensation is not an exact canonical restore.",
             ),
           );
+        const restoredProposal =
+          record.proposalId === undefined
+            ? undefined
+            : state.proposalHistory.find(
+                (candidate) => candidate.proposal.id === record.proposalId,
+              );
+        const previous = state.planHistory[index - 1];
+        if (source?.proposalId === undefined && record.proposalId !== undefined) {
+          issues.push(
+            issue(
+              ["planHistory", index, "proposalId"],
+              "Baseline compensation cannot invent proposal lineage.",
+            ),
+          );
+        } else if (source?.proposalId !== undefined) {
+          const restoration = restoredProposal?.restoration;
+          if (
+            restoredProposal === undefined ||
+            previous === undefined ||
+            restoration?.sourceProposalId !== source.proposalId ||
+            restoration.compensatesActivityId !== record.compensation?.compensatesActivityId ||
+            restoredProposal.proposal.baseWorldRevision !== record.worldRevision ||
+            restoredProposal.proposal.basePlanRevision !== previous.revision ||
+            restoredProposal.parentPlanDigest !== previous.snapshotDigest ||
+            restoredProposal.proposedPlanDigest !== record.snapshotDigest ||
+            canonicalJson(restoredProposal.proposal.plan) !== canonicalJson(record.snapshot)
+          ) {
+            issues.push(
+              issue(
+                ["planHistory", index, "proposalId"],
+                "Proposal compensation lineage is missing, mismatched, or untraceable.",
+              ),
+            );
+          }
+        }
       }
     }
     const proposalIds = new Set<string>();
@@ -957,12 +992,16 @@ export class SiteRoomEngine {
     if (!actor.ok) return actor;
     if (actor.value.kind !== "agent")
       return failure({ code: "agent_proposal_required", actorKind: actor.value.kind });
-    if (mustRevise && this.#proposalHistory.length === 0)
-      return failure({ code: "invalid_operation", message: "No proposal exists to revise." });
-    if (!mustRevise && this.#proposalHistory.length > 0)
+    const activeProposal = this.currentProposalRecord();
+    if (mustRevise && activeProposal === undefined)
       return failure({
         code: "invalid_operation",
-        message: "Use reviseProposal after the first proposal.",
+        message: "No active proposal exists to revise.",
+      });
+    if (!mustRevise && activeProposal !== undefined)
+      return failure({
+        code: "invalid_operation",
+        message: "Use reviseProposal while a proposal is active.",
       });
     if (this.#proposalHistory.some((record) => record.proposal.id === command.proposalId))
       return failure({
@@ -1077,6 +1116,15 @@ export class SiteRoomEngine {
       }
       proposalId = this.currentProposalRecord()?.proposal.id;
     }
+    const existing = [...this.#rehearsalHistory]
+      .reverse()
+      .find(
+        (artifact) =>
+          artifact.worldRevision === this.world.revision &&
+          artifact.planRevision === plan.revision &&
+          artifact.proposalId === proposalId,
+      );
+    if (existing !== undefined) return success(existing);
     let report: SimulationReport;
     try {
       report = runSimulation(worldForPlan(this.world.snapshot, plan.revision), plan.snapshot);
@@ -1468,16 +1516,60 @@ export class SiteRoomEngine {
         command.expectedPlanRevision,
       );
       if (afterAwait !== undefined) return failure(afterAwait);
+      const sourceWorld = this.#worldHistory.find(
+        (record) => record.revision === source.worldRevision,
+      );
+      const sourceProposal =
+        source.proposalId === undefined
+          ? undefined
+          : this.#proposalHistory.find((record) => record.proposal.id === source.proposalId);
+      const restoredProposalId =
+        sourceProposal === undefined ? undefined : `proposal-compensation-${sequence}`;
+      if (sourceProposal !== undefined) {
+        if (sourceWorld === undefined) {
+          return failure({
+            code: "not_found",
+            resource: "world_revision",
+            id: String(source.worldRevision),
+          });
+        }
+        this.#proposalHistory.push(
+          deepFreeze({
+            proposal: {
+              ...sourceProposal.proposal,
+              id: restoredProposalId as string,
+              title: `Restored · ${sourceProposal.proposal.title}`,
+              createdAt: command.occurredAt,
+              baseWorldRevision: source.worldRevision,
+              basePlanRevision: this.plan.revision,
+              plan: snapshot,
+              rationale: [
+                ...sourceProposal.proposal.rationale,
+                `Restored exactly from P${source.revision} by compensating ${target.id}.`,
+              ],
+            },
+            createdBy: sourceProposal.createdBy,
+            worldDigest: sourceWorld.snapshotDigest,
+            parentPlanDigest: this.plan.snapshotDigest,
+            proposedPlanDigest: digest,
+            restoration: {
+              sourceProposalId: sourceProposal.proposal.id,
+              compensatesActivityId: target.id,
+            },
+          }),
+        );
+      }
       this.#planHistory.push(
         deepFreeze({
           revision: nextRevision,
-          worldRevision: this.world.revision,
+          worldRevision: source.worldRevision,
           snapshot,
           snapshotDigest: digest,
           createdAt: command.occurredAt,
           createdBy: actor.value,
           reason: command.reason,
           kind: "compensation",
+          ...(restoredProposalId === undefined ? {} : { proposalId: restoredProposalId }),
           compensation: {
             compensatesActivityId: target.id,
             restoredFromRevision: source.revision,

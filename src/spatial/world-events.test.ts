@@ -43,4 +43,31 @@ describe("revision-bound physical world edits", () => {
     );
     expect(createRiversideWorld().lockedConstraints).toHaveLength(0);
   });
+
+  it("rejects a second lock for the same physical target until the first is undone", () => {
+    const scenario = createRiversideScenario();
+    const contradictory = {
+      id: "event-reopen-locked-gate-b",
+      expectedWorldRevision: 13,
+      actorId: "superintendent-maya-chen",
+      occurredAt: "2026-08-27T05:01:00.000Z",
+      summary: "Reopen Gate B.",
+      changes: [
+        {
+          kind: "set_gate_state" as const,
+          constraintId: "constraint-gate-b-open",
+          gateId: "gate-b",
+          state: "open" as const,
+        },
+      ],
+    };
+
+    expect(() => applyWorldEvent(scenario.constrainedWorld, contradictory)).toThrow(
+      /Gate gate-b already has an active locked constraint/,
+    );
+    expect(scenario.constrainedWorld.gates.find((gate) => gate.id === "gate-b")?.state).toBe(
+      "closed",
+    );
+    expect(scenario.constrainedWorld.lockedConstraints).toHaveLength(2);
+  });
 });

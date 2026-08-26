@@ -191,17 +191,20 @@ function focusFor(
 ): SiteToolFocus {
   const resultRecord = asRecord(result);
   const resultFocus = asRecord(resultRecord?.focus);
-  const targetCandidates = [
-    resultFocus?.target_id,
-    resultRecord?.event_id,
-    resultRecord?.proposal_id,
-    resultRecord?.rehearsal_id,
-    resultRecord?.briefing_id,
-    resultRecord?.change_id,
-    input.event_id,
-    input.proposal_id,
-    input.rehearsal_id,
-  ];
+  const targetCandidates =
+    toolName === "run_pour_rehearsal"
+      ? [resultRecord?.rehearsal_id, resultFocus?.target_id, input.rehearsal_id, input.proposal_id]
+      : [
+          resultFocus?.target_id,
+          resultRecord?.event_id,
+          resultRecord?.proposal_id,
+          resultRecord?.rehearsal_id,
+          resultRecord?.briefing_id,
+          resultRecord?.change_id,
+          input.event_id,
+          input.proposal_id,
+          input.rehearsal_id,
+        ];
   const target = targetCandidates.find(
     (candidate): candidate is string => typeof candidate === "string" && candidate.length > 0,
   );

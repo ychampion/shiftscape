@@ -102,9 +102,12 @@ export type SiteFullContextResponse = SiteFullContextSuccess | SiteApiFailure;
 export interface SiteApiClientOptions {
   readonly roomId: string;
   readonly basePath?: string;
+  readonly humanCapability?: string;
   readonly fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   readonly webSocket?: (url: string) => WebSocket;
 }
+
+export const HUMAN_SITE_CAPABILITY_HEADER = "X-Shiftscape-Human-Capability";
 
 export interface SiteRoomChangedMessage {
   readonly type: "room_changed";
@@ -167,8 +170,6 @@ export interface HumanExactUndoInput extends HumanSiteMutationInput {
   readonly target_activity_id: string;
   readonly reason: string;
 }
-
-export type ResetSiteRoomInput = HumanSiteMutationInput;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && !Array.isArray(value) && typeof value === "object";

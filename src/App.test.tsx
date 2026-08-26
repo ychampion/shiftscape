@@ -99,6 +99,15 @@ function roomFetch(
 ) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://localhost");
+    if (url.pathname.endsWith("/human/claim") && init?.method === "POST") {
+      return json({
+        ok: true,
+        status: "human_access_ready",
+        summary: "Superintendent capability accepted.",
+        world_revision: engine.world.revision,
+        plan_revision: engine.plan.revision,
+      });
+    }
     if (url.pathname.endsWith("/context/full")) return json(fullContext(engine));
     if (url.pathname.endsWith("/context")) {
       const context = unwrap(engine.getContext("codex-planning-agent"));
@@ -120,12 +129,14 @@ function roomFetch(
 }
 
 class QuietWebSocket extends EventTarget {
+  static latest: QuietWebSocket | undefined;
   readonly url: string;
   readonly readyState = 1;
 
   constructor(url: string | URL) {
     super();
     this.url = String(url);
+    QuietWebSocket.latest = this;
     queueMicrotask(() => this.dispatchEvent(new Event("open")));
   }
 
@@ -235,6 +246,38 @@ describe("Riverside product integration", () => {
 
     expect(screen.getAllByText(/is at W12\/P4/)[0]).toBeVisible();
     expect(screen.getByText("8 tools registered")).toBeVisible();
+
+    unwrap(
+      await engine.applyWorldEvent({
+        actorId: "superintendent-maya-chen",
+        expectedWorldRevision: 12,
+        expectedPlanRevision: 4,
+        occurredAt: "2026-08-26T17:43:00.000Z",
+        eventId: "event-remote-gate-b-closed",
+        summary: "A second room participant kept Gate B closed.",
+        changes: [
+          {
+            kind: "set_gate_state",
+            constraintId: "constraint-remote-gate-b-closed",
+            gateId: "gate-b",
+            state: "closed",
+          },
+        ],
+      }),
+    );
+    QuietWebSocket.latest?.dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({
+          type: "room_changed",
+          world_revision: 13,
+          plan_revision: 4,
+          operation_id: "remote-human-change",
+        }),
+      }),
+    );
+
+    expect(await screen.findByText("No current tool effect")).toBeVisible();
+    expect(screen.getAllByText("W13")[0]).toBeVisible();
   }, 15_000);
 
   it("turns a human Gate B decision into locked site reality and centrally pins stale rejection", async () => {

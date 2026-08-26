@@ -5,7 +5,7 @@ import "../../styles/site-workspace.css";
 import { AccessibleSiteIndex } from "./AccessibleSiteIndex";
 import { SiteScene } from "./SiteScene";
 import { SiteToolbar, type SiteFocusPreset } from "./SiteToolbar";
-import { conflictIsVisible } from "./site-geometry";
+import { conflictIsVisible, minuteLabel } from "./site-geometry";
 import type {
   SiteCoordinate,
   SiteFocusRequest,
@@ -65,10 +65,12 @@ export function SpatialWorkspace({
   scene,
   timeline,
   viewMode,
+  candidateRehearsalPresent = false,
   selectedObjectId,
   focusRequest,
   isPlaying,
   className,
+  embedded = false,
   notePlacementEnabled,
   onTimelineChange,
   onPlaybackToggle,
@@ -141,13 +143,42 @@ export function SpatialWorkspace({
     setFocus(objectId, point, undefined, 26);
   };
 
-  const rootClassName = ["site-workspace", className].filter(Boolean).join(" ");
-  const currentConflictCount = scene.conflicts.filter(
+  const rootClassName = [
+    "site-workspace",
+    embedded ? "site-workspace--embedded" : undefined,
+    className,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const proposalConflicts = scene.conflicts.filter((conflict) => conflict.layer === "proposal");
+  const compareHasCandidateRehearsal = candidateRehearsalPresent;
+  const riskConflicts =
+    viewMode === "compare" && compareHasCandidateRehearsal
+      ? proposalConflicts
+      : scene.conflicts.filter((conflict) => conflictIsVisible(conflict, viewMode));
+  const currentConflictCount = riskConflicts.filter(
     (conflict) =>
-      conflictIsVisible(conflict, viewMode) &&
       timeline.currentMinute >= conflict.startMinute &&
       timeline.currentMinute <= conflict.endMinute,
   ).length;
+  const futureConflicts = riskConflicts.filter(
+    (conflict) => conflict.startMinute > timeline.currentMinute,
+  );
+  const firstFutureConflict = futureConflicts.reduce<(typeof futureConflicts)[number] | undefined>(
+    (earliest, conflict) =>
+      earliest === undefined || conflict.startMinute < earliest.startMinute ? conflict : earliest,
+    undefined,
+  );
+  const riskLabel =
+    currentConflictCount > 0
+      ? `${currentConflictCount} active now`
+      : firstFutureConflict
+        ? `0 active now · ${futureConflicts.length} ahead · first ${minuteLabel(firstFutureConflict.startMinute)}`
+        : viewMode === "compare" || viewMode === "proposal"
+          ? candidateRehearsalPresent
+            ? "No remaining risk in the candidate plan"
+            : "Candidate not rehearsed"
+          : "No remaining risk in this layer";
 
   return (
     <section className={rootClassName} aria-labelledby="spatial-workspace-title">
@@ -156,7 +187,7 @@ export function SpatialWorkspace({
           <header className="site-workspace__header">
             <div className="site-workspace__identity">
               <p className="site-workspace__eyebrow">
-                Live site · W{scene.worldRevision} / P{scene.planRevision ?? "—"}
+                World W{scene.worldRevision} · issued P{scene.planRevision ?? "—"}
               </p>
               <h2 id="spatial-workspace-title">{scene.siteName}</h2>
               <p className="site-workspace__operation-label">{scene.operationLabel}</p>
@@ -173,9 +204,7 @@ export function SpatialWorkspace({
             </div>
           </header>
           <div className="site-workspace__scene-meta" aria-hidden="true">
-            <strong>
-              {currentConflictCount > 0 ? `${currentConflictCount} active` : "No active risk"}
-            </strong>
+            <strong>{riskLabel}</strong>
           </div>
           {notePlacementEnabled ? (
             <div className="site-workspace__placement-cue" role="status">
@@ -215,6 +244,16 @@ export function SpatialWorkspace({
               Conflict heat
             </span>
           </div>
+          {embedded ? (
+            <SiteToolbar
+              compact
+              model={scene}
+              timeline={timeline}
+              viewMode={viewMode}
+              onFocusPreset={focusPreset}
+              {...(onViewModeChange ? { onViewModeChange } : {})}
+            />
+          ) : null}
           <p className="visually-hidden">
             Isometric construction site for {scene.siteName}. It contains {scene.gates.length}{" "}
             gates, {scene.vehicles.length}
@@ -225,16 +264,18 @@ export function SpatialWorkspace({
           </p>
         </div>
 
-        <SiteToolbar
-          model={scene}
-          timeline={timeline}
-          viewMode={viewMode}
-          onFocusPreset={focusPreset}
-          {...(typeof isPlaying === "boolean" ? { isPlaying } : {})}
-          {...(onTimelineChange ? { onTimelineChange } : {})}
-          {...(onPlaybackToggle ? { onPlaybackToggle } : {})}
-          {...(onViewModeChange ? { onViewModeChange } : {})}
-        />
+        {embedded ? null : (
+          <SiteToolbar
+            model={scene}
+            timeline={timeline}
+            viewMode={viewMode}
+            onFocusPreset={focusPreset}
+            {...(typeof isPlaying === "boolean" ? { isPlaying } : {})}
+            {...(onTimelineChange ? { onTimelineChange } : {})}
+            {...(onPlaybackToggle ? { onPlaybackToggle } : {})}
+            {...(onViewModeChange ? { onViewModeChange } : {})}
+          />
+        )}
       </div>
 
       <AccessibleSiteIndex

@@ -16,12 +16,12 @@ import {
   type ApplyHumanWorldEventInput,
   type HumanApprovePlanInput,
   type HumanExactUndoInput,
-  type ResetSiteRoomInput,
   type SiteApiClientOptions,
   type SiteApiFailure,
   type SiteFullContextResponse,
   type SiteRoomChangedMessage,
   type SiteStreamOptions,
+  HUMAN_SITE_CAPABILITY_HEADER,
   isSiteApiFailure,
   isSiteApiSuccess,
   isSiteFullContextResponse,
@@ -66,12 +66,14 @@ export class SiteApiClient implements SiteToolApi {
   readonly #roomPath: string;
   readonly #fetch: NonNullable<SiteApiClientOptions["fetch"]>;
   readonly #webSocket: NonNullable<SiteApiClientOptions["webSocket"]>;
+  readonly #humanCapability: string | undefined;
 
   constructor(options: SiteApiClientOptions) {
     const basePath = trimTrailingSlash(options.basePath ?? "/api/site-rooms");
     this.#roomPath = `${basePath}/${encodeURIComponent(options.roomId)}`;
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.#webSocket = options.webSocket ?? ((url) => new WebSocket(url));
+    this.#humanCapability = options.humanCapability;
   }
 
   async readSiteState(
@@ -283,10 +285,15 @@ export class SiteApiClient implements SiteToolApi {
       response = await this.#fetch(`${this.#roomPath}${path}`, {
         method: body === undefined ? "GET" : "POST",
         signal: options.signal,
+        headers: {
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+          ...(this.#humanCapability === undefined
+            ? {}
+            : { [HUMAN_SITE_CAPABILITY_HEADER]: this.#humanCapability }),
+        },
         ...(body === undefined
           ? {}
           : {
-              headers: { "Content-Type": "application/json" },
               body: JSON.stringify(body),
             }),
       });
@@ -326,6 +333,20 @@ export class HumanSiteApiClient {
     this.#client = new SiteApiClient(options);
   }
 
+  claimAccess(
+    _input: Record<string, never>,
+    options: SiteToolRequestOptions,
+  ): Promise<SiteToolResult> {
+    return this.#request("/human/claim", {}, options);
+  }
+
+  readFullContext(
+    input: ReadSiteStateInput,
+    options: SiteToolRequestOptions,
+  ): Promise<SiteFullContextResponse> {
+    return this.#client.readFullContext(input, options);
+  }
+
   applyLockedWorldEvent(
     input: ApplyHumanWorldEventInput,
     options: SiteToolRequestOptions,
@@ -342,10 +363,6 @@ export class HumanSiteApiClient {
 
   undo(input: HumanExactUndoInput, options: SiteToolRequestOptions): Promise<SiteToolResult> {
     return this.#request("/human/undo", input, options);
-  }
-
-  reset(input: ResetSiteRoomInput, options: SiteToolRequestOptions): Promise<SiteToolResult> {
-    return this.#request("/human/reset", input, options);
   }
 
   #request(path: string, body: object, options: SiteToolRequestOptions): Promise<SiteToolResult> {

@@ -12,9 +12,12 @@ export default defineConfig({
   reporter: process.env.CI ? [["line"], ["html", { open: "never" }]] : "list",
   use: {
     baseURL: "http://127.0.0.1:4173",
+    launchOptions: {
+      args: ["--enable-unsafe-swiftshader", "--use-angle=swiftshader-webgl"],
+    },
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
-    video: "retain-on-failure",
+    video: "off",
   },
   projects: [
     {

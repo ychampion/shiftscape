@@ -82,6 +82,7 @@ function createFixture() {
     metrics: {
       baselineLabel: "Baseline",
       proposalLabel: "Revised plan",
+      proposalAvailable: true,
       items: [
         {
           id: "conflict-count",

@@ -8,7 +8,7 @@ import {
   riversideRecoveredProposal,
 } from "../site/index.js";
 import type { PlanProposal, WorldChange } from "../spatial/index.js";
-import type { RoomAuthorityPolicy, RoomResult } from "./contracts.js";
+import type { RoomAuthorityPolicy, RoomResult, SiteRoomState } from "./contracts.js";
 import { SiteRoomEngine } from "./engine.js";
 
 type Mutable<T> = T extends readonly (infer Item)[]
@@ -90,6 +90,18 @@ describe("SiteRoomEngine spatial authority", () => {
       "room_initialized",
       "rehearsal_recorded",
     ]);
+    const beforeDuplicate = engine.exportState();
+    const repeatedBaseline = unwrap(
+      await engine.runRehearsal({
+        actorId: "codex-planning-agent",
+        expectedWorldRevision: 12,
+        expectedPlanRevision: 4,
+        occurredAt: at(2),
+        target: "baseline",
+      }),
+    );
+    expect(repeatedBaseline.id).toBe(context.baselineRehearsal?.id);
+    expect(engine.exportState()).toEqual(beforeDuplicate);
     expect(Object.isFrozen(engine.world.snapshot)).toBe(true);
   });
 
@@ -255,7 +267,48 @@ describe("SiteRoomEngine spatial authority", () => {
     expect(undo).toMatchObject({ kind: "plan", restoredFromRevision: 5, restoredAsRevision: 7 });
     expect(engine.plan.snapshot.movements).toEqual(sourcePlan?.snapshot.movements);
     expect(engine.plan.snapshot.revision).toBe(7);
-    expect(unwrap(engine.getContext("superintendent-maya-chen")).currentApproval).toBeUndefined();
+    expect(engine.plan.worldRevision).toBe(12);
+    const undoneContext = unwrap(engine.getContext("superintendent-maya-chen"));
+    expect(undoneContext.currentApproval).toBeUndefined();
+    expect(undoneContext.candidateRehearsal).toBeUndefined();
+    expect(undoneContext.activeProposal?.proposal).toMatchObject({
+      id: expect.stringMatching(/^proposal-compensation-/),
+      baseWorldRevision: 12,
+      basePlanRevision: 6,
+      plan: { revision: 7 },
+    });
+    expect(
+      undoneContext.activeProposal?.proposal.plan.movements.every(
+        (movement) => movement.routeId === "route-gate-b-north-loop",
+      ),
+    ).toBe(true);
+    expectFailure(
+      await engine.runRehearsal({
+        actorId: "codex-planning-agent",
+        expectedWorldRevision: 13,
+        expectedPlanRevision: 7,
+        occurredAt: at(15),
+        target: "candidate",
+      }),
+      "plan_stale",
+    );
+    expectFailure(
+      await engine.requestReview({
+        actorId: "codex-planning-agent",
+        expectedWorldRevision: 13,
+        expectedPlanRevision: 7,
+        occurredAt: at(16),
+        note: "Attempt to review the restored cross-world plan.",
+      }),
+      "plan_stale",
+    );
+    expect((await SiteRoomEngine.hydrate(engine.exportState(), authorityPolicy)).ok).toBe(true);
+    const tampered = structuredClone(engine.exportState()) as Mutable<SiteRoomState>;
+    const compensatedHead = tampered.planHistory.at(-1);
+    if (compensatedHead === undefined) throw new Error("Expected a compensated plan head.");
+    if (sourcePlan?.proposalId === undefined) throw new Error("Expected a source proposal ID.");
+    compensatedHead.proposalId = sourcePlan.proposalId;
+    expectFailure(await SiteRoomEngine.hydrate(tampered, authorityPolicy), "validation_failed");
     expect(engine.exportState().approvals).toHaveLength(1);
   });
 

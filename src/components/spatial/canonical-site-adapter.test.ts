@@ -24,6 +24,7 @@ describe("canonical site workspace projection", () => {
       proposal: scenario.recoveredProposal,
       baselineReport,
       proposalReport: recoveredReport,
+      liveReport: recoveredReport,
       activeReport: recoveredReport,
       currentSecond: 180,
     });
@@ -59,6 +60,13 @@ describe("canonical site workspace projection", () => {
       [22, 21.25],
     ]);
     expect(
+      projection.scene.zones.find((zone) => zone.id === "structure-riverside-hospital"),
+    ).toMatchObject({
+      kind: "existing-structure",
+      height: 11,
+      heightMetres: 22,
+    });
+    expect(
       projection.scene.barriers.find((barrier) => barrier.id === "barrier-water-main"),
     ).toMatchObject({
       path: [
@@ -77,8 +85,15 @@ describe("canonical site workspace projection", () => {
       ]),
     );
     expect(projection.scene.vehicles).toHaveLength(
-      scenario.recoveredProposal.plan.movements.length,
+      scenario.recoveredProposal.plan.movements.length + 1,
     );
+    expect(
+      projection.scene.vehicles.find((vehicle) => vehicle.id === "pump-east-wing"),
+    ).toMatchObject({
+      kind: "pump-truck",
+      routeId: "route-gate-a-recovered-loop",
+      state: "unloading",
+    });
     expect(
       projection.scene.conflicts.filter((conflict) => conflict.layer === "baseline"),
     ).toHaveLength(baselineReport.events.length);
@@ -93,7 +108,9 @@ describe("canonical site workspace projection", () => {
     );
     expect(projection.scene.metrics?.conflicts).toBe(recoveredReport.metrics.conflictCount);
     expect(projection.scene.metrics?.minimumWorkerVehicleDistance).toBeNull();
-    expect(projection.scene.vehicles[0]?.position).toBeUndefined();
+    expect(
+      projection.scene.vehicles.find((vehicle) => vehicle.id === "truck-01")?.position,
+    ).toBeUndefined();
     expect(projection.timeline.currentMinute).toBe(333);
   });
 
@@ -115,6 +132,7 @@ describe("canonical site workspace projection", () => {
       baselinePlan: scenario.baselinePlan,
       livePlan: scenario.baselinePlan,
       baselineReport: report,
+      liveReport: report,
       activeReport: report,
       currentSecond: 2_400,
     });
@@ -142,6 +160,32 @@ describe("canonical site workspace projection", () => {
         pointAlongPolyline(route, queuedMovement.serviceAtDistanceMm).point,
         scenario.initialWorld,
       ),
+    );
+  });
+
+  it("keeps live-plan actors and conflicts bound to issued evidence while comparing a candidate", () => {
+    const scenario = createRiversideScenario();
+    const baselineReport = runSimulation(scenario.initialWorld, scenario.baselinePlan);
+    const candidateReport = runSimulation(scenario.initialWorld, scenario.firstProposal.plan);
+
+    const projection = projectSpatialWorkspace({
+      world: scenario.initialWorld,
+      baselinePlan: scenario.baselinePlan,
+      livePlan: scenario.baselinePlan,
+      proposal: scenario.firstProposal,
+      baselineReport,
+      proposalReport: candidateReport,
+      liveReport: baselineReport,
+      activeReport: candidateReport,
+      currentSecond: 1_900,
+    });
+
+    expect(projection.scene.metrics?.conflicts).toBe(candidateReport.metrics.conflictCount);
+    expect(projection.scene.conflicts.filter((conflict) => conflict.layer === "live")).toHaveLength(
+      baselineReport.events.length,
+    );
+    expect(projection.scene.vehicles.find((vehicle) => vehicle.id === "truck-01")?.routeId).toBe(
+      "route-gate-a-baseline",
     );
   });
 });

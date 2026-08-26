@@ -1,11 +1,32 @@
-/* global process, crypto, setTimeout, fetch, document, performance */
+/* global process, crypto, setTimeout, fetch, document, performance, URL */
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { access, mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { chromium } from "@playwright/test";
+
+if (process.platform === "linux" && process.env.SHIFTSCAPE_XVFB_ACTIVE !== "1") {
+  const launched = spawnSync(
+    "xvfb-run",
+    [
+      "-a",
+      "-s",
+      "-screen 0 1440x1024x24 -ac +extension GLX +render -noreset",
+      process.execPath,
+      fileURLToPath(import.meta.url),
+      ...process.argv.slice(2),
+    ],
+    {
+      stdio: "inherit",
+      env: { ...process.env, SHIFTSCAPE_XVFB_ACTIVE: "1" },
+    },
+  );
+  if (launched.error) throw launched.error;
+  process.exit(launched.status ?? 1);
+}
 
 const EXPECTED_TOOLS = [
   "create_pour_proposal",
@@ -81,8 +102,15 @@ async function startServerIfNeeded() {
   }
 
   devServer = spawn(
-    process.platform === "win32" ? "pnpm.cmd" : "pnpm",
-    ["dev", "--host", "127.0.0.1", "--port", "4173", "--strictPort"],
+    process.execPath,
+    [
+      resolve("node_modules/vite/bin/vite.js"),
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "4173",
+      "--strictPort",
+    ],
     {
       cwd: process.cwd(),
       env: process.env,
@@ -179,8 +207,14 @@ async function executeTool(page, name, input) {
 }
 
 async function fullContext(page, room) {
+  const capability = await page.evaluate(
+    (roomId) => globalThis.localStorage.getItem(`shiftscape.human-capability.${roomId}`),
+    room,
+  );
+  assert.match(capability ?? "", /^[a-f0-9]{64}$/);
   const response = await page.request.get(
     `${baseUrl}/api/site-rooms/${encodeURIComponent(room)}/context/full`,
+    { headers: { "X-Shiftscape-Human-Capability": capability } },
   );
   assert(response.ok(), `Full context failed: ${response.status()} ${await response.text()}`);
   const payload = await response.json();
@@ -196,8 +230,62 @@ async function openInspector(page) {
   await page.getByRole("dialog", { name: "Tool & audit inspector" }).waitFor();
 }
 
+async function verifyAgentUndo(context, pageErrors) {
+  const page = await context.newPage();
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  try {
+    const room = `chrome-undo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const response = await page.goto(`${baseUrl}/?room=${room}`, { waitUntil: "networkidle" });
+    assert(response?.ok(), `Undo-room navigation failed: ${response?.status() ?? "no response"}`);
+    await page.locator(".site-workspace canvas").waitFor();
+    await waitFor(async () => {
+      const candidate = await getTools(page);
+      return candidate.length === EXPECTED_TOOLS.length ? candidate : undefined;
+    }, "Chrome did not register the undo-room tool surface");
+
+    const created = await executeTool(page, "create_pour_proposal", {
+      operation_id: operationId("undo-create"),
+      expected_world_revision: 12,
+      expected_plan_revision: 4,
+      title: "Withdrawable Gate B planning branch",
+      reason: "Verify exact agent compensation before any human field or approval event.",
+      movements: gateBMovements(),
+      rationale: ["Use the server-owned Gate B route for isolated undo verification."],
+      uncertainties: [],
+    });
+    assert.equal(created.ok, true);
+
+    const current = await executeTool(page, "read_site_state", { include: ["activity"] });
+    assert.equal(current.latest_reversible_change?.agent_undo_allowed, true);
+    const undone = await executeTool(page, "undo_agent_change", {
+      operation_id: operationId("undo-agent-change"),
+      expected_world_revision: 12,
+      expected_plan_revision: 5,
+      proposal_id: created.proposal_id,
+      target_change_id: current.latest_reversible_change.activity_id,
+      reason: "Withdraw the isolated unreviewed ghost proposal.",
+    });
+    assert.deepEqual(
+      {
+        ok: undone.ok,
+        world_revision: undone.world_revision,
+        plan_revision: undone.plan_revision,
+        approved: undone.approved,
+      },
+      { ok: true, world_revision: 12, plan_revision: 6, approved: false },
+    );
+    assert.equal((await fullContext(page, room)).approved, false);
+  } finally {
+    await page.close();
+  }
+}
+
 async function verifyUnsupportedBrowser(executable) {
-  const browser = await chromium.launch({ executablePath: executable, headless: true });
+  const browser = await chromium.launch({
+    executablePath: executable,
+    headless: false,
+    args: ["--enable-unsafe-swiftshader", "--use-angle=swiftshader-webgl"],
+  });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1024 } });
     await page.emulateMedia({ reducedMotion: "reduce" });
@@ -216,7 +304,7 @@ async function verifyUnsupportedBrowser(executable) {
     );
     await webMcpSummary.click();
     await page.getByText("Browser support required").waitFor();
-    await screenshot(page, "native-09-unsupported-browser");
+    await screenshot(page, "native-10-unsupported-browser");
   } finally {
     await browser.close();
   }
@@ -231,8 +319,12 @@ async function verifyNativeWebMcp() {
   }).stdout.trim();
   const browser = await chromium.launch({
     executablePath: executable,
-    headless: true,
-    args: ["--enable-features=WebMCPTesting"],
+    headless: false,
+    args: [
+      "--enable-features=WebMCPTesting",
+      "--enable-unsafe-swiftshader",
+      "--use-angle=swiftshader-webgl",
+    ],
   });
   const pageErrors = [];
 
@@ -250,8 +342,7 @@ async function verifyNativeWebMcp() {
     });
     const page = await context.newPage();
     page.on("pageerror", (error) => pageErrors.push(error.message));
-    const room = `chrome-native-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const response = await page.goto(`${baseUrl}/?room=${room}`, { waitUntil: "networkidle" });
+    const response = await page.goto(`${baseUrl}/`, { waitUntil: "networkidle" });
     assert(response?.ok(), `Product navigation failed: ${response?.status() ?? "no response"}`);
     assert.match(response.headers()["permissions-policy"] ?? "", /tools=\(self\)/);
     await page
@@ -259,6 +350,12 @@ async function verifyNativeWebMcp() {
       .first()
       .waitFor();
     await page.locator(".site-workspace canvas").waitFor();
+    const room = new URL(page.url()).searchParams.get("room");
+    assert.match(
+      room ?? "",
+      /^room-[a-f0-9]{32}\.[a-f0-9]{32}\.[a-f0-9]{32}$/,
+      "Base navigation did not provision a signed room handle",
+    );
 
     const tools = await waitFor(async () => {
       const candidate = await getTools(page);
@@ -368,6 +465,7 @@ async function verifyNativeWebMcp() {
     await page.getByText("P5", { exact: true }).waitFor();
     await screenshot(page, "native-03-gate-b-proposal");
 
+    await page.getByRole("button", { name: "Site reality" }).click();
     await page.getByRole("button", { name: "Keep closed" }).click();
     await page.getByText("The site changed. This plan cannot run.").waitFor();
     const constrained = await fullContext(page, room);
@@ -410,13 +508,15 @@ async function verifyNativeWebMcp() {
       changes: recoveredChanges(),
     });
     assert.equal(revised.plan_revision, 6);
+    const recoveredProposalId = revised.proposal_id;
+    assert.notEqual(recoveredProposalId, proposalId);
 
     const recovered = await executeTool(page, "run_pour_rehearsal", {
       operation_id: operationId("run-recovery"),
       expected_world_revision: 13,
       expected_plan_revision: 6,
       target: "candidate",
-      proposal_id: proposalId,
+      proposal_id: recoveredProposalId,
       expected_proposal_revision: revised.proposal_revision,
     });
     assert.equal(recovered.ok, true);
@@ -440,7 +540,7 @@ async function verifyNativeWebMcp() {
       operation_id: operationId("review"),
       expected_world_revision: 13,
       expected_plan_revision: 6,
-      proposal_id: proposalId,
+      proposal_id: recoveredProposalId,
       expected_proposal_revision: revised.proposal_revision,
       rehearsal_id: recovered.rehearsal_id,
       note: "Gate A recovery is ready for superintendent review.",
@@ -474,12 +574,15 @@ async function verifyNativeWebMcp() {
     await page.getByRole("button", { name: "Exact undo" }).click();
     await page.getByText("P7", { exact: true }).waitFor();
     assert.equal((await fullContext(page, room)).approved, false);
+    await screenshot(page, "native-09-exact-undo-restored");
 
     await openInspector(page);
     const inspector = page.getByRole("dialog", { name: "Tool & audit inspector" });
     for (const name of EXPECTED_TOOLS) {
       await inspector.getByText(name, { exact: true }).first().waitFor();
     }
+    await verifyAgentUndo(context, pageErrors);
+    assert.deepEqual(Object.keys(outputLengths).sort(), EXPECTED_TOOLS);
     assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join(" | ")}`);
 
     await verifyUnsupportedBrowser(executable);
@@ -491,6 +594,7 @@ async function verifyNativeWebMcp() {
       chrome_runtime_version: version,
       launch_feature: "WebMCPTesting",
       tools: tools.map(({ name, origin, annotations }) => ({ name, origin, annotations })),
+      executed_tools: Object.keys(outputLengths).sort(),
       output_lengths: outputLengths,
       metrics,
       golden_path_duration_ms: goldenPathDurationMilliseconds,
