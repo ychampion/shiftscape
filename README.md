@@ -21,4 +21,3 @@ The project is under active development. There is no hosted instance yet.
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE).
-
