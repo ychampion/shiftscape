@@ -74,6 +74,9 @@ export function registerShiftTools(
 
   const lifecycle = new AbortController();
   const registrationOptions = { signal: lifecycle.signal };
+  const requestOptions = (executionSignal: AbortSignal) => ({
+    signal: AbortSignal.any([executionSignal, lifecycle.signal]),
+  });
 
   let registrations: Promise<void>[];
 
@@ -88,7 +91,7 @@ export function registerShiftTools(
           inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.read_shift_context,
           annotations: readOnlyAnnotations,
           execute: (input, { signal }) =>
-            api.readShiftContext(input as unknown as ReadShiftContextInput, { signal }),
+            api.readShiftContext(input as unknown as ReadShiftContextInput, requestOptions(signal)),
         },
         registrationOptions,
       ),
@@ -101,7 +104,7 @@ export function registerShiftTools(
           inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.propose_shift_plan,
           annotations: mutationAnnotations,
           execute: (input, { signal }) =>
-            api.proposeShiftPlan(input as unknown as ProposeShiftPlanInput, { signal }),
+            api.proposeShiftPlan(input as unknown as ProposeShiftPlanInput, requestOptions(signal)),
         },
         registrationOptions,
       ),
@@ -114,7 +117,7 @@ export function registerShiftTools(
           inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.revise_shift_plan,
           annotations: mutationAnnotations,
           execute: (input, { signal }) =>
-            api.reviseShiftPlan(input as unknown as ReviseShiftPlanInput, { signal }),
+            api.reviseShiftPlan(input as unknown as ReviseShiftPlanInput, requestOptions(signal)),
         },
         registrationOptions,
       ),
@@ -127,7 +130,7 @@ export function registerShiftTools(
           inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.inspect_conflicts,
           annotations: readOnlyAnnotations,
           execute: (input, { signal }) =>
-            api.inspectConflicts(input as unknown as InspectConflictsInput, { signal }),
+            api.inspectConflicts(input as unknown as InspectConflictsInput, requestOptions(signal)),
         },
         registrationOptions,
       ),
@@ -136,11 +139,14 @@ export function registerShiftTools(
           name: "run_shift_simulation",
           title: "Rehearse shift plan",
           description:
-            "Run a bounded deterministic rehearsal for an exact plan fingerprint, scenario, and seed, then persist its immutable evidence artifact idempotently.",
+            "Run and persist a bounded deterministic what-if rehearsal for an exact plan fingerprint, scenario, and seed. Only the exact server-defined baseline policy exposed by read_shift_context can satisfy approval readiness.",
           inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.run_shift_simulation,
           annotations: mutationAnnotations,
           execute: (input, { signal }) =>
-            api.runShiftSimulation(input as unknown as RunShiftSimulationInput, { signal }),
+            api.runShiftSimulation(
+              input as unknown as RunShiftSimulationInput,
+              requestOptions(signal),
+            ),
         },
         registrationOptions,
       ),
@@ -149,11 +155,14 @@ export function registerShiftTools(
           name: "attach_shift_evidence",
           title: "Attach assumption evidence",
           description:
-            "Attach bounded evidence to a plan assumption. Attached evidence remains pending human verification.",
+            "Attach bounded evidence to a plan assumption. Evidence remains pending human verification, and an optional HTTPS source is stored as a reference but never fetched by Shiftscape.",
           inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.attach_shift_evidence,
           annotations: mutationAnnotations,
           execute: (input, { signal }) =>
-            api.attachShiftEvidence(input as unknown as AttachShiftEvidenceInput, { signal }),
+            api.attachShiftEvidence(
+              input as unknown as AttachShiftEvidenceInput,
+              requestOptions(signal),
+            ),
         },
         registrationOptions,
       ),
@@ -166,7 +175,10 @@ export function registerShiftTools(
           inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.undo_last_plan_change,
           annotations: mutationAnnotations,
           execute: (input, { signal }) =>
-            api.undoLastPlanChange(input as unknown as UndoLastPlanChangeInput, { signal }),
+            api.undoLastPlanChange(
+              input as unknown as UndoLastPlanChangeInput,
+              requestOptions(signal),
+            ),
         },
         registrationOptions,
       ),
@@ -179,7 +191,10 @@ export function registerShiftTools(
           inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.request_shift_approval,
           annotations: mutationAnnotations,
           execute: (input, { signal }) =>
-            api.requestShiftApproval(input as unknown as RequestShiftApprovalInput, { signal }),
+            api.requestShiftApproval(
+              input as unknown as RequestShiftApprovalInput,
+              requestOptions(signal),
+            ),
         },
         registrationOptions,
       ),
@@ -192,7 +207,10 @@ export function registerShiftTools(
           inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.read_approved_briefing,
           annotations: readOnlyAnnotations,
           execute: (input, { signal }) =>
-            api.readApprovedBriefing(input as unknown as ReadApprovedBriefingInput, { signal }),
+            api.readApprovedBriefing(
+              input as unknown as ReadApprovedBriefingInput,
+              requestOptions(signal),
+            ),
         },
         registrationOptions,
       ),

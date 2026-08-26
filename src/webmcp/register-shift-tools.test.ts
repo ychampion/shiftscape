@@ -2,7 +2,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import type { ShiftApi, ShiftToolResult } from "./contracts";
+import type { RequestShiftApprovalInput, ShiftApi, ShiftToolResult } from "./contracts";
 import { registerShiftTools, SHIFT_TOOL_NAMES } from "./register-shift-tools";
 import { SHIFT_TOOL_INPUT_SCHEMAS } from "./schemas";
 
@@ -164,6 +164,59 @@ describe("registerShiftTools", () => {
     });
   });
 
+  it("accepts only HTTPS evidence references and never treats them as fetch targets", () => {
+    const sourceUriSchema = SHIFT_TOOL_INPUT_SCHEMAS.attach_shift_evidence.properties.source_uri;
+    const httpsOnly = new RegExp(sourceUriSchema.pattern);
+
+    expect(sourceUriSchema).toMatchObject({
+      format: "uri",
+      maxLength: 500,
+    });
+    expect(sourceUriSchema.description).toContain("never fetches");
+    expect(httpsOnly.test("https://evidence.example/rehearsals/dock-3")).toBe(true);
+    expect(httpsOnly.test("HTTPS://evidence.example/rehearsals/dock-3")).toBe(true);
+
+    for (const unsafeReference of [
+      "http://evidence.example/rehearsals/dock-3",
+      "javascript:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "file:///etc/passwd",
+      "//evidence.example/rehearsals/dock-3",
+    ]) {
+      expect(httpsOnly.test(unsafeReference), unsafeReference).toBe(false);
+    }
+  });
+
+  it("keeps what-if rehearsals distinct from the server-defined approval baseline", async () => {
+    const { modelContext, registrations } = createModelContext();
+    const registration = registerShiftTools(createApi(), { modelContext });
+    await registration.ready;
+    const simulationTool = getTool(registrations, "run_shift_simulation");
+    const scenarioDescription =
+      SHIFT_TOOL_INPUT_SCHEMAS.run_shift_simulation.properties.scenario.description;
+
+    expect(simulationTool.description).toContain("what-if");
+    expect(simulationTool.description).toContain("read_shift_context");
+    expect(scenarioDescription).toContain("server-defined baseline policy");
+    expect(JSON.stringify(SHIFT_TOOL_INPUT_SCHEMAS.run_shift_simulation)).not.toContain(
+      "Cedar Point",
+    );
+  });
+
+  it("allows approval requests to omit their bounded review note", () => {
+    const inputWithoutNote: RequestShiftApprovalInput = {
+      operation_id: "approval-001",
+      expected_world_revision: 7,
+      expected_plan_revision: 3,
+      plan_digest: "a".repeat(64),
+    };
+    const schema = SHIFT_TOOL_INPUT_SCHEMAS.request_shift_approval;
+
+    expect(inputWithoutNote).not.toHaveProperty("note");
+    expect(schema.required).not.toContain("note");
+    expect(schema.properties.note).toMatchObject({ type: "string", maxLength: 500 });
+  });
+
   it("uses accurate read-only and untrusted-content annotations", async () => {
     const { modelContext, registrations } = createModelContext();
     const registration = registerShiftTools(createApi(), { modelContext });
@@ -208,7 +261,9 @@ describe("registerShiftTools", () => {
       await expect(getTool(registrations, toolName).execute(input, { signal })).resolves.toBe(
         compactResult,
       );
-      expect(api[methodName]).toHaveBeenCalledWith(input, { signal });
+      expect(api[methodName]).toHaveBeenCalledWith(input, {
+        signal: expect.any(AbortSignal),
+      });
     }
   });
 
@@ -242,9 +297,43 @@ describe("registerShiftTools", () => {
     execution.abort("agent-cancelled");
 
     await expect(pending).rejects.toBe("agent-cancelled");
-    expect(api.runShiftSimulation).toHaveBeenCalledWith(simulationInput, {
-      signal: execution.signal,
-    });
+    const forwardedSignal = vi.mocked(api.runShiftSimulation).mock.calls.at(-1)?.[1].signal;
+    if (!forwardedSignal) throw new Error("Expected a forwarded execution signal");
+    expect(forwardedSignal).not.toBe(execution.signal);
+    expect(forwardedSignal.aborted).toBe(true);
+    expect(forwardedSignal.reason).toBe("agent-cancelled");
+  });
+
+  it("cancels an in-flight mutation when its route registration is disposed", async () => {
+    const api = createApi();
+    api.reviseShiftPlan = vi.fn<ShiftApi["reviseShiftPlan"]>(
+      (_input, { signal }) =>
+        new Promise<ShiftToolResult>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        }),
+    );
+    const { modelContext, registrations } = createModelContext();
+    const registration = registerShiftTools(api, { modelContext });
+    await registration.ready;
+    const execution = new AbortController();
+    const pending = getTool(registrations, "revise_shift_plan").execute(
+      {
+        operation_id: "revision-001",
+        expected_world_revision: 7,
+        expected_plan_revision: 3,
+        reason: "Move dock handoff",
+        changes: [{ kind: "remove_task", task_id: "dock-handoff" }],
+      },
+      { signal: execution.signal },
+    );
+
+    registration.dispose();
+
+    await expect(pending).rejects.toBeDefined();
+    const forwardedSignal = vi.mocked(api.reviseShiftPlan).mock.calls.at(-1)?.[1].signal;
+    if (!forwardedSignal) throw new Error("Expected a forwarded mutation signal");
+    expect(execution.signal.aborted).toBe(false);
+    expect(forwardedSignal.aborted).toBe(true);
   });
 
   it("is a harmless no-op when the browser does not expose document.modelContext", async () => {

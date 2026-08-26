@@ -296,6 +296,8 @@ export const SHIFT_TOOL_INPUT_SCHEMAS = {
       scenario: {
         type: "object",
         additionalProperties: false,
+        description:
+          "A bounded what-if scenario. Only the exact server-defined baseline policy exposed by read_shift_context can satisfy approval readiness.",
         required: ["scenario_id", "name", "disruptions"],
         properties: {
           scenario_id: identifierSchema,
@@ -319,7 +321,14 @@ export const SHIFT_TOOL_INPUT_SCHEMAS = {
       ...planMutationProperties,
       assumption_id: identifierSchema,
       evidence_summary: { type: "string", minLength: 1, maxLength: 500 },
-      source_uri: { type: "string", format: "uri", maxLength: 500 },
+      source_uri: {
+        type: "string",
+        format: "uri",
+        maxLength: 500,
+        pattern: "^[Hh][Tt][Tt][Pp][Ss]://[^\\s]+$",
+        description:
+          "Optional HTTPS reference stored with the evidence. Shiftscape never fetches it.",
+      },
     },
   },
   undo_last_plan_change: {
@@ -337,7 +346,7 @@ export const SHIFT_TOOL_INPUT_SCHEMAS = {
     $schema: JSON_SCHEMA_DRAFT_2020_12,
     type: "object",
     additionalProperties: false,
-    required: [...planMutationRequired, "plan_digest", "note"],
+    required: [...planMutationRequired, "plan_digest"],
     properties: {
       ...planMutationProperties,
       plan_digest: {
@@ -347,7 +356,11 @@ export const SHIFT_TOOL_INPUT_SCHEMAS = {
         pattern: "^[a-f0-9]{64}$",
         description: "Digest of the exact plan revision presented for human review.",
       },
-      note: { type: "string", minLength: 1, maxLength: 500 },
+      note: {
+        type: "string",
+        maxLength: 500,
+        description: "Optional human-review context; the server normalizes absence to empty.",
+      },
     },
   },
   read_approved_briefing: {

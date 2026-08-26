@@ -138,7 +138,7 @@ export interface UndoLastPlanChangeInput extends PlanMutationPreconditions {
 
 export interface RequestShiftApprovalInput extends PlanMutationPreconditions {
   readonly plan_digest: string;
-  readonly note: string;
+  readonly note?: string;
 }
 
 export interface ReadApprovedBriefingInput extends ExactPlanInput {
