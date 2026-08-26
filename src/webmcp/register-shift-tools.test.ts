@@ -131,6 +131,7 @@ describe("registerShiftTools", () => {
     const mutationNames = [
       "propose_shift_plan",
       "revise_shift_plan",
+      "run_shift_simulation",
       "attach_shift_evidence",
       "undo_last_plan_change",
       "request_shift_approval",
@@ -148,6 +149,21 @@ describe("registerShiftTools", () => {
     }
   });
 
+  it("requires a bounded positive quantity whenever a task serves demand", () => {
+    const taskSchema =
+      SHIFT_TOOL_INPUT_SCHEMAS.propose_shift_plan.properties.plan.properties.tasks.items;
+
+    expect(taskSchema.properties.quantity).toEqual({
+      type: "integer",
+      minimum: 1,
+      maximum: 1_000_000,
+    });
+    expect(taskSchema.allOf).toContainEqual({
+      if: { required: ["demand_id"] },
+      then: { required: ["quantity"] },
+    });
+  });
+
   it("uses accurate read-only and untrusted-content annotations", async () => {
     const { modelContext, registrations } = createModelContext();
     const registration = registerShiftTools(createApi(), { modelContext });
@@ -156,7 +172,6 @@ describe("registerShiftTools", () => {
     const readOnlyNames = new Set([
       "read_shift_context",
       "inspect_conflicts",
-      "run_shift_simulation",
       "read_approved_briefing",
     ]);
 
@@ -210,14 +225,24 @@ describe("registerShiftTools", () => {
     await registration.ready;
     const execution = new AbortController();
 
-    const pending = getTool(registrations, "run_shift_simulation").execute(
-      { expected_world_revision: 7, expected_plan_revision: 3 },
-      { signal: execution.signal },
-    );
+    const simulationInput = {
+      operation_id: "simulation-001",
+      expected_world_revision: 7,
+      expected_plan_revision: 3,
+      scenario: {
+        scenario_id: "delay-rehearsal",
+        name: "Carrier delay",
+        disruptions: [],
+      },
+      seed: 42,
+    };
+    const pending = getTool(registrations, "run_shift_simulation").execute(simulationInput, {
+      signal: execution.signal,
+    });
     execution.abort("agent-cancelled");
 
     await expect(pending).rejects.toBe("agent-cancelled");
-    expect(api.runShiftSimulation).toHaveBeenCalledWith(expect.any(Object), {
+    expect(api.runShiftSimulation).toHaveBeenCalledWith(simulationInput, {
       signal: execution.signal,
     });
   });

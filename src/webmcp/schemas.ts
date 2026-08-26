@@ -73,7 +73,14 @@ const taskSchema = {
     required_checkpoint_ids: identifierListSchema(24),
     depends_on_task_ids: identifierListSchema(40),
     demand_id: identifierSchema,
+    quantity: { type: "integer", minimum: 1, maximum: 1_000_000 },
   },
+  allOf: [
+    {
+      if: { required: ["demand_id"] },
+      then: { required: ["quantity"] },
+    },
+  ],
 } as const;
 
 const assumptionSchema = {
@@ -283,9 +290,9 @@ export const SHIFT_TOOL_INPUT_SCHEMAS = {
     $schema: JSON_SCHEMA_DRAFT_2020_12,
     type: "object",
     additionalProperties: false,
-    required: ["expected_world_revision", "expected_plan_revision", "scenario", "seed"],
+    required: [...planMutationRequired, "scenario", "seed"],
     properties: {
-      ...exactPlanProperties,
+      ...planMutationProperties,
       scenario: {
         type: "object",
         additionalProperties: false,

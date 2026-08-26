@@ -30,6 +30,7 @@ export interface PlanTaskInput {
   readonly required_checkpoint_ids: readonly string[];
   readonly depends_on_task_ids: readonly string[];
   readonly demand_id?: string;
+  readonly quantity?: number;
 }
 
 export interface PlanAssumptionInput {
@@ -115,7 +116,7 @@ export type SimulationDisruptionInput =
       readonly at_minute: number;
     };
 
-export interface RunShiftSimulationInput extends ExactPlanInput {
+export interface RunShiftSimulationInput extends PlanMutationPreconditions {
   readonly scenario: {
     readonly scenario_id: string;
     readonly name: string;

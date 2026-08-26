@@ -136,9 +136,9 @@ export function registerShiftTools(
           name: "run_shift_simulation",
           title: "Rehearse shift plan",
           description:
-            "Run a bounded deterministic rehearsal for an exact plan fingerprint, scenario, and seed without changing shift state.",
+            "Run a bounded deterministic rehearsal for an exact plan fingerprint, scenario, and seed, then persist its immutable evidence artifact idempotently.",
           inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.run_shift_simulation,
-          annotations: readOnlyAnnotations,
+          annotations: mutationAnnotations,
           execute: (input, { signal }) =>
             api.runShiftSimulation(input as unknown as RunShiftSimulationInput, { signal }),
         },
