@@ -157,6 +157,138 @@ describe("ShiftEngine revision safety", () => {
     expect(Object.isFrozen(engine.plan.snapshot.tasks[0])).toBe(true);
     expect(Object.isFrozen(engine.exportState())).toBe(true);
   });
+
+  it("rejects plan revisions that remove server-owned safety obligations with zero writes", () => {
+    const unsafePlans = [
+      {
+        expectedViolation: {
+          kind: "critical_assumption",
+          assumptionId: "replacement-kit-on-site",
+          issue: "missing",
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          assumptions: [],
+        }),
+      },
+      {
+        expectedViolation: {
+          kind: "critical_assumption",
+          assumptionId: "replacement-kit-on-site",
+          issue: "demoted",
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          assumptions: cedarPointInitialPlan.assumptions.map((assumption) => ({
+            ...assumption,
+            critical: false,
+          })),
+        }),
+      },
+      {
+        expectedViolation: {
+          kind: "checkpoint",
+          checkpointId: "maintenance-safety-brief",
+          issue: "missing",
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          checkpoints: [],
+        }),
+      },
+      {
+        expectedViolation: {
+          kind: "task",
+          taskId: "replace-b17",
+          issue: "missing",
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          tasks: cedarPointInitialPlan.tasks.filter((task) => task.id !== "replace-b17"),
+        }),
+      },
+      {
+        expectedViolation: {
+          kind: "task_checkpoint",
+          taskId: "replace-b17",
+          checkpointId: "maintenance-safety-brief",
+          issue: "relationship_missing",
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          tasks: cedarPointInitialPlan.tasks.map((task) =>
+            task.id === "replace-b17" ? { ...task, requiredCheckpointIds: [] } : task,
+          ),
+        }),
+      },
+    ] as const;
+
+    for (const [index, testCase] of unsafePlans.entries()) {
+      const engine = createCedarPointDemoEngine();
+      const before = JSON.stringify(engine.exportState());
+      const result = engine.replacePlan({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 1,
+        actor: cedarPointPlanningAgent,
+        occurredAt: `2026-09-15T22:0${index}:00-04:00`,
+        plan: testCase.plan,
+        reason: "Attempt to weaken the server-owned safety baseline.",
+      });
+
+      expectFailure(result, "protected_obligation_violation");
+      if (!result.ok && result.error.code === "protected_obligation_violation") {
+        expect(result.error.violations).toContainEqual(testCase.expectedViolation);
+      }
+      expect(JSON.stringify(engine.exportState())).toBe(before);
+    }
+  });
+
+  it("allows safe plan changes while retaining protected task-checkpoint links", () => {
+    const engine = createCedarPointDemoEngine();
+    const safePlan = createCedarPointReadyDraft(engine.plan.snapshot);
+
+    const result = engine.replacePlan({
+      expectedWorldRevision: 1,
+      expectedPlanRevision: 1,
+      actor: cedarPointPlanningAgent,
+      occurredAt: "2026-09-15T22:10:00-04:00",
+      plan: safePlan,
+      reason: "Resolve the forklift overlap without changing safety obligations.",
+    });
+
+    expect(result.ok).toBe(true);
+    expect(engine.plan.revision).toBe(2);
+  });
+
+  it("rejects persisted plan history that bypasses protected obligations", async () => {
+    const engine = createCedarPointDemoEngine();
+    unwrap(
+      engine.replacePlan({
+        expectedWorldRevision: 1,
+        expectedPlanRevision: 1,
+        actor: cedarPointPlanningAgent,
+        occurredAt: "2026-09-15T22:10:00-04:00",
+        plan: createCedarPointReadyDraft(engine.plan.snapshot),
+        reason: "Create a valid revision before exercising hydration validation.",
+      }),
+    );
+    const tampered = JSON.parse(JSON.stringify(engine.exportState())) as {
+      planHistory: { snapshot: { assumptions: unknown[] } }[];
+    };
+    const secondPlan = tampered.planHistory[1];
+    if (!secondPlan) throw new Error("Expected a second plan revision.");
+    secondPlan.snapshot.assumptions = [];
+
+    const hydrated = await ShiftEngine.hydrate(tampered);
+
+    expectFailure(hydrated, "validation_failed");
+    if (!hydrated.ok && hydrated.error.code === "validation_failed") {
+      expect(hydrated.error.issues).toContainEqual({
+        path: ["planHistory", 1, "snapshot"],
+        message: "Plan revision violates server-owned safety obligations.",
+      });
+    }
+  });
 });
 
 describe("conflict detection", () => {

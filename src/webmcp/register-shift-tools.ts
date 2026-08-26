@@ -66,7 +66,7 @@ export const SHIFT_TOOL_METADATA = {
     name: "propose_shift_plan",
     title: "Propose shift plan",
     description:
-      "Create a draft plan against exact world and plan revisions. This drafts only: it cannot approve, dispatch, or actuate work.",
+      "Create a draft plan against exact world and plan revisions. Server-owned critical assumption and checkpoint definitions, plus protected task zone, asset, skill, dependency, and checkpoint requirements, must be retained. This drafts only: it cannot approve, dispatch, or actuate work.",
     inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.propose_shift_plan,
     annotations: mutationAnnotations,
   },
@@ -74,7 +74,7 @@ export const SHIFT_TOOL_METADATA = {
     name: "revise_shift_plan",
     title: "Revise shift plan",
     description:
-      "Create a child plan revision from bounded structured changes. Stale preconditions are rejected without changing decision state.",
+      "Create a child plan revision from bounded structured changes. Stale preconditions or removal, demotion, redefinition, and relationship weakening of server-owned safety obligations are rejected without changing decision state.",
     inputSchema: SHIFT_TOOL_INPUT_SCHEMAS.revise_shift_plan,
     annotations: mutationAnnotations,
   },

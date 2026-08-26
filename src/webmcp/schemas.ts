@@ -17,7 +17,7 @@ const boundedLabelSchema = {
 const boundedReasonSchema = {
   type: "string",
   minLength: 1,
-  maxLength: 500,
+  maxLength: 240,
 } as const;
 
 const revisionSchema = {

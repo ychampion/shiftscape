@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { RequestShiftApprovalInput, ShiftApi, ShiftToolResult } from "./contracts";
 import { registerShiftTools, SHIFT_TOOL_NAMES } from "./register-shift-tools";
 import { SHIFT_TOOL_INPUT_SCHEMAS } from "./schemas";
+import { ProposePlanBodySchema, RevisePlanBodySchema } from "../../worker/room-schemas";
 
 interface CapturedRegistration {
   readonly tool: WebMCP.ModelContextTool;
@@ -147,6 +148,50 @@ describe("registerShiftTools", () => {
         ]),
       );
     }
+  });
+
+  it("keeps WebMCP plan reasons aligned with the Worker 240-character boundary", () => {
+    expect(SHIFT_TOOL_INPUT_SCHEMAS.propose_shift_plan.properties.reason.maxLength).toBe(240);
+    expect(SHIFT_TOOL_INPUT_SCHEMAS.revise_shift_plan.properties.reason.maxLength).toBe(240);
+
+    const overlongReason = "r".repeat(241);
+    expect(
+      ProposePlanBodySchema.safeParse({
+        operation_id: "reason-proposal-0001",
+        expected_world_revision: 1,
+        expected_plan_revision: 1,
+        reason: overlongReason,
+        plan: {
+          plan_id: "plan-1",
+          title: "Plan",
+          objective: "Objective",
+          tasks: [
+            {
+              task_id: "task-1",
+              title: "Task",
+              start_at: "2026-09-15T22:00:00-04:00",
+              end_at: "2026-09-15T23:00:00-04:00",
+              assignee_ids: [],
+              asset_ids: [],
+              required_skills: [],
+              required_checkpoint_ids: [],
+              depends_on_task_ids: [],
+            },
+          ],
+          assumptions: [],
+          checkpoints: [],
+        },
+      }).success,
+    ).toBe(false);
+    expect(
+      RevisePlanBodySchema.safeParse({
+        operation_id: "reason-revision-0001",
+        expected_world_revision: 1,
+        expected_plan_revision: 1,
+        reason: overlongReason,
+        changes: [{ kind: "remove_task", task_id: "task-1" }],
+      }).success,
+    ).toBe(false);
   });
 
   it("requires demand identity and bounded quantity to appear together", () => {

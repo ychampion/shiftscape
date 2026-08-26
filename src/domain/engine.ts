@@ -2,6 +2,8 @@ import type { ZodType } from "zod";
 
 import { detectConflicts } from "./conflicts.js";
 import { canonicalJson, deepFreeze, sha256Hex, stableHash32 } from "./immutability.js";
+import { findProtectedPlanObligationViolations } from "./protected-obligations.js";
+import type { ProtectedPlanObligationViolation } from "./protected-obligations.js";
 import {
   ApplyWorldEventCommandSchema,
   AttachAssumptionEvidenceCommandSchema,
@@ -69,6 +71,10 @@ export type DomainFailure =
   | DeepReadonly<{ code: "plan_stale"; planWorldRevision: number; currentWorldRevision: number }>
   | DeepReadonly<{ code: "not_found"; resource: string; id: string }>
   | DeepReadonly<{ code: "invalid_operation"; message: string }>
+  | DeepReadonly<{
+      code: "protected_obligation_violation";
+      violations: readonly ProtectedPlanObligationViolation[];
+    }>
   | DeepReadonly<{ code: "human_verification_required"; actorKind: Actor["kind"] }>
   | DeepReadonly<{ code: "human_approval_required"; actorKind: Actor["kind"] }>
   | DeepReadonly<{ code: "plan_not_ready"; conflicts: readonly Conflict[] }>
@@ -683,6 +689,18 @@ export class ShiftEngine {
     const command: ReplacePlanCommand = parsed.value;
     const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
     if (stale) return failure(stale);
+
+    const baseline = this.#planHistory[0]?.snapshot;
+    if (!baseline) {
+      return failure({ code: "invalid_operation", message: "Initial plan baseline is missing." });
+    }
+    const protectedViolations = findProtectedPlanObligationViolations(baseline, command.plan);
+    if (protectedViolations.length > 0) {
+      return failure({
+        code: "protected_obligation_violation",
+        violations: protectedViolations,
+      });
+    }
 
     const before = this.plan.revision;
     const revision = before + 1;

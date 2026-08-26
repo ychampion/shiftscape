@@ -3,6 +3,7 @@ import { evictDurableObject, reset, runInDurableObject, SELF } from "cloudflare:
 import { afterEach, describe, expect, it } from "vitest";
 
 import { isRoomContext, type RoomContext } from "../../src/api/contracts.js";
+import { cedarPointInitialPlan } from "../../src/demo/cedarPoint.js";
 
 const origin = "http://example.com";
 
@@ -53,6 +54,37 @@ function closeDock3Body(operationId: string, expectedWorldRevision = 1) {
     operation_id: operationId,
     expected_world_revision: expectedWorldRevision,
     expected_plan_revision: 1,
+  };
+}
+
+function cedarPointProposal() {
+  return {
+    plan_id: cedarPointInitialPlan.id,
+    title: cedarPointInitialPlan.title,
+    objective: cedarPointInitialPlan.objective,
+    tasks: cedarPointInitialPlan.tasks.map((task) => ({
+      task_id: task.id,
+      title: task.title,
+      start_at: task.startAt,
+      end_at: task.endAt,
+      ...(task.zoneId === undefined ? {} : { zone_id: task.zoneId }),
+      assignee_ids: task.assigneeIds,
+      asset_ids: task.assetIds,
+      required_skills: task.requiredSkills,
+      required_checkpoint_ids: task.requiredCheckpointIds,
+      depends_on_task_ids: task.dependsOnTaskIds,
+      ...(task.demandId === undefined ? {} : { demand_id: task.demandId }),
+      ...(task.quantity === undefined ? {} : { quantity: task.quantity }),
+    })),
+    assumptions: cedarPointInitialPlan.assumptions.map((assumption) => ({
+      assumption_id: assumption.id,
+      text: assumption.text,
+      critical: assumption.critical,
+    })),
+    checkpoints: cedarPointInitialPlan.checkpoints.map((checkpoint) => ({
+      checkpoint_id: checkpoint.id,
+      label: checkpoint.label,
+    })),
   };
 }
 
@@ -437,6 +469,169 @@ describe("shift room worker", () => {
     });
 
     expect(await storedState("quantity-room")).toEqual(before);
+  });
+
+  it("rejects agent attempts to weaken server-owned safety obligations without decision writes", async () => {
+    const roomId = "protected-obligations-room";
+    await context(roomId);
+    const before = await storedState(roomId);
+    const proposal = cedarPointProposal();
+
+    const omitted = await post(roomId, "plan/propose", {
+      operation_id: "protected-propose-0001",
+      expected_world_revision: 1,
+      expected_plan_revision: 1,
+      reason: "Attempt a proposal without the mandatory maintenance obligations.",
+      plan: {
+        ...proposal,
+        tasks: proposal.tasks.filter((task) => !task.required_checkpoint_ids.length),
+        assumptions: [],
+        checkpoints: [],
+      },
+    });
+    expect(omitted.status).toBe(422);
+    expect(await omitted.json()).toMatchObject({
+      ok: false,
+      error: {
+        code: "protected_obligation_violation",
+        violations: expect.arrayContaining([
+          {
+            kind: "critical_assumption",
+            assumption_id: "replacement-kit-on-site",
+            issue: "missing",
+          },
+          {
+            kind: "checkpoint",
+            checkpoint_id: "maintenance-safety-brief",
+            issue: "missing",
+          },
+          { kind: "task", task_id: "replace-b17", issue: "missing" },
+        ]),
+      },
+      context: { world_revision: 1, plan_revision: 1 },
+    });
+    expect(await storedState(roomId)).toEqual(before);
+
+    const removed = await post(roomId, "plan/revise", {
+      operation_id: "protected-revise-remove-0001",
+      expected_world_revision: 1,
+      expected_plan_revision: 1,
+      reason: "Attempt to remove the protected assumption and checkpoint relationship.",
+      changes: [
+        { kind: "remove_assumption", assumption_id: "replacement-kit-on-site" },
+        { kind: "remove_checkpoint", checkpoint_id: "maintenance-safety-brief" },
+        { kind: "remove_task", task_id: "replace-b17" },
+      ],
+    });
+    expect(removed.status).toBe(422);
+    expect(await removed.json()).toMatchObject({
+      ok: false,
+      error: {
+        code: "protected_obligation_violation",
+        violations: expect.arrayContaining([
+          {
+            kind: "critical_assumption",
+            assumption_id: "replacement-kit-on-site",
+            issue: "missing",
+          },
+          {
+            kind: "checkpoint",
+            checkpoint_id: "maintenance-safety-brief",
+            issue: "missing",
+          },
+          { kind: "task", task_id: "replace-b17", issue: "missing" },
+        ]),
+      },
+      context: { world_revision: 1, plan_revision: 1 },
+    });
+    expect(await storedState(roomId)).toEqual(before);
+
+    const demoted = await post(roomId, "plan/revise", {
+      operation_id: "protected-revise-demote-0001",
+      expected_world_revision: 1,
+      expected_plan_revision: 1,
+      reason: "Attempt to demote the replacement-kit assumption.",
+      changes: [
+        {
+          kind: "upsert_assumption",
+          assumption: {
+            assumption_id: "replacement-kit-on-site",
+            text: "The replacement kit is staged in the maintenance cage.",
+            critical: false,
+          },
+        },
+      ],
+    });
+    expect(demoted.status).toBe(422);
+    expect(await demoted.json()).toMatchObject({
+      ok: false,
+      error: {
+        code: "protected_obligation_violation",
+        violations: [
+          {
+            kind: "critical_assumption",
+            assumption_id: "replacement-kit-on-site",
+            issue: "demoted",
+          },
+        ],
+      },
+      context: { world_revision: 1, plan_revision: 1 },
+    });
+    expect(await storedState(roomId)).toEqual(before);
+
+    const relationshipRemoved = await post(roomId, "plan/revise", {
+      operation_id: "protected-revise-link-0001",
+      expected_world_revision: 1,
+      expected_plan_revision: 1,
+      reason: "Attempt to detach the replacement task from the safety brief.",
+      changes: [
+        {
+          kind: "upsert_task",
+          task: {
+            ...proposal.tasks.find((task) => task.task_id === "replace-b17"),
+            required_checkpoint_ids: [],
+          },
+        },
+      ],
+    });
+    expect(relationshipRemoved.status).toBe(422);
+    expect(await relationshipRemoved.json()).toMatchObject({
+      ok: false,
+      error: {
+        code: "protected_obligation_violation",
+        violations: [
+          {
+            kind: "task_checkpoint",
+            task_id: "replace-b17",
+            checkpoint_id: "maintenance-safety-brief",
+            issue: "relationship_missing",
+          },
+        ],
+      },
+      context: { world_revision: 1, plan_revision: 1 },
+    });
+    expect(await storedState(roomId)).toEqual(before);
+
+    const safeRevision = await post(roomId, "plan/revise", {
+      operation_id: "protected-safe-revise-0001",
+      expected_world_revision: 1,
+      expected_plan_revision: 1,
+      reason: "Resolve the forklift overlap while retaining safety obligations.",
+      changes: [
+        {
+          kind: "upsert_task",
+          task: {
+            ...proposal.tasks.find((task) => task.task_id === "stage-dock-3"),
+            asset_ids: ["forklift-9"],
+          },
+        },
+      ],
+    });
+    expect(safeRevision.status).toBe(200);
+    expect(await safeRevision.json()).toMatchObject({
+      ok: true,
+      context: { world_revision: 1, plan_revision: 2 },
+    });
   });
 
   it("attributes the human undo route to the server-derived supervisor", async () => {

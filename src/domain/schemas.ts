@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { findProtectedPlanObligationViolations } from "./protected-obligations.js";
+
 export type DeepReadonly<T> = T extends (...args: never[]) => unknown
   ? T
   : T extends readonly (infer U)[]
@@ -646,6 +648,7 @@ export const EngineStateSchema = z
     const reversibleActivitiesByToRevision = new Map<number, number[]>();
     const rehearsalActivityCounts = new Map<string, number>();
     const compensationCounts = new Map<string, number>();
+    const baselinePlan = state.planHistory[0]?.snapshot;
     state.worldHistory.forEach((revision, index) => {
       if (revision.revision !== index + 1) {
         context.addIssue({
@@ -669,6 +672,20 @@ export const EngineStateSchema = z
           message: "Plan revision references a world revision absent from history.",
           path: ["planHistory", index, "worldRevision"],
         });
+      }
+      if (baselinePlan && index > 0) {
+        const protectedViolations = findProtectedPlanObligationViolations(
+          baselinePlan,
+          revision.snapshot,
+        );
+        if (protectedViolations.length > 0) {
+          context.addIssue({
+            code: "custom",
+            message: "Plan revision violates server-owned safety obligations.",
+            path: ["planHistory", index, "snapshot"],
+            params: { violations: protectedViolations },
+          });
+        }
       }
     });
     state.activityLedger.forEach((entry, index) => {

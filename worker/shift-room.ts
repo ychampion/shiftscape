@@ -79,6 +79,7 @@ function statusForError(error: ApiError): number {
       return 428;
     case "validation_failed":
     case "invalid_operation":
+    case "protected_obligation_violation":
     case "plan_not_ready":
     case "no_reversible_change":
       return 422;
