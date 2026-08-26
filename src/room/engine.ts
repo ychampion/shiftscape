@@ -410,6 +410,13 @@ export class SiteRoomEngine {
       const previous = state.worldHistory[index - 1];
       if (previous === undefined) continue;
       if (record.sourceEvent !== undefined) {
+        if (record.createdBy.kind !== "human" || record.sourceEvent.actorId !== record.createdBy.id)
+          issues.push(
+            issue(
+              ["worldHistory", index, "sourceEvent", "actorId"],
+              "World events must retain the exact server-owned human actor.",
+            ),
+          );
         try {
           const replay = applySpatialWorldEvent(
             worldForPlan(previous.snapshot, record.snapshot.planRevision),
@@ -517,6 +524,20 @@ export class SiteRoomEngine {
               "Proposal plan record is missing or mismatched.",
             ),
           );
+        const previous = state.planHistory[index - 1];
+        if (
+          proposal !== undefined &&
+          (previous === undefined ||
+            proposal.proposal.basePlanRevision !== previous.revision ||
+            proposal.proposal.baseWorldRevision !== record.worldRevision ||
+            canonicalJson(proposal.createdBy) !== canonicalJson(record.createdBy))
+        )
+          issues.push(
+            issue(
+              ["planHistory", index],
+              "Proposal history must append from the immediately preceding P and exact W.",
+            ),
+          );
       }
       if (record.kind === "compensation") {
         const source = state.planHistory.find(
@@ -599,6 +620,13 @@ export class SiteRoomEngine {
         );
         continue;
       }
+      if (!sameActor(state.authorityPolicy, artifact.createdBy))
+        issues.push(
+          issue(
+            ["rehearsalHistory", index, "createdBy"],
+            "Rehearsal actor is not server-authorized.",
+          ),
+        );
       if (
         artifact.siteDigest !== state.siteDigest ||
         artifact.worldDigest !== world.snapshotDigest ||
@@ -651,6 +679,17 @@ export class SiteRoomEngine {
         issues.push(
           issue(["reviewRequests", index, "fingerprint"], "Review request fingerprint is invalid."),
         );
+      else if (
+        request.requestedBy.kind !== "agent" ||
+        !sameActor(state.authorityPolicy, request.requestedBy) ||
+        !isPassingRehearsal(rehearsal.report, world.snapshot)
+      )
+        issues.push(
+          issue(
+            ["reviewRequests", index],
+            "Review requests require the server-owned agent and a passing rehearsal.",
+          ),
+        );
     }
     for (const [index, approval] of state.approvals.entries()) {
       const request = state.reviewRequests.find((candidate) => candidate.id === approval.requestId);
@@ -692,6 +731,10 @@ export class SiteRoomEngine {
       )
         issues.push(
           issue(["briefings", index, "fingerprint"], "Briefing is not bound to its approval."),
+        );
+      if (!sameActor(state.authorityPolicy, briefing.generatedBy))
+        issues.push(
+          issue(["briefings", index, "generatedBy"], "Briefing actor is not server-authorized."),
         );
     }
     return issues;
@@ -851,16 +894,14 @@ export class SiteRoomEngine {
       .find(
         (request) =>
           request.worldRevision === this.world.revision &&
-          request.planRevision === this.plan.revision &&
-          request.rehearsalArtifactId === candidateRehearsal?.id,
+          request.planRevision === this.plan.revision,
       );
     const currentApproval = [...this.#approvals]
       .reverse()
       .find(
         (approval) =>
           approval.worldRevision === this.world.revision &&
-          approval.planRevision === this.plan.revision &&
-          approval.rehearsalArtifactId === candidateRehearsal?.id,
+          approval.planRevision === this.plan.revision,
       );
     const latestReversibleChange = this.getLatestReversibleChange();
     return success(
