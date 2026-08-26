@@ -1,7 +1,13 @@
 import { ShiftEngine } from "../domain/engine.js";
 import { deepFreeze } from "../domain/immutability.js";
 import { PlanSnapshotSchema, WorldSnapshotSchema } from "../domain/schemas.js";
-import type { Actor, PlanSnapshot, WorldEvent, WorldSnapshot } from "../domain/schemas.js";
+import type {
+  Actor,
+  PlanSnapshot,
+  RehearsalPolicy,
+  WorldEvent,
+  WorldSnapshot,
+} from "../domain/schemas.js";
 
 const shiftWindow = [
   {
@@ -21,6 +27,17 @@ export const cedarPointPlanningAgent = {
   name: "Shift Planner Agent",
   kind: "agent" as const,
 };
+
+export const cedarPointRehearsalPolicy: RehearsalPolicy = deepFreeze({
+  id: "cedar-point-baseline-policy",
+  version: 1,
+  scenario: {
+    id: "cedar-point-baseline",
+    name: "Cedar Point no-disruption baseline",
+    disruptions: [],
+  },
+  seed: 2_026_091_5,
+});
 
 export const cedarPointWorld: WorldSnapshot = deepFreeze(
   WorldSnapshotSchema.parse({
@@ -308,6 +325,7 @@ export function createCedarPointDemoEngine(): ShiftEngine {
   const created = ShiftEngine.create({
     world: cedarPointWorld,
     plan: cedarPointInitialPlan,
+    rehearsalPolicy: cedarPointRehearsalPolicy,
     actor: cedarPointPlanningAgent,
     occurredAt: "2026-09-15T21:45:00-04:00",
   });

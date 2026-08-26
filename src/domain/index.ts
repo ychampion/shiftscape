@@ -1,5 +1,10 @@
 export { detectConflicts } from "./conflicts.js";
-export { digestPlanRevision, ShiftEngine } from "./engine.js";
+export {
+  digestPlanRevision,
+  digestRehearsalArtifact,
+  isAcceptedRehearsal,
+  ShiftEngine,
+} from "./engine.js";
 export type {
   DomainFailure,
   DomainResult,

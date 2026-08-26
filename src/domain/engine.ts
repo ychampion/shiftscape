@@ -1,7 +1,7 @@
 import type { ZodType } from "zod";
 
 import { detectConflicts } from "./conflicts.js";
-import { deepFreeze, sha256Hex, stableHash32 } from "./immutability.js";
+import { canonicalJson, deepFreeze, sha256Hex, stableHash32 } from "./immutability.js";
 import {
   ApplyWorldEventCommandSchema,
   AttachAssumptionEvidenceCommandSchema,
@@ -13,7 +13,7 @@ import {
   EngineSeedSchema,
   EngineStateSchema,
   GrantApprovalCommandSchema,
-  RehearsalResultSchema,
+  RehearsalArtifactSchema,
   RehearseCommandSchema,
   ReplacePlanCommandSchema,
   RequestApprovalCommandSchema,
@@ -40,6 +40,8 @@ import type {
   GrantApprovalCommand,
   PlanRevision,
   PlanSnapshot,
+  RehearsalArtifact,
+  RehearsalPolicy,
   RehearsalResult,
   RehearseCommand,
   ReplacePlanCommand,
@@ -70,6 +72,12 @@ export type DomainFailure =
   | DeepReadonly<{ code: "human_verification_required"; actorKind: Actor["kind"] }>
   | DeepReadonly<{ code: "human_approval_required"; actorKind: Actor["kind"] }>
   | DeepReadonly<{ code: "plan_not_ready"; conflicts: readonly Conflict[] }>
+  | DeepReadonly<{
+      code: "rehearsal_required";
+      worldRevision: number;
+      planRevision: number;
+      reason: "missing" | "rejected";
+    }>
   | DeepReadonly<{ code: "approval_request_stale"; requestId: string }>
   | DeepReadonly<{ code: "approval_required" }>
   | DeepReadonly<{ code: "already_approved"; approvalId: string }>
@@ -84,11 +92,13 @@ export type DomainResult<T> =
   Readonly<{ ok: true; value: T }> | Readonly<{ ok: false; error: DomainFailure }>;
 
 export type PlanAssessment = DeepReadonly<{
-  status: "stale" | "blocked" | "ready" | "approved";
+  status: "stale" | "blocked" | "rehearsal_required" | "ready" | "approved";
   worldRevision: number;
   planRevision: number;
   planWorldRevision: number;
   conflicts: readonly Conflict[];
+  rehearsalFailureReason?: "missing" | "rejected";
+  rehearsal?: RehearsalArtifact;
   approval?: ApprovalArtifact;
 }>;
 
@@ -98,6 +108,7 @@ export type EngineStateStamp = DeepReadonly<{
   worldHistoryLength: number;
   planHistoryLength: number;
   ledgerLength: number;
+  rehearsalCount: number;
   approvalRequestCount: number;
   approvalCount: number;
 }>;
@@ -155,6 +166,54 @@ function planDigestPayload(plan: PlanRevision): unknown {
 
 export function digestPlanRevision(plan: PlanRevision): Promise<string> {
   return sha256Hex(planDigestPayload(plan));
+}
+
+type RehearsalDigestSource = Pick<
+  RehearsalArtifact,
+  | "worldRevision"
+  | "planRevision"
+  | "scenario"
+  | "seed"
+  | "actor"
+  | "occurredAt"
+  | "rehearsalPolicyId"
+  | "rehearsalPolicyVersion"
+  | "baselineEligible"
+  | "metrics"
+  | "trace"
+  | "globalBlockers"
+>;
+
+export function digestRehearsalArtifact(
+  world: WorldRevision,
+  plan: PlanRevision,
+  artifact: RehearsalDigestSource,
+): Promise<string> {
+  return sha256Hex({
+    world,
+    plan,
+    worldRevision: artifact.worldRevision,
+    planRevision: artifact.planRevision,
+    scenario: artifact.scenario,
+    seed: artifact.seed,
+    actor: artifact.actor,
+    occurredAt: artifact.occurredAt,
+    rehearsalPolicyId: artifact.rehearsalPolicyId,
+    rehearsalPolicyVersion: artifact.rehearsalPolicyVersion,
+    baselineEligible: artifact.baselineEligible,
+    metrics: artifact.metrics,
+    trace: artifact.trace,
+    globalBlockers: artifact.globalBlockers,
+  });
+}
+
+export function isAcceptedRehearsal(artifact: RehearsalArtifact): boolean {
+  return (
+    artifact.metrics.blockingConflicts === 0 &&
+    artifact.metrics.blockedTasks === 0 &&
+    artifact.metrics.deadlineBreaches === 0 &&
+    artifact.globalBlockers.length === 0
+  );
 }
 
 function minutesFrom(shiftStart: string, timestamp: string): number {
@@ -262,23 +321,28 @@ function applyEvent(snapshot: WorldSnapshot, event: WorldEvent): DomainResult<Wo
 }
 
 export class ShiftEngine {
+  readonly #rehearsalPolicy: RehearsalPolicy;
   readonly #worldHistory: WorldRevision[];
   readonly #planHistory: PlanRevision[];
   readonly #activityLedger: ActivityEntry[];
+  readonly #rehearsalHistory: RehearsalArtifact[];
   readonly #approvalRequests: ApprovalRequest[];
   readonly #approvals: ApprovalArtifact[];
 
   private constructor(source: EngineSeed | EngineStateInput) {
     if ("version" in source) {
+      this.#rehearsalPolicy = deepFreeze(source.rehearsalPolicy);
       this.#worldHistory = source.worldHistory.map((revision) => deepFreeze(revision));
       this.#planHistory = source.planHistory.map((revision) => deepFreeze(revision));
       this.#activityLedger = source.activityLedger.map((entry) => deepFreeze(entry));
+      this.#rehearsalHistory = source.rehearsalHistory.map((artifact) => deepFreeze(artifact));
       this.#approvalRequests = source.approvalRequests.map((request) => deepFreeze(request));
       this.#approvals = source.approvals.map((approval) => deepFreeze(approval));
       return;
     }
 
     const seed = source;
+    this.#rehearsalPolicy = deepFreeze(seed.rehearsalPolicy);
     const world = deepFreeze({
       revision: 1,
       snapshot: seed.world,
@@ -308,6 +372,7 @@ export class ShiftEngine {
     this.#worldHistory = [world];
     this.#planHistory = [plan];
     this.#activityLedger = [activity];
+    this.#rehearsalHistory = [];
     this.#approvalRequests = [];
     this.#approvals = [];
   }
@@ -321,7 +386,31 @@ export class ShiftEngine {
     const parsed = parseBoundary(EngineStateSchema, input);
     if (!parsed.ok) return parsed;
 
+    const worldsByRevision = new Map(
+      parsed.value.worldHistory.map((world) => [world.revision, world]),
+    );
     const plansByRevision = new Map(parsed.value.planHistory.map((plan) => [plan.revision, plan]));
+    const rehearsalDigestChecks = await Promise.all(
+      parsed.value.rehearsalHistory.map(async (artifact) => {
+        const world = worldsByRevision.get(artifact.worldRevision);
+        const plan = plansByRevision.get(artifact.planRevision);
+        return world && plan
+          ? (await digestRehearsalArtifact(world, plan, artifact)) === artifact.resultDigest
+          : false;
+      }),
+    );
+    const invalidRehearsalIndex = rehearsalDigestChecks.findIndex((matches) => !matches);
+    if (invalidRehearsalIndex >= 0) {
+      return failure({
+        code: "validation_failed",
+        issues: [
+          {
+            path: ["rehearsalHistory", invalidRehearsalIndex, "resultDigest"],
+            message: "Rehearsal digest does not match its persisted artifact and fingerprint.",
+          },
+        ],
+      });
+    }
     const digestChecks = await Promise.all(
       parsed.value.approvalRequests.map(async (request) => {
         const plan = plansByRevision.get(request.planRevision);
@@ -352,6 +441,10 @@ export class ShiftEngine {
     return this.#planHistory[this.#planHistory.length - 1] as PlanRevision;
   }
 
+  get rehearsalPolicy(): RehearsalPolicy {
+    return this.#rehearsalPolicy;
+  }
+
   get worldHistory(): readonly WorldRevision[] {
     return deepFreeze([...this.#worldHistory]);
   }
@@ -364,6 +457,10 @@ export class ShiftEngine {
     return deepFreeze([...this.#activityLedger]);
   }
 
+  get rehearsalHistory(): readonly RehearsalArtifact[] {
+    return deepFreeze([...this.#rehearsalHistory]);
+  }
+
   get approvalRequests(): readonly ApprovalRequest[] {
     return deepFreeze([...this.#approvalRequests]);
   }
@@ -374,10 +471,12 @@ export class ShiftEngine {
 
   exportState(): EngineState {
     return deepFreeze({
-      version: 1 as const,
+      version: 2 as const,
+      rehearsalPolicy: this.#rehearsalPolicy,
       worldHistory: [...this.#worldHistory],
       planHistory: [...this.#planHistory],
       activityLedger: [...this.#activityLedger],
+      rehearsalHistory: [...this.#rehearsalHistory],
       approvalRequests: [...this.#approvalRequests],
       approvals: [...this.#approvals],
     });
@@ -390,6 +489,7 @@ export class ShiftEngine {
       worldHistoryLength: this.#worldHistory.length,
       planHistoryLength: this.#planHistory.length,
       ledgerLength: this.#activityLedger.length,
+      rehearsalCount: this.#rehearsalHistory.length,
       approvalRequestCount: this.#approvalRequests.length,
       approvalCount: this.#approvals.length,
     });
@@ -453,6 +553,26 @@ export class ShiftEngine {
     return undefined;
   }
 
+  private currentAcceptedBaselineRehearsal(): DomainResult<RehearsalArtifact> {
+    const currentBaseline = this.#rehearsalHistory.filter(
+      (artifact) =>
+        artifact.worldRevision === this.world.revision &&
+        artifact.planRevision === this.plan.revision &&
+        artifact.rehearsalPolicyId === this.#rehearsalPolicy.id &&
+        artifact.rehearsalPolicyVersion === this.#rehearsalPolicy.version &&
+        artifact.baselineEligible,
+    );
+    const accepted = [...currentBaseline].reverse().find(isAcceptedRehearsal);
+    return accepted
+      ? success(accepted)
+      : failure({
+          code: "rehearsal_required",
+          worldRevision: this.world.revision,
+          planRevision: this.plan.revision,
+          reason: currentBaseline.length > 0 ? "rejected" : "missing",
+        });
+  }
+
   private makeActivity(values: Omit<ActivityEntry, "id" | "sequence">): ActivityEntry {
     const sequence = this.#activityLedger.length + 1;
     return deepFreeze({ ...values, id: nextActivityId(sequence), sequence }) as ActivityEntry;
@@ -479,6 +599,20 @@ export class ShiftEngine {
       });
     }
 
+    const rehearsal = this.currentAcceptedBaselineRehearsal();
+    if (!rehearsal.ok) {
+      const reason =
+        rehearsal.error.code === "rehearsal_required" ? rehearsal.error.reason : "missing";
+      return deepFreeze({
+        status: "rehearsal_required" as const,
+        worldRevision: this.world.revision,
+        planRevision: this.plan.revision,
+        planWorldRevision: this.plan.worldRevision,
+        conflicts,
+        rehearsalFailureReason: reason,
+      });
+    }
+
     const approval = [...this.#approvals]
       .reverse()
       .find(
@@ -486,6 +620,9 @@ export class ShiftEngine {
           candidate.worldRevision === this.world.revision &&
           candidate.planRevision === this.plan.revision,
       );
+    const approvalRehearsal = approval
+      ? this.#rehearsalHistory.find((candidate) => candidate.id === approval.rehearsalArtifactId)
+      : undefined;
 
     return approval
       ? deepFreeze({
@@ -494,6 +631,7 @@ export class ShiftEngine {
           planRevision: this.plan.revision,
           planWorldRevision: this.plan.worldRevision,
           conflicts,
+          rehearsal: approvalRehearsal ?? rehearsal.value,
           approval,
         })
       : deepFreeze({
@@ -502,6 +640,7 @@ export class ShiftEngine {
           planRevision: this.plan.revision,
           planWorldRevision: this.plan.worldRevision,
           conflicts,
+          rehearsal: rehearsal.value,
         });
   }
 
@@ -600,7 +739,10 @@ export class ShiftEngine {
     const assumptions = this.plan.snapshot.assumptions.map((assumption): Assumption =>
       assumption.id === command.assumptionId
         ? deepFreeze({
-            ...assumption,
+            id: assumption.id,
+            text: assumption.text,
+            critical: assumption.critical,
+            status: "unverified" as const,
             evidence: [
               ...assumption.evidence,
               {
@@ -763,6 +905,8 @@ export class ShiftEngine {
     if (stalePlan) return failure(stalePlan);
     const conflicts = detectConflicts(this.world, this.plan);
     if (conflicts.length > 0) return failure({ code: "plan_not_ready", conflicts });
+    const rehearsal = this.currentAcceptedBaselineRehearsal();
+    if (!rehearsal.ok) return rehearsal;
 
     const digest = await digestPlanRevision(this.plan);
     const changed = this.guardRevisions(
@@ -778,6 +922,7 @@ export class ShiftEngine {
       worldRevision: this.world.revision,
       planRevision: this.plan.revision,
       planDigest: digest,
+      rehearsalArtifactId: rehearsal.value.id,
       requestedAt: command.occurredAt,
       requestedBy: command.actor,
       note: command.note,
@@ -823,6 +968,25 @@ export class ShiftEngine {
     if (existing) return failure({ code: "already_approved", approvalId: existing.id });
     const conflicts = detectConflicts(this.world, this.plan);
     if (conflicts.length > 0) return failure({ code: "plan_not_ready", conflicts });
+    const rehearsal = this.#rehearsalHistory.find(
+      (candidate) => candidate.id === request.rehearsalArtifactId,
+    );
+    if (
+      !rehearsal ||
+      rehearsal.worldRevision !== this.world.revision ||
+      rehearsal.planRevision !== this.plan.revision ||
+      rehearsal.rehearsalPolicyId !== this.#rehearsalPolicy.id ||
+      rehearsal.rehearsalPolicyVersion !== this.#rehearsalPolicy.version ||
+      !rehearsal.baselineEligible ||
+      !isAcceptedRehearsal(rehearsal)
+    ) {
+      return failure({
+        code: "rehearsal_required",
+        worldRevision: this.world.revision,
+        planRevision: this.plan.revision,
+        reason: rehearsal ? "rejected" : "missing",
+      });
+    }
 
     const digest = await digestPlanRevision(this.plan);
     const changed = this.guardRevisions(
@@ -830,6 +994,8 @@ export class ShiftEngine {
       command.expectedPlanRevision,
     );
     if (changed) return failure(changed);
+    const changedPlan = this.guardFreshPlan();
+    if (changedPlan) return failure(changedPlan);
     if (request.planDigest !== digest) {
       return failure({ code: "approval_request_stale", requestId: request.id });
     }
@@ -842,6 +1008,7 @@ export class ShiftEngine {
       worldRevision: this.world.revision,
       planRevision: this.plan.revision,
       planDigest: digest,
+      rehearsalArtifactId: request.rehearsalArtifactId,
       approvedAt: command.occurredAt,
       approvedBy: { ...command.actor, kind: "human" as const },
       note: command.note,
@@ -861,24 +1028,34 @@ export class ShiftEngine {
     return success(approval);
   }
 
-  rehearse(input: unknown): DomainResult<RehearsalResult> {
+  async rehearse(input: unknown): Promise<DomainResult<RehearsalResult>> {
     const parsed = parseBoundary(RehearseCommandSchema, input);
     if (!parsed.ok) return parsed;
     const command: RehearseCommand = parsed.value;
     const stale = this.guardRevisions(command.expectedWorldRevision, command.expectedPlanRevision);
     if (stale) return failure(stale);
+    const stalePlan = this.guardFreshPlan();
+    if (stalePlan) return failure(stalePlan);
+    if (this.#rehearsalHistory.length >= 10_000) {
+      return failure({
+        code: "invalid_operation",
+        message: "Rehearsal history has reached its persisted limit.",
+      });
+    }
 
-    const conflicts = detectConflicts(this.world, this.plan);
+    const world = this.world;
+    const plan = this.plan;
+    const conflicts = detectConflicts(world, plan);
     const random = createRandom(
       stableHash32({
-        world: this.world,
-        plan: this.plan,
+        world,
+        plan,
         scenario: command.scenario,
         seed: command.seed,
       }) ^ command.seed,
     );
-    const shiftStart = this.world.snapshot.shift.startAt;
-    const tasks = [...this.plan.snapshot.tasks].sort(
+    const shiftStart = world.snapshot.shift.startAt;
+    const tasks = [...plan.snapshot.tasks].sort(
       (left, right) =>
         Date.parse(left.startAt) - Date.parse(right.startAt) || left.id.localeCompare(right.id),
     );
@@ -898,7 +1075,31 @@ export class ShiftEngine {
       }
     }
 
+    const staticBlockersByTask = new Map<string, Set<string>>();
+    for (const item of conflicts) {
+      for (const taskId of item.taskIds) {
+        const blockers = staticBlockersByTask.get(taskId) ?? new Set<string>();
+        blockers.add(`conflict:${item.code}`);
+        staticBlockersByTask.set(taskId, blockers);
+      }
+    }
+    let propagated = true;
+    while (propagated) {
+      propagated = false;
+      for (const task of tasks) {
+        for (const dependencyId of task.dependsOnTaskIds) {
+          if (!staticBlockersByTask.has(dependencyId)) continue;
+          const blockers = staticBlockersByTask.get(task.id) ?? new Set<string>();
+          const sizeBefore = blockers.size;
+          blockers.add(`blocked_dependency:${dependencyId}`);
+          staticBlockersByTask.set(task.id, blockers);
+          if (blockers.size > sizeBefore) propagated = true;
+        }
+      }
+    }
+
     const endByTask = new Map<string, number>();
+    const statusByTask = new Map<string, "completed" | "blocked">();
     let completedTasks = 0;
     let blockedTasks = 0;
     let lateMinutes = 0;
@@ -917,30 +1118,23 @@ export class ShiftEngine {
         plannedStart + disruptionDelay + deterministicVariance,
         dependencyEnd,
       );
-      const blockingReasons: string[] = conflicts
-        .filter(
-          (item) =>
-            item.taskIds.includes(task.id) &&
-            [
-              "closed_zone",
-              "unreachable_zone",
-              "invalid_reference",
-              "missing_required_skill",
-              "missing_required_checkpoint",
-              "person_unavailable",
-              "asset_unavailable",
-            ].includes(item.code),
-        )
-        .map((item) => item.code);
+      const blockingReasons = new Set(staticBlockersByTask.get(task.id) ?? []);
+      for (const dependencyId of task.dependsOnTaskIds) {
+        if (statusByTask.get(dependencyId) === "blocked") {
+          blockingReasons.add(`blocked_dependency:${dependencyId}`);
+        }
+      }
       if (task.zoneId) {
         const closureMinute = zoneClosures.get(task.zoneId);
         if (closureMinute !== undefined && startMinute + duration > closureMinute) {
-          blockingReasons.push("scenario_zone_closure");
+          blockingReasons.add(`scenario_zone_closure:${task.zoneId}`);
         }
       }
-      const blocked = blockingReasons.length > 0;
+      const blockers = [...blockingReasons].sort();
+      const blocked = blockers.length > 0;
       const endMinute = blocked ? startMinute : startMinute + duration;
       endByTask.set(task.id, endMinute);
+      statusByTask.set(task.id, blocked ? "blocked" : "completed");
 
       if (blocked) {
         blockedTasks += 1;
@@ -948,7 +1142,7 @@ export class ShiftEngine {
         completedTasks += 1;
         lateMinutes += Math.max(0, endMinute - plannedEnd);
         if (task.demandId) {
-          const demand = this.world.snapshot.shift.demands.find(
+          const demand = world.snapshot.shift.demands.find(
             (candidate) => candidate.id === task.demandId,
           );
           if (demand && endMinute > minutesFrom(shiftStart, demand.deadline)) {
@@ -962,26 +1156,26 @@ export class ShiftEngine {
         status: blocked ? ("blocked" as const) : ("completed" as const),
         startMinute,
         endMinute,
+        blockers,
         note: blocked
-          ? `Blocked: ${[...new Set(blockingReasons)].sort().join(", ")}.`
+          ? truncateText(`Blocked: ${blockers.join(", ")}.`, 300)
           : `Completed with ${disruptionDelay + deterministicVariance} minute(s) of modeled delay.`,
       };
     });
-    const runHash = stableHash32({
-      worldRevision: this.world.revision,
-      planRevision: this.plan.revision,
+    const globalBlockers = conflicts.filter((item) => item.taskIds.length === 0);
+    const baselineEligible =
+      command.seed === this.#rehearsalPolicy.seed &&
+      canonicalJson(command.scenario) === canonicalJson(this.#rehearsalPolicy.scenario);
+    const digestSource: RehearsalDigestSource = {
+      worldRevision: world.revision,
+      planRevision: plan.revision,
       scenario: command.scenario,
       seed: command.seed,
-      trace,
-    })
-      .toString(16)
-      .padStart(8, "0");
-    const result = RehearsalResultSchema.parse({
-      runId: `rehearsal-${runHash}`,
-      worldRevision: this.world.revision,
-      planRevision: this.plan.revision,
-      scenarioId: command.scenario.id,
-      seed: command.seed,
+      actor: command.actor,
+      occurredAt: command.occurredAt,
+      rehearsalPolicyId: this.#rehearsalPolicy.id,
+      rehearsalPolicyVersion: this.#rehearsalPolicy.version,
+      baselineEligible,
       metrics: {
         taskCount: tasks.length,
         completedTasks,
@@ -991,9 +1185,43 @@ export class ShiftEngine {
         blockingConflicts: conflicts.length,
       },
       trace,
-    }) as RehearsalResult;
+      globalBlockers,
+    };
+    const resultDigest = await digestRehearsalArtifact(world, plan, digestSource);
+    const changed = this.guardRevisions(
+      command.expectedWorldRevision,
+      command.expectedPlanRevision,
+    );
+    if (changed) return failure(changed);
+    const changedPlan = this.guardFreshPlan();
+    if (changedPlan) return failure(changedPlan);
+    if (this.#rehearsalHistory.length >= 10_000) {
+      return failure({
+        code: "invalid_operation",
+        message: "Rehearsal history has reached its persisted limit.",
+      });
+    }
 
-    return success(deepFreeze(result));
+    const result = RehearsalArtifactSchema.parse({
+      id: `rehearsal-artifact-${this.#rehearsalHistory.length + 1}`,
+      runId: `rehearsal-${resultDigest}`,
+      resultDigest,
+      ...digestSource,
+    }) as RehearsalArtifact;
+    deepFreeze(result);
+    const activity = this.makeActivity({
+      occurredAt: command.occurredAt,
+      actor: command.actor,
+      type: "rehearsal_recorded",
+      summary: `${baselineEligible ? "Baseline" : "What-if"} rehearsal ${result.id} recorded for world ${world.revision}, plan ${plan.revision}.`,
+      worldRevision: world.revision,
+      planRevision: plan.revision,
+      rehearsalArtifactId: result.id,
+    });
+
+    this.#rehearsalHistory.push(result);
+    this.#activityLedger.push(activity);
+    return success(result);
   }
 
   async generateBriefing(input: unknown): Promise<DomainResult<Briefing>> {
@@ -1015,6 +1243,12 @@ export class ShiftEngine {
           candidate.planRevision === this.plan.revision,
       );
     if (!approval) return failure({ code: "approval_required" });
+    const rehearsal = this.#rehearsalHistory.find(
+      (candidate) => candidate.id === approval.rehearsalArtifactId,
+    );
+    if (!rehearsal || !isAcceptedRehearsal(rehearsal) || !rehearsal.baselineEligible) {
+      return failure({ code: "approval_required" });
+    }
 
     const digest = await digestPlanRevision(this.plan);
     const changed = this.guardRevisions(
@@ -1056,7 +1290,7 @@ export class ShiftEngine {
     const title = `${shift.siteName} — ${this.plan.snapshot.title}`;
     const shiftWindow = `${shift.startAt} to ${shift.endAt} (${shift.timezone})`;
     const objective = this.plan.snapshot.objective;
-    const approvalText = `Approved by ${approval.approvedBy.name} at ${approval.approvedAt}.`;
+    const approvalText = `Approved by ${approval.approvedBy.name} at ${approval.approvedAt} after ${rehearsal.id} under policy ${rehearsal.rehearsalPolicyId} v${rehearsal.rehearsalPolicyVersion}.`;
     const renderedText = [
       title,
       `Shift: ${shiftWindow}`,
@@ -1143,7 +1377,7 @@ export class ShiftEngine {
         kind: "plan",
         fromRevision: before,
         toRevision: revision,
-        label: `Undo ${change.label}`,
+        label: `Undo: ${change.label}`,
       },
       compensatesActivityId: target.id,
     });

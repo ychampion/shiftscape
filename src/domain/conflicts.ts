@@ -308,6 +308,34 @@ function addDependencyAndRequirementConflicts(
   }
 }
 
+function addDemandAllocationConflicts(
+  found: Map<string, Conflict>,
+  world: WorldRevision,
+  tasks: readonly PlanTask[],
+): void {
+  for (const demand of world.snapshot.shift.demands) {
+    const allocations = tasks.filter((task) => task.demandId === demand.id);
+    const allocatedQuantity = allocations.reduce((total, task) => total + (task.quantity ?? 0), 0);
+    if (allocatedQuantity < demand.quantity) {
+      const item = conflict(
+        "demand_under_allocated",
+        `Demand "${demand.description}" allocates ${allocatedQuantity} of ${demand.quantity} required units.`,
+        allocations.map((task) => task.id),
+        [demand.id],
+      );
+      found.set(item.id, item);
+    } else if (allocatedQuantity > demand.quantity) {
+      const item = conflict(
+        "demand_over_allocated",
+        `Demand "${demand.description}" allocates ${allocatedQuantity} units, exceeding the required ${demand.quantity}.`,
+        allocations.map((task) => task.id),
+        [demand.id],
+      );
+      found.set(item.id, item);
+    }
+  }
+}
+
 export function detectConflicts(world: WorldRevision, plan: PlanRevision): readonly Conflict[] {
   const found = new Map<string, Conflict>();
   const tasks = plan.snapshot.tasks;
@@ -318,6 +346,7 @@ export function detectConflicts(world: WorldRevision, plan: PlanRevision): reado
   addResourceBookingConflicts(found, world, tasks);
   addZoneCapacityConflicts(found, world, tasks);
   addDependencyAndRequirementConflicts(found, world, plan);
+  addDemandAllocationConflicts(found, world, tasks);
 
   for (const assumption of plan.snapshot.assumptions) {
     if (assumption.critical && assumption.status === "unverified") {

@@ -10,6 +10,14 @@ export type DeepReadonly<T> = T extends (...args: never[]) => unknown
 
 const boundedText = (maximum: number) => z.string().trim().min(1).max(maximum);
 const boundedList = <T extends z.ZodType>(item: T, maximum: number) => z.array(item).max(maximum);
+const ApprovalNoteSchema = z.string().trim().max(500);
+
+export const HttpsUrlSchema = z
+  .url()
+  .max(500)
+  .refine((value) => new URL(value).protocol === "https:", {
+    message: "sourceUri must use HTTPS.",
+  });
 
 function duplicateIdIndices(items: readonly { id: string }[]): number[] {
   const seen = new Set<string>();
@@ -167,7 +175,7 @@ export const AssumptionEvidenceSchema = z
   .object({
     id: IdentifierSchema,
     summary: boundedText(500),
-    sourceUri: z.url().max(500),
+    sourceUri: HttpsUrlSchema.optional(),
     attachedAt: TimestampSchema,
     attachedBy: ActorSchema,
   })
@@ -229,6 +237,20 @@ export const PlanTaskSchema = z
         path: ["endAt"],
       });
     }
+    if (task.demandId !== undefined && task.quantity === undefined) {
+      context.addIssue({
+        code: "custom",
+        message: "quantity is required when demandId is provided",
+        path: ["quantity"],
+      });
+    }
+    if (task.quantity !== undefined && task.demandId === undefined) {
+      context.addIssue({
+        code: "custom",
+        message: "demandId is required when quantity is provided",
+        path: ["demandId"],
+      });
+    }
   });
 
 export const PlanSnapshotSchema = z
@@ -288,6 +310,8 @@ export const ConflictCodeSchema = z.enum([
   "missing_required_skill",
   "missing_required_checkpoint",
   "deadline_breach",
+  "demand_under_allocated",
+  "demand_over_allocated",
   "unverified_critical_assumption",
   "invalid_reference",
   "person_unavailable",
@@ -305,6 +329,171 @@ export const ConflictSchema = z
   })
   .strict();
 
+export const TaskDelayDisruptionSchema = z
+  .object({
+    type: z.literal("task_delay"),
+    taskId: IdentifierSchema,
+    delayMinutes: z
+      .number()
+      .int()
+      .min(1)
+      .max(12 * 60),
+  })
+  .strict();
+
+export const ZoneClosureDisruptionSchema = z
+  .object({
+    type: z.literal("zone_closure"),
+    zoneId: IdentifierSchema,
+    atMinute: z
+      .number()
+      .int()
+      .min(0)
+      .max(24 * 60),
+  })
+  .strict();
+
+export const ScenarioSchema = z
+  .object({
+    id: IdentifierSchema,
+    name: boundedText(160),
+    disruptions: boundedList(
+      z.discriminatedUnion("type", [TaskDelayDisruptionSchema, ZoneClosureDisruptionSchema]),
+      40,
+    ),
+  })
+  .strict();
+
+export const RehearsalPolicySchema = z
+  .object({
+    id: IdentifierSchema,
+    version: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+    scenario: ScenarioSchema,
+    seed: z.number().int().min(0).max(0xffff_ffff),
+  })
+  .strict();
+
+export const RehearsalTraceEntrySchema = z
+  .object({
+    taskId: IdentifierSchema,
+    status: z.enum(["completed", "blocked"]),
+    startMinute: z.number().int(),
+    endMinute: z.number().int(),
+    blockers: boundedList(boundedText(300), 80),
+    note: boundedText(300),
+  })
+  .strict()
+  .superRefine((entry, context) => {
+    if (entry.status === "blocked" && entry.blockers.length === 0) {
+      context.addIssue({
+        code: "custom",
+        message: "Blocked rehearsal tasks must identify at least one blocker.",
+        path: ["blockers"],
+      });
+    }
+    if (entry.status === "completed" && entry.blockers.length > 0) {
+      context.addIssue({
+        code: "custom",
+        message: "Completed rehearsal tasks cannot retain blockers.",
+        path: ["blockers"],
+      });
+    }
+  });
+
+export const RehearsalMetricsSchema = z
+  .object({
+    taskCount: z.number().int().min(0).max(300),
+    completedTasks: z.number().int().min(0).max(300),
+    blockedTasks: z.number().int().min(0).max(300),
+    lateMinutes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+    deadlineBreaches: z.number().int().min(0).max(300),
+    blockingConflicts: z.number().int().min(0).max(100_000),
+  })
+  .strict();
+
+export const RehearsalArtifactSchema = z
+  .object({
+    id: IdentifierSchema,
+    runId: IdentifierSchema,
+    resultDigest: z.string().regex(/^[a-f0-9]{64}$/),
+    worldRevision: RevisionSchema,
+    planRevision: RevisionSchema,
+    scenario: ScenarioSchema,
+    seed: z.number().int().min(0).max(0xffff_ffff),
+    actor: ActorSchema,
+    occurredAt: TimestampSchema,
+    rehearsalPolicyId: IdentifierSchema,
+    rehearsalPolicyVersion: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+    baselineEligible: z.boolean(),
+    metrics: RehearsalMetricsSchema,
+    trace: boundedList(RehearsalTraceEntrySchema, 300),
+    globalBlockers: boundedList(ConflictSchema, 500),
+  })
+  .strict()
+  .superRefine((artifact, context) => {
+    if (artifact.runId !== `rehearsal-${artifact.resultDigest}`) {
+      context.addIssue({
+        code: "custom",
+        message: "runId must be derived from the full rehearsal result digest.",
+        path: ["runId"],
+      });
+    }
+    if (
+      artifact.metrics.taskCount !== artifact.trace.length ||
+      artifact.metrics.completedTasks + artifact.metrics.blockedTasks !== artifact.metrics.taskCount
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "Rehearsal task metrics must match the persisted trace.",
+        path: ["metrics"],
+      });
+    }
+    const completed = artifact.trace.filter((entry) => entry.status === "completed").length;
+    const blocked = artifact.trace.filter((entry) => entry.status === "blocked").length;
+    if (
+      completed !== artifact.metrics.completedTasks ||
+      blocked !== artifact.metrics.blockedTasks
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "Rehearsal status metrics must match the persisted trace.",
+        path: ["metrics"],
+      });
+    }
+    if (artifact.metrics.deadlineBreaches > artifact.metrics.completedTasks) {
+      context.addIssue({
+        code: "custom",
+        message: "Deadline breaches cannot exceed completed rehearsal tasks.",
+        path: ["metrics", "deadlineBreaches"],
+      });
+    }
+    for (const index of duplicateIdIndices(artifact.trace.map((entry) => ({ id: entry.taskId })))) {
+      context.addIssue({
+        code: "custom",
+        message: "Rehearsal trace task identities must be unique.",
+        path: ["trace", index, "taskId"],
+      });
+    }
+    artifact.globalBlockers.forEach((blocker, index) => {
+      if (blocker.taskIds.length > 0) {
+        context.addIssue({
+          code: "custom",
+          message: "Global rehearsal blockers cannot reference individual tasks.",
+          path: ["globalBlockers", index, "taskIds"],
+        });
+      }
+    });
+    if (artifact.metrics.blockingConflicts < artifact.globalBlockers.length) {
+      context.addIssue({
+        code: "custom",
+        message: "Blocking conflict metrics cannot omit global blockers.",
+        path: ["metrics", "blockingConflicts"],
+      });
+    }
+  });
+
+export const RehearsalResultSchema = RehearsalArtifactSchema;
+
 export const ReversibleChangeSchema = z
   .object({
     kind: z.literal("plan"),
@@ -321,6 +510,7 @@ export const ActivityTypeSchema = z.enum([
   "assumption_evidence_attached",
   "assumption_verified",
   "checkpoint_completed",
+  "rehearsal_recorded",
   "approval_requested",
   "plan_approved",
   "undo_applied",
@@ -336,10 +526,58 @@ export const ActivityEntrySchema = z
     summary: boundedText(400),
     worldRevision: RevisionSchema,
     planRevision: RevisionSchema.optional(),
+    rehearsalArtifactId: IdentifierSchema.optional(),
     reversibleChange: ReversibleChangeSchema.optional(),
     compensatesActivityId: IdentifierSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((entry, context) => {
+    const reversibleTypes = new Set([
+      "plan_revised",
+      "assumption_evidence_attached",
+      "assumption_verified",
+      "checkpoint_completed",
+      "undo_applied",
+    ]);
+    if (entry.reversibleChange && !reversibleTypes.has(entry.type)) {
+      context.addIssue({
+        code: "custom",
+        message: "Only plan-changing activity may carry reversible metadata.",
+        path: ["reversibleChange"],
+      });
+    }
+    if (entry.type === "rehearsal_recorded" && !entry.rehearsalArtifactId) {
+      context.addIssue({
+        code: "custom",
+        message: "Rehearsal activity must reference its persisted artifact.",
+        path: ["rehearsalArtifactId"],
+      });
+    }
+    if (entry.type !== "rehearsal_recorded" && entry.rehearsalArtifactId) {
+      context.addIssue({
+        code: "custom",
+        message: "Only rehearsal activity may reference a rehearsal artifact.",
+        path: ["rehearsalArtifactId"],
+      });
+    }
+    if (entry.compensatesActivityId && !entry.reversibleChange) {
+      context.addIssue({
+        code: "custom",
+        message: "A compensation activity must itself be a reversible plan change.",
+        path: ["reversibleChange"],
+      });
+    }
+    if (
+      (entry.type === "undo_applied" && !entry.compensatesActivityId) ||
+      (entry.type !== "undo_applied" && entry.compensatesActivityId)
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "Only undo activity may carry one compensation target.",
+        path: ["compensatesActivityId"],
+      });
+    }
+  });
 
 export const ApprovalRequestSchema = z
   .object({
@@ -347,9 +585,10 @@ export const ApprovalRequestSchema = z
     worldRevision: RevisionSchema,
     planRevision: RevisionSchema,
     planDigest: z.string().regex(/^[a-f0-9]{64}$/),
+    rehearsalArtifactId: IdentifierSchema,
     requestedAt: TimestampSchema,
     requestedBy: ActorSchema,
-    note: boundedText(500),
+    note: ApprovalNoteSchema,
   })
   .strict();
 
@@ -360,18 +599,34 @@ export const ApprovalArtifactSchema = z
     worldRevision: RevisionSchema,
     planRevision: RevisionSchema,
     planDigest: z.string().regex(/^[a-f0-9]{64}$/),
+    rehearsalArtifactId: IdentifierSchema,
     approvedAt: TimestampSchema,
     approvedBy: HumanActorSchema,
-    note: boundedText(500),
+    note: ApprovalNoteSchema,
   })
   .strict();
 
+function sameStructuredValue(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function hasAcceptedRehearsalMetrics(artifact: z.infer<typeof RehearsalArtifactSchema>): boolean {
+  return (
+    artifact.metrics.blockingConflicts === 0 &&
+    artifact.metrics.blockedTasks === 0 &&
+    artifact.metrics.deadlineBreaches === 0 &&
+    artifact.globalBlockers.length === 0
+  );
+}
+
 export const EngineStateSchema = z
   .object({
-    version: z.literal(1),
+    version: z.literal(2),
+    rehearsalPolicy: RehearsalPolicySchema,
     worldHistory: boundedList(WorldRevisionSchema, 10_000).min(1),
     planHistory: boundedList(PlanRevisionSchema, 10_000).min(1),
     activityLedger: boundedList(ActivityEntrySchema, 50_000).min(1),
+    rehearsalHistory: boundedList(RehearsalArtifactSchema, 10_000),
     approvalRequests: boundedList(ApprovalRequestSchema, 10_000),
     approvals: boundedList(ApprovalArtifactSchema, 10_000),
   })
@@ -384,7 +639,13 @@ export const EngineStateSchema = z
     const activityIndexById = new Map(
       state.activityLedger.map((entry, index) => [entry.id, index]),
     );
+    const rehearsalArtifactsById = new Map(
+      state.rehearsalHistory.map((artifact) => [artifact.id, artifact]),
+    );
     const requestsById = new Map(state.approvalRequests.map((request) => [request.id, request]));
+    const reversibleActivitiesByToRevision = new Map<number, number[]>();
+    const rehearsalActivityCounts = new Map<string, number>();
+    const compensationCounts = new Map<string, number>();
     state.worldHistory.forEach((revision, index) => {
       if (revision.revision !== index + 1) {
         context.addIssue({
@@ -432,8 +693,64 @@ export const EngineStateSchema = z
           path: ["activityLedger", index, "planRevision"],
         });
       }
+      if (entry.reversibleChange) {
+        const change = entry.reversibleChange;
+        const fromPlan = plansByRevision.get(change.fromRevision);
+        const toPlan = plansByRevision.get(change.toRevision);
+        const revisionsAreExact =
+          fromPlan !== undefined &&
+          toPlan !== undefined &&
+          change.toRevision === change.fromRevision + 1 &&
+          entry.planRevision === change.toRevision;
+        if (!revisionsAreExact) {
+          context.addIssue({
+            code: "custom",
+            message:
+              "Reversible plan metadata must reference adjacent persisted revisions and its exact resulting plan revision.",
+            path: ["activityLedger", index, "reversibleChange"],
+          });
+        } else if (
+          toPlan.worldRevision !== entry.worldRevision ||
+          toPlan.createdAt !== entry.occurredAt ||
+          !sameStructuredValue(toPlan.createdBy, entry.actor) ||
+          toPlan.reason !== change.label
+        ) {
+          context.addIssue({
+            code: "custom",
+            message: "Reversible activity metadata must align with its persisted plan revision.",
+            path: ["activityLedger", index, "reversibleChange"],
+          });
+        }
+        const activityIndices = reversibleActivitiesByToRevision.get(change.toRevision) ?? [];
+        activityIndices.push(index);
+        reversibleActivitiesByToRevision.set(change.toRevision, activityIndices);
+      }
+      if (entry.rehearsalArtifactId) {
+        const artifact = rehearsalArtifactsById.get(entry.rehearsalArtifactId);
+        rehearsalActivityCounts.set(
+          entry.rehearsalArtifactId,
+          (rehearsalActivityCounts.get(entry.rehearsalArtifactId) ?? 0) + 1,
+        );
+        if (
+          !artifact ||
+          entry.worldRevision !== artifact.worldRevision ||
+          entry.planRevision !== artifact.planRevision ||
+          entry.occurredAt !== artifact.occurredAt ||
+          !sameStructuredValue(entry.actor, artifact.actor)
+        ) {
+          context.addIssue({
+            code: "custom",
+            message: "Rehearsal activity must match its exact persisted artifact.",
+            path: ["activityLedger", index, "rehearsalArtifactId"],
+          });
+        }
+      }
       if (entry.compensatesActivityId) {
         const compensatedIndex = activityIndexById.get(entry.compensatesActivityId) ?? -1;
+        compensationCounts.set(
+          entry.compensatesActivityId,
+          (compensationCounts.get(entry.compensatesActivityId) ?? 0) + 1,
+        );
         if (
           compensatedIndex < 0 ||
           compensatedIndex >= index ||
@@ -444,7 +761,120 @@ export const EngineStateSchema = z
             message: "A compensation must reference an earlier reversible activity.",
             path: ["activityLedger", index, "compensatesActivityId"],
           });
+        } else {
+          const target = state.activityLedger[compensatedIndex];
+          const targetChange = target?.reversibleChange;
+          const compensationChange = entry.reversibleChange;
+          const restoredPlan = compensationChange
+            ? plansByRevision.get(compensationChange.toRevision)
+            : undefined;
+          const targetSource = targetChange
+            ? plansByRevision.get(targetChange.fromRevision)
+            : undefined;
+          if (
+            !targetChange ||
+            !compensationChange ||
+            compensationChange.fromRevision !== targetChange.toRevision ||
+            !restoredPlan ||
+            !targetSource ||
+            !sameStructuredValue(restoredPlan.snapshot, targetSource.snapshot)
+          ) {
+            context.addIssue({
+              code: "custom",
+              message: "A compensation must exactly restore the target change's prior plan.",
+              path: ["activityLedger", index, "compensatesActivityId"],
+            });
+          }
         }
+      }
+    });
+    for (let planRevision = 2; planRevision <= state.planHistory.length; planRevision += 1) {
+      const activityIndices = reversibleActivitiesByToRevision.get(planRevision) ?? [];
+      if (activityIndices.length !== 1) {
+        context.addIssue({
+          code: "custom",
+          message: "Every appended plan revision must have one exact reversible activity.",
+          path: ["planHistory", planRevision - 1],
+        });
+      }
+      const priorIndices = reversibleActivitiesByToRevision.get(planRevision - 1) ?? [];
+      if (
+        planRevision > 2 &&
+        activityIndices[0] !== undefined &&
+        priorIndices[0] !== undefined &&
+        activityIndices[0] <= priorIndices[0]
+      ) {
+        context.addIssue({
+          code: "custom",
+          message: "Reversible activities must follow plan revision order.",
+          path: ["activityLedger", activityIndices[0]],
+        });
+      }
+    }
+    for (const [activityId, count] of compensationCounts) {
+      if (count > 1) {
+        const duplicateIndex = state.activityLedger.findIndex(
+          (entry) => entry.compensatesActivityId === activityId,
+        );
+        context.addIssue({
+          code: "custom",
+          message: "A reversible activity can be compensated only once.",
+          path: ["activityLedger", duplicateIndex, "compensatesActivityId"],
+        });
+      }
+    }
+    state.rehearsalHistory.forEach((artifact, index) => {
+      if (artifact.id !== `rehearsal-artifact-${index + 1}`) {
+        context.addIssue({
+          code: "custom",
+          message: "Rehearsal artifact identities must be contiguous and ordered.",
+          path: ["rehearsalHistory", index, "id"],
+        });
+      }
+      const plan = plansByRevision.get(artifact.planRevision);
+      if (!plan || plan.worldRevision !== artifact.worldRevision) {
+        context.addIssue({
+          code: "custom",
+          message: "Rehearsal artifact references an unavailable plan fingerprint.",
+          path: ["rehearsalHistory", index],
+        });
+      } else {
+        const planTaskIds = [...plan.snapshot.tasks.map((task) => task.id)].sort();
+        const traceTaskIds = [...artifact.trace.map((entry) => entry.taskId)].sort();
+        if (!sameStructuredValue(planTaskIds, traceTaskIds)) {
+          context.addIssue({
+            code: "custom",
+            message: "Rehearsal trace must cover every task in its exact plan revision once.",
+            path: ["rehearsalHistory", index, "trace"],
+          });
+        }
+      }
+      const baselineEligible =
+        artifact.seed === state.rehearsalPolicy.seed &&
+        sameStructuredValue(artifact.scenario, state.rehearsalPolicy.scenario);
+      if (
+        artifact.rehearsalPolicyId !== state.rehearsalPolicy.id ||
+        artifact.rehearsalPolicyVersion !== state.rehearsalPolicy.version
+      ) {
+        context.addIssue({
+          code: "custom",
+          message: "Rehearsal artifact policy provenance must match the persisted policy.",
+          path: ["rehearsalHistory", index, "rehearsalPolicyId"],
+        });
+      }
+      if (artifact.baselineEligible !== baselineEligible) {
+        context.addIssue({
+          code: "custom",
+          message: "Rehearsal baseline eligibility must match the persisted policy exactly.",
+          path: ["rehearsalHistory", index, "baselineEligible"],
+        });
+      }
+      if ((rehearsalActivityCounts.get(artifact.id) ?? 0) !== 1) {
+        context.addIssue({
+          code: "custom",
+          message: "Every rehearsal artifact must have one exact activity record.",
+          path: ["rehearsalHistory", index, "id"],
+        });
       }
     });
     state.approvalRequests.forEach((request, index) => {
@@ -456,10 +886,19 @@ export const EngineStateSchema = z
         });
       }
       const plan = plansByRevision.get(request.planRevision);
-      if (!plan || plan.worldRevision !== request.worldRevision) {
+      const rehearsal = rehearsalArtifactsById.get(request.rehearsalArtifactId);
+      if (
+        !plan ||
+        plan.worldRevision !== request.worldRevision ||
+        !rehearsal ||
+        rehearsal.worldRevision !== request.worldRevision ||
+        rehearsal.planRevision !== request.planRevision ||
+        !rehearsal.baselineEligible ||
+        !hasAcceptedRehearsalMetrics(rehearsal)
+      ) {
         context.addIssue({
           code: "custom",
-          message: "Approval request references an unavailable plan fingerprint.",
+          message: "Approval request must reference an accepted baseline rehearsal fingerprint.",
           path: ["approvalRequests", index],
         });
       }
@@ -477,7 +916,8 @@ export const EngineStateSchema = z
         !request ||
         request.worldRevision !== approval.worldRevision ||
         request.planRevision !== approval.planRevision ||
-        request.planDigest !== approval.planDigest
+        request.planDigest !== approval.planDigest ||
+        request.rehearsalArtifactId !== approval.rehearsalArtifactId
       ) {
         context.addIssue({
           code: "custom",
@@ -543,6 +983,7 @@ export const EngineSeedSchema = z
   .object({
     world: WorldSnapshotSchema,
     plan: PlanSnapshotSchema,
+    rehearsalPolicy: RehearsalPolicySchema,
     actor: ActorSchema,
     occurredAt: TimestampSchema,
   })
@@ -575,7 +1016,7 @@ export const AttachAssumptionEvidenceCommandSchema = ExpectedWorldSchema.extend(
     .object({
       id: IdentifierSchema,
       summary: boundedText(500),
-      sourceUri: z.url().max(500),
+      sourceUri: HttpsUrlSchema.optional(),
     })
     .strict(),
 }).strict();
@@ -590,14 +1031,14 @@ export const CompleteCheckpointCommandSchema = ExpectedWorldSchema.extend({
 export const RequestApprovalCommandSchema = ExpectedWorldSchema.extend({
   ...ExpectedPlanFields,
   ...MutationMetadataFields,
-  note: boundedText(500),
+  note: ApprovalNoteSchema.default(""),
 }).strict();
 
 export const GrantApprovalCommandSchema = ExpectedWorldSchema.extend({
   ...ExpectedPlanFields,
   ...MutationMetadataFields,
   requestId: IdentifierSchema,
-  note: boundedText(500),
+  note: ApprovalNoteSchema.default(""),
 }).strict();
 
 export const UndoLatestCommandSchema = ExpectedWorldSchema.extend({
@@ -606,43 +1047,9 @@ export const UndoLatestCommandSchema = ExpectedWorldSchema.extend({
   targetChangeId: IdentifierSchema,
 }).strict();
 
-export const TaskDelayDisruptionSchema = z
-  .object({
-    type: z.literal("task_delay"),
-    taskId: IdentifierSchema,
-    delayMinutes: z
-      .number()
-      .int()
-      .min(1)
-      .max(12 * 60),
-  })
-  .strict();
-
-export const ZoneClosureDisruptionSchema = z
-  .object({
-    type: z.literal("zone_closure"),
-    zoneId: IdentifierSchema,
-    atMinute: z
-      .number()
-      .int()
-      .min(0)
-      .max(24 * 60),
-  })
-  .strict();
-
-export const ScenarioSchema = z
-  .object({
-    id: IdentifierSchema,
-    name: boundedText(160),
-    disruptions: boundedList(
-      z.discriminatedUnion("type", [TaskDelayDisruptionSchema, ZoneClosureDisruptionSchema]),
-      40,
-    ),
-  })
-  .strict();
-
 export const RehearseCommandSchema = ExpectedWorldSchema.extend({
   ...ExpectedPlanFields,
+  ...MutationMetadataFields,
   scenario: ScenarioSchema,
   seed: z.number().int().min(0).max(0xffff_ffff),
 }).strict();
@@ -650,37 +1057,6 @@ export const RehearseCommandSchema = ExpectedWorldSchema.extend({
 export const BriefingCommandSchema = ExpectedWorldSchema.extend({
   ...ExpectedPlanFields,
 }).strict();
-
-export const RehearsalTraceEntrySchema = z
-  .object({
-    taskId: IdentifierSchema,
-    status: z.enum(["completed", "blocked"]),
-    startMinute: z.number().int(),
-    endMinute: z.number().int(),
-    note: boundedText(300),
-  })
-  .strict();
-
-export const RehearsalResultSchema = z
-  .object({
-    runId: IdentifierSchema,
-    worldRevision: RevisionSchema,
-    planRevision: RevisionSchema,
-    scenarioId: IdentifierSchema,
-    seed: z.number().int().min(0).max(0xffff_ffff),
-    metrics: z
-      .object({
-        taskCount: z.number().int().min(0),
-        completedTasks: z.number().int().min(0),
-        blockedTasks: z.number().int().min(0),
-        lateMinutes: z.number().int().min(0),
-        deadlineBreaches: z.number().int().min(0),
-        blockingConflicts: z.number().int().min(0),
-      })
-      .strict(),
-    trace: boundedList(RehearsalTraceEntrySchema, 300),
-  })
-  .strict();
 
 export const BriefingSchema = z
   .object({
@@ -724,7 +1100,9 @@ export type ApprovalArtifact = DeepReadonly<z.infer<typeof ApprovalArtifactSchem
 export type EngineState = DeepReadonly<z.infer<typeof EngineStateSchema>>;
 export type WorldEvent = DeepReadonly<z.infer<typeof WorldEventSchema>>;
 export type Scenario = DeepReadonly<z.infer<typeof ScenarioSchema>>;
-export type RehearsalResult = DeepReadonly<z.infer<typeof RehearsalResultSchema>>;
+export type RehearsalPolicy = DeepReadonly<z.infer<typeof RehearsalPolicySchema>>;
+export type RehearsalArtifact = DeepReadonly<z.infer<typeof RehearsalArtifactSchema>>;
+export type RehearsalResult = RehearsalArtifact;
 export type Briefing = DeepReadonly<z.infer<typeof BriefingSchema>>;
 
 export type EngineSeed = z.infer<typeof EngineSeedSchema>;
