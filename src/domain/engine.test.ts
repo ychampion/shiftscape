@@ -158,7 +158,7 @@ describe("ShiftEngine revision safety", () => {
     expect(Object.isFrozen(engine.exportState())).toBe(true);
   });
 
-  it("rejects plan revisions that remove server-owned safety obligations with zero writes", () => {
+  it("rejects plan revisions that weaken server-owned safety obligations with zero writes", () => {
     const unsafePlans = [
       {
         expectedViolation: {
@@ -187,6 +187,21 @@ describe("ShiftEngine revision safety", () => {
       },
       {
         expectedViolation: {
+          kind: "critical_assumption",
+          assumptionId: "replacement-kit-on-site",
+          issue: "modified",
+          field: "text",
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          assumptions: cedarPointInitialPlan.assumptions.map((assumption) => ({
+            ...assumption,
+            text: "The break-room coffee order is ready.",
+          })),
+        }),
+      },
+      {
+        expectedViolation: {
           kind: "checkpoint",
           checkpointId: "maintenance-safety-brief",
           issue: "missing",
@@ -194,6 +209,21 @@ describe("ShiftEngine revision safety", () => {
         plan: PlanSnapshotSchema.parse({
           ...cedarPointInitialPlan,
           checkpoints: [],
+        }),
+      },
+      {
+        expectedViolation: {
+          kind: "checkpoint",
+          checkpointId: "maintenance-safety-brief",
+          issue: "modified",
+          field: "label",
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          checkpoints: cedarPointInitialPlan.checkpoints.map((checkpoint) => ({
+            ...checkpoint,
+            label: "Coffee station checked",
+          })),
         }),
       },
       {
@@ -209,15 +239,75 @@ describe("ShiftEngine revision safety", () => {
       },
       {
         expectedViolation: {
-          kind: "task_checkpoint",
+          kind: "task_relationship",
           taskId: "replace-b17",
-          checkpointId: "maintenance-safety-brief",
+          relationship: "checkpoint",
+          requiredValue: "maintenance-safety-brief",
           issue: "relationship_missing",
         },
         plan: PlanSnapshotSchema.parse({
           ...cedarPointInitialPlan,
           tasks: cedarPointInitialPlan.tasks.map((task) =>
             task.id === "replace-b17" ? { ...task, requiredCheckpointIds: [] } : task,
+          ),
+        }),
+      },
+      {
+        expectedViolation: {
+          kind: "task",
+          taskId: "replace-b17",
+          issue: "modified",
+          field: "zone_id",
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          tasks: cedarPointInitialPlan.tasks.map((task) =>
+            task.id === "replace-b17" ? { ...task, zoneId: "dock-2" } : task,
+          ),
+        }),
+      },
+      {
+        expectedViolation: {
+          kind: "task_relationship",
+          taskId: "replace-b17",
+          relationship: "asset",
+          requiredValue: "sorter-b17",
+          issue: "relationship_missing",
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          tasks: cedarPointInitialPlan.tasks.map((task) =>
+            task.id === "replace-b17" ? { ...task, assetIds: [] } : task,
+          ),
+        }),
+      },
+      {
+        expectedViolation: {
+          kind: "task_relationship",
+          taskId: "replace-b17",
+          relationship: "skill",
+          requiredValue: "maintenance-electrical",
+          issue: "relationship_missing",
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          tasks: cedarPointInitialPlan.tasks.map((task) =>
+            task.id === "replace-b17" ? { ...task, requiredSkills: [] } : task,
+          ),
+        }),
+      },
+      {
+        expectedViolation: {
+          kind: "task_relationship",
+          taskId: "replace-b17",
+          relationship: "dependency",
+          requiredValue: "lockout-b17",
+          issue: "relationship_missing",
+        },
+        plan: PlanSnapshotSchema.parse({
+          ...cedarPointInitialPlan,
+          tasks: cedarPointInitialPlan.tasks.map((task) =>
+            task.id === "replace-b17" ? { ...task, dependsOnTaskIds: [] } : task,
           ),
         }),
       },
@@ -230,7 +320,7 @@ describe("ShiftEngine revision safety", () => {
         expectedWorldRevision: 1,
         expectedPlanRevision: 1,
         actor: cedarPointPlanningAgent,
-        occurredAt: `2026-09-15T22:0${index}:00-04:00`,
+        occurredAt: `2026-09-15T22:${String(index).padStart(2, "0")}:00-04:00`,
         plan: testCase.plan,
         reason: "Attempt to weaken the server-owned safety baseline.",
       });
@@ -243,9 +333,51 @@ describe("ShiftEngine revision safety", () => {
     }
   });
 
-  it("allows safe plan changes while retaining protected task-checkpoint links", () => {
+  it("allows scheduling, assignee, and unprotected reroute changes", () => {
     const engine = createCedarPointDemoEngine();
-    const safePlan = createCedarPointReadyDraft(engine.plan.snapshot);
+    const readyDraft = createCedarPointReadyDraft(engine.plan.snapshot);
+    const safePlan = PlanSnapshotSchema.parse({
+      ...readyDraft,
+      tasks: readyDraft.tasks.map((task) => {
+        if (task.id === "stage-dock-3") {
+          return {
+            ...task,
+            title: "Stage second outbound wave at Dock 5",
+            zoneId: "dock-5",
+            assigneeIds: ["staff-05"],
+          };
+        }
+        if (task.id === "dispatch-dock-3") {
+          return {
+            ...task,
+            title: "Dispatch rerouted 16 pallets from Dock 5",
+            zoneId: "dock-5",
+          };
+        }
+        if (task.id === "lockout-b17") {
+          return {
+            ...task,
+            startAt: "2026-09-15T23:01:00-04:00",
+            endAt: "2026-09-15T23:16:00-04:00",
+          };
+        }
+        if (task.id === "replace-b17") {
+          return {
+            ...task,
+            startAt: "2026-09-15T23:16:00-04:00",
+            endAt: "2026-09-16T00:36:00-04:00",
+          };
+        }
+        if (task.id === "validate-b17") {
+          return {
+            ...task,
+            startAt: "2026-09-16T00:36:00-04:00",
+            endAt: "2026-09-16T00:56:00-04:00",
+          };
+        }
+        return task;
+      }),
+    });
 
     const result = engine.replacePlan({
       expectedWorldRevision: 1,

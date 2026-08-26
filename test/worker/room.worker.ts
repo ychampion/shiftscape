@@ -88,6 +88,20 @@ function cedarPointProposal() {
   };
 }
 
+function proposalTask(proposal: ReturnType<typeof cedarPointProposal>, taskId: string) {
+  const task = proposal.tasks.find((candidate) => candidate.task_id === taskId);
+  if (!task) throw new Error(`Expected proposal task ${taskId}.`);
+  return task;
+}
+
+function proposalAssumption(proposal: ReturnType<typeof cedarPointProposal>, assumptionId: string) {
+  const assumption = proposal.assumptions.find(
+    (candidate) => candidate.assumption_id === assumptionId,
+  );
+  if (!assumption) throw new Error(`Expected proposal assumption ${assumptionId}.`);
+  return assumption;
+}
+
 describe("shift room worker", () => {
   it("lazily seeds a room and returns compact current context", async () => {
     await expect(context("cedar-point")).resolves.toMatchObject({
@@ -556,7 +570,7 @@ describe("shift room worker", () => {
           kind: "upsert_assumption",
           assumption: {
             assumption_id: "replacement-kit-on-site",
-            text: "The replacement kit is staged in the maintenance cage.",
+            text: proposalAssumption(proposal, "replacement-kit-on-site").text,
             critical: false,
           },
         },
@@ -579,38 +593,154 @@ describe("shift room worker", () => {
     });
     expect(await storedState(roomId)).toEqual(before);
 
-    const relationshipRemoved = await post(roomId, "plan/revise", {
-      operation_id: "protected-revise-link-0001",
-      expected_world_revision: 1,
-      expected_plan_revision: 1,
-      reason: "Attempt to detach the replacement task from the safety brief.",
-      changes: [
-        {
-          kind: "upsert_task",
-          task: {
-            ...proposal.tasks.find((task) => task.task_id === "replace-b17"),
-            required_checkpoint_ids: [],
-          },
-        },
-      ],
-    });
-    expect(relationshipRemoved.status).toBe(422);
-    expect(await relationshipRemoved.json()).toMatchObject({
-      ok: false,
-      error: {
-        code: "protected_obligation_violation",
-        violations: [
+    const semanticBypasses = [
+      {
+        operationId: "protected-revise-assumption-text-0001",
+        reason: "Attempt to replace the required assumption with an unrelated claim.",
+        changes: [
           {
-            kind: "task_checkpoint",
-            task_id: "replace-b17",
-            checkpoint_id: "maintenance-safety-brief",
-            issue: "relationship_missing",
+            kind: "upsert_assumption",
+            assumption: {
+              assumption_id: "replacement-kit-on-site",
+              text: "The break-room coffee order is ready.",
+              critical: true,
+            },
           },
         ],
+        expectedViolation: {
+          kind: "critical_assumption",
+          assumption_id: "replacement-kit-on-site",
+          issue: "modified",
+          field: "text",
+        },
       },
-      context: { world_revision: 1, plan_revision: 1 },
-    });
-    expect(await storedState(roomId)).toEqual(before);
+      {
+        operationId: "protected-revise-checkpoint-label-0001",
+        reason: "Attempt to relabel the required safety checkpoint.",
+        changes: [
+          {
+            kind: "upsert_checkpoint",
+            checkpoint: {
+              checkpoint_id: "maintenance-safety-brief",
+              label: "Coffee station checked",
+            },
+          },
+        ],
+        expectedViolation: {
+          kind: "checkpoint",
+          checkpoint_id: "maintenance-safety-brief",
+          issue: "modified",
+          field: "label",
+        },
+      },
+      {
+        operationId: "protected-revise-task-zone-0001",
+        reason: "Attempt to move protected maintenance work out of the sorter bay.",
+        changes: [
+          {
+            kind: "upsert_task",
+            task: { ...proposalTask(proposal, "replace-b17"), zone_id: "dock-2" },
+          },
+        ],
+        expectedViolation: {
+          kind: "task",
+          task_id: "replace-b17",
+          issue: "modified",
+          field: "zone_id",
+        },
+      },
+      {
+        operationId: "protected-revise-task-asset-0001",
+        reason: "Attempt to detach the protected maintenance task from sorter B-17.",
+        changes: [
+          {
+            kind: "upsert_task",
+            task: { ...proposalTask(proposal, "replace-b17"), asset_ids: [] },
+          },
+        ],
+        expectedViolation: {
+          kind: "task_relationship",
+          task_id: "replace-b17",
+          relationship: "asset",
+          required_value: "sorter-b17",
+          issue: "relationship_missing",
+        },
+      },
+      {
+        operationId: "protected-revise-task-skill-0001",
+        reason: "Attempt to remove the required maintenance skill.",
+        changes: [
+          {
+            kind: "upsert_task",
+            task: { ...proposalTask(proposal, "replace-b17"), required_skills: [] },
+          },
+        ],
+        expectedViolation: {
+          kind: "task_relationship",
+          task_id: "replace-b17",
+          relationship: "skill",
+          required_value: "maintenance-electrical",
+          issue: "relationship_missing",
+        },
+      },
+      {
+        operationId: "protected-revise-task-dependency-0001",
+        reason: "Attempt to bypass the lockout dependency.",
+        changes: [
+          {
+            kind: "upsert_task",
+            task: { ...proposalTask(proposal, "replace-b17"), depends_on_task_ids: [] },
+          },
+        ],
+        expectedViolation: {
+          kind: "task_relationship",
+          task_id: "replace-b17",
+          relationship: "dependency",
+          required_value: "lockout-b17",
+          issue: "relationship_missing",
+        },
+      },
+      {
+        operationId: "protected-revise-task-checkpoint-0001",
+        reason: "Attempt to detach the replacement task from the safety brief.",
+        changes: [
+          {
+            kind: "upsert_task",
+            task: {
+              ...proposalTask(proposal, "replace-b17"),
+              required_checkpoint_ids: [],
+            },
+          },
+        ],
+        expectedViolation: {
+          kind: "task_relationship",
+          task_id: "replace-b17",
+          relationship: "checkpoint",
+          required_value: "maintenance-safety-brief",
+          issue: "relationship_missing",
+        },
+      },
+    ] as const;
+
+    for (const bypass of semanticBypasses) {
+      const rejected = await post(roomId, "plan/revise", {
+        operation_id: bypass.operationId,
+        expected_world_revision: 1,
+        expected_plan_revision: 1,
+        reason: bypass.reason,
+        changes: bypass.changes,
+      });
+      expect(rejected.status).toBe(422);
+      expect(await rejected.json()).toMatchObject({
+        ok: false,
+        error: {
+          code: "protected_obligation_violation",
+          violations: [bypass.expectedViolation],
+        },
+        context: { world_revision: 1, plan_revision: 1 },
+      });
+      expect(await storedState(roomId)).toEqual(before);
+    }
 
     const safeRevision = await post(roomId, "plan/revise", {
       operation_id: "protected-safe-revise-0001",
@@ -621,8 +751,19 @@ describe("shift room worker", () => {
         {
           kind: "upsert_task",
           task: {
-            ...proposal.tasks.find((task) => task.task_id === "stage-dock-3"),
+            ...proposalTask(proposal, "stage-dock-3"),
+            title: "Stage second outbound wave at Dock 5",
+            zone_id: "dock-5",
+            assignee_ids: ["staff-05"],
             asset_ids: ["forklift-9"],
+          },
+        },
+        {
+          kind: "upsert_task",
+          task: {
+            ...proposalTask(proposal, "dispatch-dock-3"),
+            title: "Dispatch rerouted 16 pallets from Dock 5",
+            zone_id: "dock-5",
           },
         },
       ],
@@ -639,14 +780,13 @@ describe("shift room worker", () => {
       operation_id: "agent-revise-0001",
       expected_world_revision: 1,
       expected_plan_revision: 1,
-      reason: "Record the confirmed replacement kit location.",
+      reason: "Move the overlapping staging task to Forklift 9.",
       changes: [
         {
-          kind: "upsert_assumption",
-          assumption: {
-            assumption_id: "replacement-kit-on-site",
-            text: "The B-17 replacement kit is staged in maintenance cage C-4.",
-            critical: true,
+          kind: "upsert_task",
+          task: {
+            ...proposalTask(cedarPointProposal(), "stage-dock-3"),
+            asset_ids: ["forklift-9"],
           },
         },
       ],

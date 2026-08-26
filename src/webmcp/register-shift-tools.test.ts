@@ -86,6 +86,19 @@ describe("registerShiftTools", () => {
     expect(registrations.map(({ tool }) => tool.name)).not.toContain("grant_shift_approval");
   });
 
+  it("advertises the server-owned safety semantics on both plan mutation tools", async () => {
+    const { modelContext, registrations } = createModelContext();
+    const registration = registerShiftTools(createApi(), { modelContext });
+    await registration.ready;
+
+    expect(getTool(registrations, "propose_shift_plan").description).toContain(
+      "Server-owned critical assumption and checkpoint definitions",
+    );
+    expect(getTool(registrations, "revise_shift_plan").description).toContain(
+      "relationship weakening",
+    );
+  });
+
   it("publishes strict Draft 2020-12 schemas with bounded strings and arrays", async () => {
     const { modelContext, registrations } = createModelContext();
     const registration = registerShiftTools(createApi(), { modelContext });
