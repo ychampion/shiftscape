@@ -2,7 +2,7 @@
   "name": "shiftscape",
   "version": "0.1.0",
   "private": true,
-  "description": "Revision-safe shift planning for people and agents.",
+  "description": "Spatial construction-shift rehearsal for people and browser agents.",
   "type": "module",
   "packageManager": "pnpm@11.23.0",
   "engines": {
@@ -21,6 +21,7 @@
     "test:worker": "tsc --noEmit -p test/worker/tsconfig.json && vitest run --config vitest.worker.config.ts",
     "test:watch": "vitest --exclude 'e2e/**'",
     "test:e2e": "node scripts/playwright-runner.mjs",
+    "test:webmcp:chrome": "node scripts/verify-site-webmcp-chrome.mjs",
     "eval:tools": "node scripts/export-webmcp-tools.mjs",
     "cf:typegen": "wrangler types",
     "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm typecheck:e2e && pnpm test && pnpm test:worker && pnpm test:e2e -- --list && pnpm build && wrangler deploy --dry-run",
