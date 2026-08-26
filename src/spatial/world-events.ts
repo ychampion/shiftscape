@@ -1,0 +1,184 @@
+import type {
+  AppliedWorldEvent,
+  BarrierPositionConstraint,
+  GateStateConstraint,
+  LockedConstraint,
+  NoTruckAreaConstraint,
+  SiteWorld,
+  SpatialNote,
+  WorldChange,
+  WorldEvent,
+  ZoneAccessConstraint,
+} from "./contracts.js";
+import { assertPointMm, assertPolygon, assertPolyline } from "./geometry.js";
+
+function assertChangeReferences(world: SiteWorld, change: WorldChange): void {
+  if (world.lockedConstraints.some((constraint) => constraint.id === change.constraintId)) {
+    throw new Error(`Locked constraint ${change.constraintId} already exists.`);
+  }
+  switch (change.kind) {
+    case "set_gate_state":
+      if (!world.gates.some((gate) => gate.id === change.gateId)) {
+        throw new Error(`Unknown gate ${change.gateId}.`);
+      }
+      break;
+    case "lock_zone_access":
+      if (!world.zones.some((zone) => zone.id === change.zoneId)) {
+        throw new Error(`Unknown zone ${change.zoneId}.`);
+      }
+      break;
+    case "move_barrier": {
+      const barrier = world.barriers.find((candidate) => candidate.id === change.barrierId);
+      if (barrier === undefined) throw new Error(`Unknown barrier ${change.barrierId}.`);
+      if (!barrier.movable) throw new Error(`Barrier ${change.barrierId} is not movable.`);
+      assertPolyline(change.path);
+      break;
+    }
+    case "add_no_truck_note":
+      if (world.notes.some((note) => note.id === change.noteId)) {
+        throw new Error(`Spatial note ${change.noteId} already exists.`);
+      }
+      assertPointMm(change.position, `${change.noteId}.position`);
+      assertPolygon(change.area);
+      break;
+  }
+}
+
+function constraintForChange(eventId: string, change: WorldChange): LockedConstraint {
+  switch (change.kind) {
+    case "set_gate_state": {
+      const constraint: GateStateConstraint = {
+        id: change.constraintId,
+        kind: "gate_state",
+        sourceEventId: eventId,
+        gateId: change.gateId,
+        requiredState: change.state,
+        locked: true,
+      };
+      return constraint;
+    }
+    case "lock_zone_access": {
+      const constraint: ZoneAccessConstraint = {
+        id: change.constraintId,
+        kind: "zone_access",
+        sourceEventId: eventId,
+        zoneId: change.zoneId,
+        requiredAccess: change.access,
+        prohibitedFor: change.prohibitedFor,
+        locked: true,
+      };
+      return constraint;
+    }
+    case "move_barrier": {
+      const constraint: BarrierPositionConstraint = {
+        id: change.constraintId,
+        kind: "barrier_position",
+        sourceEventId: eventId,
+        barrierId: change.barrierId,
+        requiredPath: change.path,
+        locked: true,
+      };
+      return constraint;
+    }
+    case "add_no_truck_note": {
+      const constraint: NoTruckAreaConstraint = {
+        id: change.constraintId,
+        kind: "no_truck_area",
+        sourceEventId: eventId,
+        area: change.area,
+        reason: change.text,
+        locked: true,
+      };
+      return constraint;
+    }
+  }
+}
+
+export function applyWorldEvent(
+  world: SiteWorld,
+  event: WorldEvent,
+): { readonly world: SiteWorld; readonly receipt: AppliedWorldEvent } {
+  if (event.expectedWorldRevision !== world.revision) {
+    throw new Error(
+      `World event ${event.id} expected revision ${event.expectedWorldRevision}, received ${world.revision}.`,
+    );
+  }
+  if (event.changes.length === 0) throw new Error(`World event ${event.id} has no changes.`);
+  if (new Set(event.changes.map((change) => change.constraintId)).size !== event.changes.length) {
+    throw new Error(`World event ${event.id} contains duplicate constraint identities.`);
+  }
+  event.changes.forEach((change) => assertChangeReferences(world, change));
+
+  let gates = world.gates;
+  let zones = world.zones;
+  let barriers = world.barriers;
+  let notes = world.notes;
+  const constraints = [...world.lockedConstraints];
+
+  for (const change of event.changes) {
+    constraints.push(constraintForChange(event.id, change));
+    switch (change.kind) {
+      case "set_gate_state":
+        gates = gates.map((gate) =>
+          gate.id === change.gateId ? { ...gate, state: change.state } : gate,
+        );
+        break;
+      case "lock_zone_access":
+        zones = zones.map((zone) =>
+          zone.id === change.zoneId ? { ...zone, access: change.access } : zone,
+        );
+        break;
+      case "move_barrier":
+        barriers = barriers.map((barrier) =>
+          barrier.id === change.barrierId ? { ...barrier, path: change.path } : barrier,
+        );
+        break;
+      case "add_no_truck_note": {
+        const note: SpatialNote = {
+          id: change.noteId,
+          text: change.text,
+          position: change.position,
+          severity: "stop",
+          sourceEventId: event.id,
+        };
+        notes = [...notes, note];
+        break;
+      }
+    }
+  }
+
+  const nextWorld: SiteWorld = {
+    ...world,
+    revision: world.revision + 1,
+    gates,
+    zones,
+    barriers,
+    lockedConstraints: constraints,
+    notes,
+  };
+  return {
+    world: nextWorld,
+    receipt: {
+      event,
+      beforeRevision: world.revision,
+      afterRevision: nextWorld.revision,
+      beforeWorld: world,
+    },
+  };
+}
+
+/**
+ * Restores every pre-event site value while keeping the revision monotonic so
+ * proposals created against either side of the undo cannot be replayed.
+ */
+export function undoWorldEvent(world: SiteWorld, receipt: AppliedWorldEvent): SiteWorld {
+  if (world.revision !== receipt.afterRevision) {
+    throw new Error(
+      `Undo for ${receipt.event.id} requires revision ${receipt.afterRevision}, received ${world.revision}.`,
+    );
+  }
+  return {
+    ...receipt.beforeWorld,
+    revision: world.revision + 1,
+  };
+}
