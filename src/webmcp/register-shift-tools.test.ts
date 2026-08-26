@@ -149,7 +149,7 @@ describe("registerShiftTools", () => {
     }
   });
 
-  it("requires a bounded positive quantity whenever a task serves demand", () => {
+  it("requires demand identity and bounded quantity to appear together", () => {
     const taskSchema =
       SHIFT_TOOL_INPUT_SCHEMAS.propose_shift_plan.properties.plan.properties.tasks.items;
 
@@ -161,6 +161,10 @@ describe("registerShiftTools", () => {
     expect(taskSchema.allOf).toContainEqual({
       if: { required: ["demand_id"] },
       then: { required: ["quantity"] },
+    });
+    expect(taskSchema.allOf).toContainEqual({
+      if: { required: ["quantity"] },
+      then: { required: ["demand_id"] },
     });
   });
 

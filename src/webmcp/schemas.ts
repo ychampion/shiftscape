@@ -80,6 +80,10 @@ const taskSchema = {
       if: { required: ["demand_id"] },
       then: { required: ["quantity"] },
     },
+    {
+      if: { required: ["quantity"] },
+      then: { required: ["demand_id"] },
+    },
   ],
 } as const;
 
