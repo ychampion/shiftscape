@@ -33,6 +33,122 @@ export function ConstraintEditor({ model }: { readonly model: ConstraintEditorMo
         A committed field edit becomes a locked constraint and advances the live world revision.
       </p>
 
+      {model.fieldQuestion ? (
+        <fieldset className="ss-field-question" id={model.fieldQuestion.id}>
+          <legend>Agent needs field truth</legend>
+          <span className="ss-kicker">Human answer required</span>
+          <h3>{model.fieldQuestion.question}</h3>
+          <p>
+            Exact location: <strong>{model.fieldQuestion.targetLabel}</strong>
+          </p>
+          <button
+            type="button"
+            className="ss-button ss-button--quiet"
+            onClick={model.fieldQuestion.onFocus}
+          >
+            Focus location
+          </button>
+          {model.fieldQuestion.kind === "ground_condition" ? (
+            <>
+              <label className="ss-note-field">
+                <span>Observed ground condition</span>
+                <select
+                  value={model.fieldQuestion.condition}
+                  onChange={(event) =>
+                    model.fieldQuestion?.kind === "ground_condition" &&
+                    model.fieldQuestion.onConditionChange(
+                      event.currentTarget.value as typeof model.fieldQuestion.condition,
+                    )
+                  }
+                  disabled={model.fieldQuestion.pending}
+                >
+                  <option value="paved">Paved</option>
+                  <option value="compacted">Compacted</option>
+                  <option value="firm">Firm</option>
+                  <option value="gravel">Gravel</option>
+                  <option value="soft">Soft</option>
+                  <option value="waterlogged">Waterlogged</option>
+                  <option value="unstable">Unstable</option>
+                </select>
+              </label>
+              <div className="ss-segmented" aria-label="Truck access over observed ground">
+                <button
+                  type="button"
+                  aria-pressed={model.fieldQuestion.vehicleAccess === "open"}
+                  onClick={() =>
+                    model.fieldQuestion?.kind === "ground_condition" &&
+                    model.fieldQuestion.onVehicleAccessChange("open")
+                  }
+                  disabled={model.fieldQuestion.pending}
+                >
+                  Truck access open
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={model.fieldQuestion.vehicleAccess === "closed"}
+                  onClick={() =>
+                    model.fieldQuestion?.kind === "ground_condition" &&
+                    model.fieldQuestion.onVehicleAccessChange("closed")
+                  }
+                  disabled={model.fieldQuestion.pending}
+                >
+                  No truck access
+                </button>
+              </div>
+            </>
+          ) : (
+            <div className="ss-segmented" aria-label="Verified gate availability">
+              <button
+                type="button"
+                aria-pressed={model.fieldQuestion.state === "open"}
+                onClick={() =>
+                  model.fieldQuestion?.kind === "gate_availability" &&
+                  model.fieldQuestion.onStateChange("open")
+                }
+                disabled={model.fieldQuestion.pending}
+              >
+                Gate open
+              </button>
+              <button
+                type="button"
+                aria-pressed={model.fieldQuestion.state === "closed"}
+                onClick={() =>
+                  model.fieldQuestion?.kind === "gate_availability" &&
+                  model.fieldQuestion.onStateChange("closed")
+                }
+                disabled={model.fieldQuestion.pending}
+              >
+                Gate closed
+              </button>
+            </div>
+          )}
+          <label className="ss-note-field">
+            <span>Field observation</span>
+            <textarea
+              value={model.fieldQuestion.note}
+              maxLength={model.fieldQuestion.maximumNoteLength}
+              rows={2}
+              onChange={(event) => model.fieldQuestion?.onNoteChange(event.currentTarget.value)}
+              placeholder="What did you verify on site?"
+              disabled={model.fieldQuestion.pending}
+            />
+          </label>
+          <p className="ss-control-reason">
+            The agent cannot answer this. Your typed response becomes a locked world constraint and
+            invalidates work prepared against the previous revision.
+          </p>
+          <button
+            type="button"
+            className="ss-button ss-button--primary ss-button--wide"
+            onClick={model.fieldQuestion.onSubmit}
+            disabled={model.fieldQuestion.pending || model.fieldQuestion.note.trim().length === 0}
+            aria-busy={model.fieldQuestion.pending}
+          >
+            {model.fieldQuestion.pending ? "Locking field truth…" : "Lock answer into site"}
+          </button>
+        </fieldset>
+      ) : null}
+
       <fieldset className="ss-constraint-control" id={model.gateB.id}>
         <legend>{model.gateB.label}</legend>
         <p>{model.gateB.detail}</p>

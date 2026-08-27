@@ -51,9 +51,18 @@ export function WebMcpStatus({
         <label htmlFor="ss-webmcp-prompt">Exact prompt</label>
         <textarea id="ss-webmcp-prompt" rows={4} readOnly value={model.exactPrompt} />
         <div className="ss-webmcp__actions">
+          {actions.onOpenCompanion ? (
+            <button
+              type="button"
+              className="ss-button ss-button--primary"
+              onClick={actions.onOpenCompanion}
+            >
+              Open with agent
+            </button>
+          ) : null}
           <button
             type="button"
-            className="ss-button ss-button--primary"
+            className="ss-button ss-button--secondary"
             onClick={() => void actions.onCopyPrompt(model.exactPrompt)}
           >
             Copy exact prompt

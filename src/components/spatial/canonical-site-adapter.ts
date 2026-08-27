@@ -3,17 +3,19 @@ import {
   pointAlongPolyline,
   polygonCentroid,
   polylineLengthMm,
+  resolvePlanRoute,
+  resolvePlanRoutes,
   type LockedConstraint,
   type PlanProposal,
   type PointMm,
   type ShiftPlan,
-  type SimulationEvent,
   type SimulationReport,
   type SiteRoute as CanonicalSiteRoute,
   type SiteWorld,
   type TruckMovementPlan,
   type TruckRunSummary,
 } from "../../spatial/index.js";
+import { groupHazardEpisodes, type HazardEpisode } from "../../spatial/hazard-episodes.js";
 
 import type {
   SiteBarrier,
@@ -23,6 +25,7 @@ import type {
   SiteCoordinate,
   SiteCrew,
   SiteGate,
+  SiteGroundRegion,
   SiteMetricSummary,
   SiteNote,
   SiteRoute,
@@ -112,7 +115,7 @@ function projectPlanRoutes(
   affectedObjectIds: ReadonlySet<string>,
 ): SiteRoute[] {
   const included = routeIds(plan);
-  return world.routes
+  return resolvePlanRoutes(world, plan)
     .filter((route) => included.has(route.id))
     .map((route) => projectedRoute(route, world, layer, affectedObjectIds.has(route.id)));
 }
@@ -178,6 +181,29 @@ function projectZones(world: SiteWorld): SiteZone[] {
             height: (zone.heightMm / 1_000) * SCENE_METRES_SCALE,
             heightMetres: zone.heightMm / 1_000,
           }),
+    };
+  });
+}
+
+function projectGroundRegions(world: SiteWorld): SiteGroundRegion[] {
+  return world.movementGraph.groundRegions.map((region) => {
+    const polygon = region.polygon.points.map((point) => sitePointToScene(point, world));
+    const extent = bounds(polygon);
+    const lockedConstraint = world.lockedConstraints.find(
+      (
+        constraint,
+      ): constraint is Extract<LockedConstraint, { readonly kind: "ground_condition" }> =>
+        constraint.kind === "ground_condition" && constraint.groundRegionId === region.id,
+    );
+    return {
+      id: region.id,
+      label: region.name,
+      center: extent.center,
+      size: extent.size,
+      polygon,
+      condition: lockedConstraint?.requiredCondition ?? region.condition,
+      vehicleAccess: lockedConstraint?.requiredVehicleAccess ?? region.vehicleAccess,
+      locked: lockedConstraint !== undefined,
     };
   });
 }
@@ -248,6 +274,12 @@ function constraintPosition(constraint: LockedConstraint, world: SiteWorld): Sit
     const point = constraint.requiredPath.points[0];
     return point ? sitePointToScene(point, world) : [0, 0];
   }
+  if (constraint.kind === "ground_condition") {
+    const region = world.movementGraph.groundRegions.find(
+      (item) => item.id === constraint.groundRegionId,
+    );
+    return region ? sitePointToScene(polygonCentroid(region.polygon), world) : [0, 0];
+  }
   return sitePointToScene(polygonCentroid(constraint.area), world);
 }
 
@@ -283,6 +315,19 @@ function projectConstraints(world: SiteWorld): SiteConstraint[] {
         targetId: constraint.barrierId,
         position: constraintPosition(constraint, world),
         kind: "barrier-locked",
+        locked: true,
+      };
+    }
+    if (constraint.kind === "ground_condition") {
+      const region = world.movementGraph.groundRegions.find(
+        (item) => item.id === constraint.groundRegionId,
+      );
+      return {
+        id: constraint.id,
+        label: `${region?.name ?? constraint.groundRegionId} is ${constraint.requiredCondition}; truck access ${constraint.requiredVehicleAccess}`,
+        targetId: constraint.groundRegionId,
+        position: constraintPosition(constraint, world),
+        kind: "ground-condition",
         locked: true,
       };
     }
@@ -388,6 +433,7 @@ function projectVehicles(
   report: SimulationReport | undefined,
   affectedObjectIds: ReadonlySet<string>,
 ): SiteVehicle[] {
+  const routes = new Map(resolvePlanRoutes(world, plan).map((route) => [route.id, route]));
   const serviceQueue = (report?.truckRuns ?? [])
     .filter(
       (run) =>
@@ -405,17 +451,16 @@ function projectVehicles(
   return plan.movements.map((movement) => {
     const truck = world.trucks.find((item) => item.id === movement.truckId);
     const run = report?.truckRuns.find((item) => item.movementId === movement.id);
-    const route = world.routes.find((item) => item.id === movement.routeId);
-    const position = route
-      ? vehiclePositionAtSecond(
-          route,
-          movement,
-          run,
-          currentSecond,
-          serviceQueue.findIndex((item) => item.movementId === movement.id),
-          queueSpacingMm,
-        )
-      : undefined;
+    const route = routes.get(movement.routeId);
+    if (!route) throw new Error(`Unknown route ${movement.routeId}.`);
+    const position = vehiclePositionAtSecond(
+      route,
+      movement,
+      run,
+      currentSecond,
+      serviceQueue.findIndex((item) => item.movementId === movement.id),
+      queueSpacingMm,
+    );
     return {
       id: movement.truckId,
       label: truck?.label ?? movement.truckId,
@@ -445,8 +490,7 @@ function projectVehicles(
 function projectPumpVehicle(world: SiteWorld, plan: ShiftPlan): SiteVehicle | undefined {
   const movement = plan.movements[0];
   if (!movement) return undefined;
-  const route = world.routes.find((candidate) => candidate.id === movement.routeId);
-  if (!route) return undefined;
+  const route = resolvePlanRoute(world, plan, movement.routeId);
   const pumpPosition = pointAlongPolyline(route, Math.max(0, movement.serviceAtDistanceMm - 6_000));
   const start = route.points[pumpPosition.segmentIndex] ?? pumpPosition.point;
   const end = route.points[pumpPosition.segmentIndex + 1] ?? start;
@@ -526,17 +570,15 @@ function vehiclePositionAtSecond(
   };
 }
 
-function sameConflict(
-  baselineEvent: SimulationEvent,
-  proposalReport: SimulationReport | undefined,
+function sameHazard(
+  baselineEpisode: HazardEpisode,
+  proposalEpisodes: readonly HazardEpisode[],
 ): boolean {
-  return Boolean(
-    proposalReport?.events.some(
-      (candidate) =>
-        candidate.kind === baselineEvent.kind &&
-        candidate.entityIds.length === baselineEvent.entityIds.length &&
-        candidate.entityIds.every((id) => baselineEvent.entityIds.includes(id)),
-    ),
+  return proposalEpisodes.some(
+    (candidate) =>
+      candidate.kind === baselineEpisode.kind &&
+      candidate.entityIds.length === baselineEpisode.entityIds.length &&
+      candidate.entityIds.every((id) => baselineEpisode.entityIds.includes(id)),
   );
 }
 
@@ -547,25 +589,36 @@ function projectConflicts(
   proposalReport: SimulationReport | undefined,
   shiftStartMinuteOfDay: number,
 ): SiteConflict[] {
-  return (report?.events ?? []).map((event) => ({
-    id: event.id,
-    label: event.message,
-    position: sitePointToScene(event.focus, world),
-    severity: event.severity,
-    startMinute: secondsToMinute(event.startSecond, shiftStartMinuteOfDay),
-    endMinute: secondsToMinute(event.endSecond, shiftStartMinuteOfDay),
-    involvedObjectIds: event.entityIds,
+  const proposalEpisodes = groupHazardEpisodes(proposalReport?.events ?? []);
+  return groupHazardEpisodes(report?.events ?? []).map((episode) => ({
+    id: episode.id,
+    label: episode.message,
+    hazardKind: episode.kind,
+    position: sitePointToScene(episode.focus, world),
+    severity: episode.severity,
+    startMinute: secondsToMinute(episode.startSecond, shiftStartMinuteOfDay),
+    endMinute: secondsToMinute(episode.endSecond, shiftStartMinuteOfDay),
+    involvedObjectIds: episode.entityIds,
+    rawEventIds: episode.memberEventIds,
+    peakEventId: episode.peakEventId,
+    eventCount: episode.memberEventIds.length,
+    exposureSeconds: episode.exposureSeconds,
+    spanSeconds: episode.spanSeconds,
     layer,
     ...(layer === "baseline"
-      ? { resolvedInProposal: Boolean(proposalReport) && !sameConflict(event, proposalReport) }
+      ? {
+          resolvedInProposal: Boolean(proposalReport) && !sameHazard(episode, proposalEpisodes),
+        }
       : {}),
   }));
 }
 
 function projectMetrics(report: SimulationReport | undefined): SiteMetricSummary | undefined {
   if (!report) return undefined;
+  const hazards = groupHazardEpisodes(report.events);
   return {
-    conflicts: report.metrics.conflictCount,
+    conflicts: hazards.length,
+    rawConflictEvents: report.events.length,
     blockageMinutes: report.metrics.blockageDurationSeconds / 60,
     reversingCount: report.metrics.reversingCount,
     queueMinutes: report.metrics.totalQueueSeconds / 60,
@@ -638,6 +691,7 @@ export function projectSpatialWorkspace(input: SpatialProjectionInput): SpatialP
       boundary: projectBoundary(input.world),
       gates: projectGates(input.world),
       zones: projectZones(input.world),
+      groundRegions: projectGroundRegions(input.world),
       routes,
       barriers: projectBarriers(input.world),
       vehicles: pump ? [pump, ...projectedVehicles] : projectedVehicles,

@@ -63,7 +63,7 @@ describe("SiteApiClient", () => {
         movements: [
           {
             truck_id: "truck-01",
-            route_id: "route-gate-a-separated",
+            edge_ids: ["edge-gate-a-in", "edge-service-approach"],
             scheduled_arrival_second: 180,
           },
         ],
@@ -83,11 +83,48 @@ describe("SiteApiClient", () => {
       movements: [
         {
           truck_id: "truck-01",
-          route_id: "route-gate-a-separated",
+          edge_ids: ["edge-gate-a-in", "edge-service-approach"],
           scheduled_arrival_second: 180,
         },
       ],
     });
+  });
+
+  it("preserves the public top-level robustness projection", async () => {
+    const robustnessResult = {
+      ok: true,
+      status: "robustness_ready",
+      summary: "All bounded operational conditions passed.",
+      world_revision: 13,
+      plan_revision: 6,
+      robustness: {
+        robust: true,
+        passed_scenario_count: 10,
+        scenario_count: 10,
+      },
+    } as const;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      void input;
+      void init;
+      return Response.json(robustnessResult);
+    });
+    const client = new SiteApiClient({ roomId: "riverside", fetch: fetchMock });
+
+    const result = await client.runRobustnessRehearsal(
+      {
+        operation_id: "agent-robustness-0001",
+        expected_world_revision: 13,
+        expected_plan_revision: 6,
+        proposal_id: "proposal-1",
+        expected_proposal_revision: 6,
+        profile: "operational-v1",
+      },
+      options,
+    );
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/site-rooms/riverside/rehearsals/robustness");
+    expect(result).toEqual(robustnessResult);
+    expect(result).not.toHaveProperty("details");
   });
 
   it("validates focus by GET without creating a server mutation", async () => {
@@ -252,5 +289,26 @@ describe("SiteApiClient", () => {
 
     controller.abort();
     expect(socket?.close).toHaveBeenCalledWith(1000, "Site room subscription cancelled.");
+  });
+
+  it("authenticates a superintendent stream in the WebSocket protocol, never the URL", () => {
+    let streamUrl = "";
+    let streamProtocols: string | readonly string[] | undefined;
+    const humanCapability = "a".repeat(64);
+    const client = new SiteApiClient({
+      roomId: "riverside",
+      humanCapability,
+      webSocket: (url, protocols) => {
+        streamUrl = url;
+        streamProtocols = protocols;
+        return new FakeWebSocket(url) as unknown as WebSocket;
+      },
+    });
+    const controller = new AbortController();
+    client.connect(vi.fn(), { signal: controller.signal });
+
+    expect(streamUrl).not.toContain(humanCapability);
+    expect(streamProtocols).toEqual([`shiftscape-human.${humanCapability}`]);
+    controller.abort();
   });
 });

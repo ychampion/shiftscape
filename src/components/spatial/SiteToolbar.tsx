@@ -32,7 +32,7 @@ const modes: readonly { value: SiteViewMode; label: string }[] = [
 
 const focusPresets: readonly { value: SiteFocusPreset; label: string }[] = [
   { value: "overview", label: "Site overview" },
-  { value: "active-conflict", label: "Next conflict" },
+  { value: "active-conflict", label: "Next hazard" },
   { value: "gate-b", label: "Gate B" },
   { value: "pour-zone", label: "Pour zone" },
   { value: "public-sidewalk", label: "Public walk" },
@@ -46,7 +46,7 @@ function MetricStrip({ metrics }: { metrics?: SiteMetricSummary | undefined }) {
   return (
     <dl className="site-workspace__metrics" aria-label="Current rehearsal metrics">
       <div>
-        <dt>Conflicts</dt>
+        <dt>Hazard episodes</dt>
         <dd>{metrics.conflicts}</dd>
       </div>
       <div>

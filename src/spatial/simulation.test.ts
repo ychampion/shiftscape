@@ -3,10 +3,18 @@ import { describe, expect, it } from "vitest";
 import {
   createRiversideScenario,
   riversideBaselinePlan,
+  riversideGateACompiledRoute,
+  riversideGateBCompiledRoute,
   riversideGateBProposal,
   riversideRecoveredProposal,
 } from "../site/index.js";
-import { rehearseProposal, runSimulation, type ShiftPlan, type SiteWorld } from "./index.js";
+import {
+  deriveRequiredGateReleaseControl,
+  rehearseProposal,
+  runSimulation,
+  type ShiftPlan,
+  type SiteWorld,
+} from "./index.js";
 
 const baselineGoldenMetrics = {
   conflictCount: 264,
@@ -98,6 +106,13 @@ describe("fixed-step spatial rehearsal", () => {
     expect(baseline.metrics).toEqual(baselineGoldenMetrics);
     expect(gateB.metrics).toEqual(gateBGoldenMetrics);
     expect(recovered.metrics).toEqual(recoveredGoldenMetrics);
+    expect(scenario.baselinePlan.gateReleaseControl).toBeUndefined();
+    expect(riversideGateBProposal.plan.gateReleaseControl).toEqual(
+      deriveRequiredGateReleaseControl(scenario.initialWorld),
+    );
+    expect(scenario.recoveredProposal.plan.gateReleaseControl).toEqual(
+      deriveRequiredGateReleaseControl(scenario.constrainedWorld),
+    );
     expect(baseline.truckRuns.map((run) => run.serviceQueueSeconds)).toEqual([
       0, 204, 408, 612, 816, 1_020, 1_224, 1_428,
     ]);
@@ -127,6 +142,105 @@ describe("fixed-step spatial rehearsal", () => {
         (event) => Number.isSafeInteger(event.focus.x) && Number.isSafeInteger(event.focus.z),
       ),
     ).toBe(true);
+  });
+
+  it("holds a missed pump slot at Gate A until the shared loop clears", () => {
+    const scenario = createRiversideScenario();
+    const delayed = runSimulation(scenario.constrainedWorld, scenario.recoveredProposal.plan, {
+      perturbations: [{ kind: "truck_delay", truckId: "truck-02", delaySeconds: 300 }],
+    });
+    const midSequenceClosure = runSimulation(
+      scenario.constrainedWorld,
+      scenario.recoveredProposal.plan,
+      {
+        perturbations: [
+          { kind: "gate_closure", gateId: "gate-a", startSecond: 3_012, endSecond: 3_611 },
+        ],
+      },
+    );
+
+    expect(delayed.truckRuns[1]).toMatchObject({
+      truckId: "truck-02",
+      actualEntrySecond: 2_695,
+      serviceStartSecond: 2_951,
+      gateQueueSeconds: 91,
+      serviceQueueSeconds: 0,
+    });
+    for (const report of [delayed, midSequenceClosure]) {
+      expect(report.events).toHaveLength(0);
+      expect(report.metrics.criticalConflictCount).toBe(0);
+      expect(report.metrics.vehicleOverlapEvents).toBe(0);
+      expect(report.metrics.totalServiceQueueSeconds).toBe(0);
+      expect(report.metrics.completedTruckCount).toBe(8);
+      expect(report.metrics.concreteVolumeRequirementMet).toBe(true);
+    }
+    expect(
+      midSequenceClosure.truckRuns.reduce((total, run) => total + run.entryGateQueueSeconds, 0),
+    ).toBe(1_955);
+    expect(
+      midSequenceClosure.truckRuns.reduce((total, run) => total + run.exitGateQueueSeconds, 0),
+    ).toBe(414);
+    expect(midSequenceClosure.metrics).toMatchObject({
+      totalGateQueueSeconds: 2_369,
+      lastUnloadCompleteSecond: 6_455,
+    });
+  });
+
+  it("ranks simultaneous entry queues independently at Gate A and Gate B", () => {
+    const scenario = createRiversideScenario();
+    const plan: ShiftPlan = {
+      id: "plan-dual-gate-queue",
+      title: "Dual-gate queue partition",
+      revision: 5,
+      composedRoutes: [riversideGateACompiledRoute, riversideGateBCompiledRoute],
+      gateReleaseControl: deriveRequiredGateReleaseControl(scenario.initialWorld),
+      movements: riversideBaselinePlan.movements.map((movement, index) => {
+        const route = index % 2 === 0 ? riversideGateACompiledRoute : riversideGateBCompiledRoute;
+        return {
+          ...movement,
+          id: `dual-gate-${movement.truckId}`,
+          routeId: route.id,
+          serviceAtDistanceMm: route.serviceAtDistanceMm,
+        };
+      }),
+    };
+    const report = runSimulation(scenario.initialWorld, plan, {
+      perturbations: [
+        { kind: "gate_closure", gateId: "gate-a", startSecond: 1_700, endSecond: 4_000 },
+        { kind: "gate_closure", gateId: "gate-b", startSecond: 1_700, endSecond: 4_000 },
+      ],
+    });
+
+    expect(report.metrics.maximumGateQueueLength).toBe(4);
+    expect(report.metrics.maximumQueueLength).toBe(8);
+    const waitingAt3_900 = report.truckRuns.filter(
+      (run) =>
+        run.scheduledArrivalSecond <= 3_900 &&
+        (run.actualEntrySecond === null || run.actualEntrySecond > 3_900),
+    );
+    expect(waitingAt3_900).toHaveLength(8);
+    expect(
+      waitingAt3_900.filter((run) => run.routeId === riversideGateACompiledRoute.id),
+    ).toHaveLength(4);
+    expect(
+      waitingAt3_900.filter((run) => run.routeId === riversideGateBCompiledRoute.id),
+    ).toHaveLength(4);
+  });
+
+  it("rejects caller-tuned fields on the server-owned metering enum", () => {
+    const scenario = createRiversideScenario();
+    const tunedPlan = {
+      ...scenario.recoveredProposal.plan,
+      gateReleaseControl: {
+        kind: "pump_metered",
+        holdAt: "entry_gate",
+        releaseIntervalSeconds: 60,
+      },
+    } as ShiftPlan;
+
+    expect(() => runSimulation(scenario.constrainedWorld, tunedPlan)).toThrow(
+      "Unsupported or caller-tuned gate release control",
+    );
   });
 
   it("refuses to rehearse a proposal after a human revision without silently rebasing it", () => {

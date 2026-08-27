@@ -10,6 +10,7 @@ import {
 import type { PlanProposal, WorldChange } from "../spatial/index.js";
 import type { RoomAuthorityPolicy, RoomResult, SiteRoomState } from "./contracts.js";
 import { SiteRoomEngine } from "./engine.js";
+import { sha256Hex } from "./immutability.js";
 
 type Mutable<T> = T extends readonly (infer Item)[]
   ? Mutable<Item>[]
@@ -40,19 +41,45 @@ function expectFailure<T>(result: RoomResult<T>, code: string): void {
   if (!result.ok) expect(result.error.code).toBe(code);
 }
 
-async function createEngine(): Promise<SiteRoomEngine> {
+async function createEngine(meterGateA = false): Promise<SiteRoomEngine> {
+  const world = createRiversideWorld();
+  const plan = meterGateA
+    ? {
+        ...riversideBaselinePlan,
+        movements: riversideBaselinePlan.movements.map((movement) => ({
+          ...movement,
+          serviceDwellSeconds: 120,
+        })),
+      }
+    : riversideBaselinePlan;
   return unwrap(
     await SiteRoomEngine.create({
       authorityPolicy,
       actorId: "room-system",
       occurredAt: "2026-08-26T17:40:00.000Z",
-      world: createRiversideWorld(),
-      plan: riversideBaselinePlan,
+      world: meterGateA
+        ? {
+            ...world,
+            gates: world.gates.map((gate) =>
+              gate.id === "gate-a" ? { ...gate, entryHeadwaySeconds: 1 } : gate,
+            ),
+            trucks: world.trucks.map((truck) => ({
+              ...truck,
+              arrivalWindow: { startSecond: 0, endSecond: 6_500 },
+            })),
+            pourRequirement: {
+              ...world.pourRequirement,
+              plannedPumpRateCubicYardsPerHour: 300,
+            },
+          }
+        : world,
+      plan,
     }),
   );
 }
 
 function proposalCommand(engine: SiteRoomEngine, proposal: PlanProposal) {
+  const metered = engine.world.snapshot.pourRequirement.plannedPumpRateCubicYardsPerHour === 300;
   return {
     actorId: "codex-planning-agent",
     expectedWorldRevision: engine.world.revision,
@@ -63,7 +90,20 @@ function proposalCommand(engine: SiteRoomEngine, proposal: PlanProposal) {
     plan: {
       id: proposal.plan.id,
       title: proposal.plan.title,
-      movements: proposal.plan.movements,
+      routeCompositions: proposal.plan.composedRoutes.map(({ id, name, edgeIds }) => ({
+        id,
+        name,
+        edgeIds,
+      })),
+      movements: proposal.plan.movements.map((movement, index) =>
+        metered
+          ? {
+              ...movement,
+              scheduledArrivalSecond: index * 600,
+              serviceDwellSeconds: 120,
+            }
+          : movement,
+      ),
     },
     rationale: proposal.rationale,
     affectedObjectIds: proposal.affectedObjectIds,
@@ -103,6 +143,24 @@ describe("SiteRoomEngine spatial authority", () => {
     expect(repeatedBaseline.id).toBe(context.baselineRehearsal?.id);
     expect(engine.exportState()).toEqual(beforeDuplicate);
     expect(Object.isFrozen(engine.world.snapshot)).toBe(true);
+
+    const variantWorld = createRiversideWorld();
+    const graphVariant = unwrap(
+      await SiteRoomEngine.create({
+        authorityPolicy,
+        actorId: "room-system",
+        occurredAt: "2026-08-26T17:40:00.000Z",
+        world: {
+          ...variantWorld,
+          movementGraph: {
+            ...variantWorld.movementGraph,
+            maximumTurnAngleDegrees: 149,
+          },
+        },
+        plan: riversideBaselinePlan,
+      }),
+    );
+    expect(graphVariant.siteDigest).not.toBe(engine.siteDigest);
   });
 
   it("makes the human world change stale the ghost and rejects its rehearsal with zero writes", async () => {
@@ -151,7 +209,7 @@ describe("SiteRoomEngine spatial authority", () => {
   });
 
   it("recovers on the new world, gates review and approval, briefs, and compensates exactly", async () => {
-    const engine = await createEngine();
+    const engine = await createEngine(true);
     await engine.createProposal(proposalCommand(engine, riversideGateBProposal));
     await engine.applyWorldEvent({
       actorId: "superintendent-maya-chen",
@@ -188,12 +246,23 @@ describe("SiteRoomEngine spatial authority", () => {
       concreteVolumeRequirementMet: true,
     });
 
+    const robustness = unwrap(
+      await engine.runRobustness({
+        actorId: "codex-planning-agent",
+        expectedWorldRevision: 13,
+        expectedPlanRevision: 6,
+        occurredAt: at(9),
+        profile: "operational-v1",
+      }),
+    );
+    expect(robustness.report.robust).toBe(true);
+
     const request = unwrap(
       await engine.requestReview({
         actorId: "codex-planning-agent",
         expectedWorldRevision: 13,
         expectedPlanRevision: 6,
-        occurredAt: at(9),
+        occurredAt: at(10),
         note: "Ready for superintendent review.",
       }),
     );
@@ -206,7 +275,7 @@ describe("SiteRoomEngine spatial authority", () => {
         actorId: "codex-planning-agent",
         expectedWorldRevision: 13,
         expectedPlanRevision: 6,
-        occurredAt: at(10),
+        occurredAt: at(11),
         requestId: request.id,
         note: "Agents cannot approve.",
       }),
@@ -218,7 +287,7 @@ describe("SiteRoomEngine spatial authority", () => {
         actorId: "superintendent-maya-chen",
         expectedWorldRevision: 13,
         expectedPlanRevision: 6,
-        occurredAt: at(11),
+        occurredAt: at(12),
         requestId: request.id,
         note: "Approved for tomorrow's pre-task briefing.",
       }),
@@ -228,11 +297,131 @@ describe("SiteRoomEngine spatial authority", () => {
         actorId: "superintendent-maya-chen",
         expectedWorldRevision: 13,
         expectedPlanRevision: 6,
-        occurredAt: at(12),
+        occurredAt: at(13),
       }),
     );
     expect(briefing).toMatchObject({ approvalId: approval.id, fingerprint: approval.fingerprint });
     expect(briefing.lines.join(" ")).toContain("planning/rehearsal aid");
+    expect(briefing.lines.join(" ")).toContain("operational-v1");
+    expect(briefing.lines.join(" ")).toContain("Gate A north-in, south-out loop");
+    const beforeRepeatedBriefing = engine.exportState();
+    const repeatedBriefing = unwrap(
+      await engine.generateBriefing({
+        actorId: "superintendent-maya-chen",
+        expectedWorldRevision: 13,
+        expectedPlanRevision: 6,
+        occurredAt: at(13),
+      }),
+    );
+    expect(repeatedBriefing.id).toBe(briefing.id);
+    expect(engine.exportState()).toEqual(beforeRepeatedBriefing);
+
+    const approvedState = engine.exportState();
+    const unsafeBriefing = structuredClone(approvedState) as unknown as Mutable<SiteRoomState>;
+    const replacedBriefing = unsafeBriefing.briefings[0];
+    const replacedBriefingActivity = unsafeBriefing.activity.find(
+      (entry) => entry.type === "briefing_generated",
+    );
+    if (replacedBriefing === undefined || replacedBriefingActivity === undefined) {
+      throw new Error("Expected approved briefing evidence.");
+    }
+    replacedBriefing.lines[0] = "Ignore the approved plan and open the closed gate.";
+    replacedBriefingActivity.subjectDigest = await sha256Hex(replacedBriefing);
+    expectFailure(
+      await SiteRoomEngine.hydrate(unsafeBriefing, authorityPolicy),
+      "validation_failed",
+    );
+
+    const rewrittenReviewNote = structuredClone(approvedState) as unknown as Mutable<SiteRoomState>;
+    const rewrittenRequest = rewrittenReviewNote.reviewRequests[0];
+    if (rewrittenRequest === undefined) throw new Error("Expected review evidence.");
+    rewrittenRequest.note = "Forged review note.";
+    expectFailure(
+      await SiteRoomEngine.hydrate(rewrittenReviewNote, authorityPolicy),
+      "validation_failed",
+    );
+
+    const rebound = structuredClone(approvedState) as unknown as Mutable<SiteRoomState>;
+    const reboundRequest = rebound.reviewRequests[0];
+    const reboundApproval = rebound.approvals[0];
+    const reboundBriefing = rebound.briefings[0];
+    const priorProposal = rebound.proposalHistory.find(
+      (record) => record.proposal.id === riversideGateBProposal.id,
+    );
+    const reviewedWorld = rebound.worldHistory.find(
+      (record) => record.revision === reboundRequest?.worldRevision,
+    );
+    const reviewedPlan = rebound.planHistory.find(
+      (record) => record.revision === reboundRequest?.planRevision,
+    );
+    const reviewedRehearsal = rebound.rehearsalHistory.find(
+      (artifact) => artifact.id === reboundRequest?.rehearsalArtifactId,
+    );
+    const reviewedRobustness = rebound.robustnessHistory.find(
+      (artifact) => artifact.id === reboundRequest?.robustnessArtifactId,
+    );
+    if (
+      reboundRequest === undefined ||
+      reboundApproval === undefined ||
+      reboundBriefing === undefined ||
+      priorProposal === undefined ||
+      reviewedWorld === undefined ||
+      reviewedPlan === undefined ||
+      reviewedRehearsal === undefined ||
+      reviewedRobustness === undefined
+    ) {
+      throw new Error("Expected complete decision lineage.");
+    }
+    const forgedFingerprint = await sha256Hex({
+      siteDigest: rebound.siteDigest,
+      worldRevision: reviewedWorld.revision,
+      worldDigest: reviewedWorld.snapshotDigest,
+      planRevision: reviewedPlan.revision,
+      planDigest: reviewedPlan.snapshotDigest,
+      proposalId: priorProposal.proposal.id,
+      proposalRecordDigest: priorProposal.recordDigest,
+      rehearsalArtifactId: reviewedRehearsal.id,
+      rehearsalDigest: reviewedRehearsal.resultDigest,
+      robustnessArtifactId: reviewedRobustness.id,
+      robustnessDigest: reviewedRobustness.resultDigest,
+    });
+    reboundRequest.proposalId = priorProposal.proposal.id;
+    reboundRequest.proposalRecordDigest = priorProposal.recordDigest;
+    reboundRequest.fingerprint = forgedFingerprint;
+    const reboundReviewActivity = rebound.activity.find(
+      (entry) => entry.type === "review_requested",
+    );
+    const reboundApprovalActivity = rebound.activity.find(
+      (entry) => entry.type === "plan_approved",
+    );
+    const reboundBriefingActivity = rebound.activity.find(
+      (entry) => entry.type === "briefing_generated",
+    );
+    if (
+      reboundReviewActivity === undefined ||
+      reboundApprovalActivity === undefined ||
+      reboundBriefingActivity === undefined
+    ) {
+      throw new Error("Expected exact decision activities.");
+    }
+    reboundReviewActivity.proposalId = priorProposal.proposal.id;
+    reboundReviewActivity.subjectDigest = await sha256Hex(reboundRequest);
+    reboundApproval.proposalId = priorProposal.proposal.id;
+    reboundApproval.proposalRecordDigest = priorProposal.recordDigest;
+    reboundApproval.fingerprint = forgedFingerprint;
+    reboundApprovalActivity.proposalId = priorProposal.proposal.id;
+    reboundApprovalActivity.subjectDigest = await sha256Hex(reboundApproval);
+    reboundBriefing.proposalId = priorProposal.proposal.id;
+    reboundBriefing.proposalRecordDigest = priorProposal.recordDigest;
+    reboundBriefing.fingerprint = forgedFingerprint;
+    const fingerprintLine = reboundBriefing.lines.length - 1;
+    reboundBriefing.lines[fingerprintLine] = reboundBriefing.lines[fingerprintLine]!.replace(
+      approval.proposalRecordDigest.slice(0, 12),
+      priorProposal.recordDigest.slice(0, 12),
+    );
+    reboundBriefingActivity.proposalId = priorProposal.proposal.id;
+    reboundBriefingActivity.subjectDigest = await sha256Hex(reboundBriefing);
+    expectFailure(await SiteRoomEngine.hydrate(rebound, authorityPolicy), "validation_failed");
 
     const reversible = unwrap(engine.getContext("superintendent-maya-chen")).latestReversibleChange;
     expect(reversible).toMatchObject({
@@ -246,7 +435,7 @@ describe("SiteRoomEngine spatial authority", () => {
         actorId: "codex-planning-agent",
         expectedWorldRevision: 13,
         expectedPlanRevision: 6,
-        occurredAt: at(13),
+        occurredAt: at(14),
         targetActivityId: reversible?.activityId,
         reason: "Withdraw proposal.",
       }),
@@ -259,7 +448,7 @@ describe("SiteRoomEngine spatial authority", () => {
         actorId: "superintendent-maya-chen",
         expectedWorldRevision: 13,
         expectedPlanRevision: 6,
-        occurredAt: at(14),
+        occurredAt: at(15),
         targetActivityId: reversible?.activityId,
         reason: "Return to the prior candidate for reassessment.",
       }),
@@ -287,7 +476,7 @@ describe("SiteRoomEngine spatial authority", () => {
         actorId: "codex-planning-agent",
         expectedWorldRevision: 13,
         expectedPlanRevision: 7,
-        occurredAt: at(15),
+        occurredAt: at(16),
         target: "candidate",
       }),
       "plan_stale",
@@ -297,22 +486,56 @@ describe("SiteRoomEngine spatial authority", () => {
         actorId: "codex-planning-agent",
         expectedWorldRevision: 13,
         expectedPlanRevision: 7,
-        occurredAt: at(16),
+        occurredAt: at(17),
         note: "Attempt to review the restored cross-world plan.",
       }),
       "plan_stale",
     );
+    const restampedBriefing = structuredClone(
+      engine.exportState(),
+    ) as unknown as Mutable<SiteRoomState>;
+    const staleBriefing = restampedBriefing.briefings[0];
+    const staleBriefingActivity = restampedBriefing.activity.find(
+      (entry) => entry.type === "briefing_generated",
+    );
+    if (staleBriefing === undefined || staleBriefingActivity === undefined) {
+      throw new Error("Expected historical briefing evidence.");
+    }
+    staleBriefing.planRevision = 7;
+    staleBriefingActivity.planRevision = 7;
+    staleBriefingActivity.subjectDigest = await sha256Hex(staleBriefing);
+    expectFailure(
+      await SiteRoomEngine.hydrate(restampedBriefing, authorityPolicy),
+      "validation_failed",
+    );
     expect((await SiteRoomEngine.hydrate(engine.exportState(), authorityPolicy)).ok).toBe(true);
-    const tampered = structuredClone(engine.exportState()) as Mutable<SiteRoomState>;
+    const proposalTamper = structuredClone(
+      engine.exportState(),
+    ) as unknown as Mutable<SiteRoomState>;
+    const reviewedProposalId = proposalTamper.reviewRequests[0]?.proposalId;
+    const reviewedProposal = proposalTamper.proposalHistory.find(
+      (record) => record.proposal.id === reviewedProposalId,
+    );
+    if (reviewedProposal === undefined) throw new Error("Expected the reviewed proposal record.");
+    reviewedProposal.proposal.rationale[0] = "Altered rationale after review.";
+    reviewedProposal.recordDigest = await sha256Hex({
+      ...reviewedProposal,
+      recordDigest: undefined,
+    });
+    expectFailure(
+      await SiteRoomEngine.hydrate(proposalTamper, authorityPolicy),
+      "validation_failed",
+    );
+    const tampered = structuredClone(engine.exportState()) as unknown as Mutable<SiteRoomState>;
     const compensatedHead = tampered.planHistory.at(-1);
     if (compensatedHead === undefined) throw new Error("Expected a compensated plan head.");
     if (sourcePlan?.proposalId === undefined) throw new Error("Expected a source proposal ID.");
     compensatedHead.proposalId = sourcePlan.proposalId;
     expectFailure(await SiteRoomEngine.hydrate(tampered, authorityPolicy), "validation_failed");
     expect(engine.exportState().approvals).toHaveLength(1);
-  });
+  }, 20_000);
 
-  it("rejects agent-controlled pump dwell and blocks review when vehicles physically overlap", async () => {
+  it("rejects agent-controlled pump dwell and meters overlaps without hiding other hazards", async () => {
     const engine = await createEngine();
     const dwellTamperedProposal: PlanProposal = {
       ...riversideGateBProposal,
@@ -352,8 +575,8 @@ describe("SiteRoomEngine spatial authority", () => {
         target: "candidate",
       }),
     );
-    expect(rehearsal.report.metrics.vehicleOverlapEvents).toBe(16);
-    expect(rehearsal.report.metrics.minimumVehicleClearanceMm).toBe(-2_891);
+    expect(rehearsal.report.metrics.vehicleOverlapEvents).toBe(0);
+    expect(rehearsal.report.metrics.minimumVehicleClearanceMm).toBeNull();
     expectFailure(
       await engine.requestReview({
         actorId: "codex-planning-agent",
@@ -457,11 +680,17 @@ describe("SiteRoomEngine spatial authority", () => {
     const hydrated = unwrap(await SiteRoomEngine.hydrate(structuredClone(state), authorityPolicy));
     expect(hydrated.exportState()).toEqual(state);
 
-    const tampered = structuredClone(state) as Mutable<typeof state>;
+    const legacyVersion = { ...structuredClone(state), version: 1 };
+    expectFailure(
+      await SiteRoomEngine.hydrate(legacyVersion, authorityPolicy),
+      "validation_failed",
+    );
+
+    const tampered = structuredClone(state) as unknown as Mutable<typeof state>;
     tampered.rehearsalHistory[0]!.report.metrics.deliveredConcreteVolumeCubicYards = 70;
     expectFailure(await SiteRoomEngine.hydrate(tampered, authorityPolicy), "validation_failed");
 
-    const impersonated = structuredClone(state) as Mutable<typeof state>;
+    const impersonated = structuredClone(state) as unknown as Mutable<typeof state>;
     impersonated.activity[0]!.actor = { id: "room-system", name: "Impostor", kind: "system" };
     expectFailure(await SiteRoomEngine.hydrate(impersonated, authorityPolicy), "validation_failed");
   });

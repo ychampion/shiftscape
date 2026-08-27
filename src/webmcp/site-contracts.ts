@@ -20,7 +20,25 @@ export interface SiteToolRequestOptions {
   readonly signal: AbortSignal;
 }
 
-export interface ExactSiteRevisionInput {
+export type SitePageLayer = "live" | "baseline" | "proposal" | "compare";
+
+export interface SitePageContext {
+  readonly selection?: {
+    readonly id: string;
+    readonly kind: string;
+  };
+  readonly selected_ground_region_id?: string;
+  readonly focused_conflict_id?: string;
+  readonly timeline_second: number;
+  readonly visible_layer: SitePageLayer;
+}
+
+export interface PageContextCarrier {
+  /** Injected by Shiftscape after WebMCP validates the model-authored arguments. */
+  readonly page_context?: SitePageContext;
+}
+
+export interface ExactSiteRevisionInput extends PageContextCarrier {
   readonly expected_world_revision: number;
   readonly expected_plan_revision: number;
 }
@@ -29,7 +47,7 @@ export interface SiteMutationInput extends ExactSiteRevisionInput {
   readonly operation_id: string;
 }
 
-export interface ReadSiteStateInput {
+export interface ReadSiteStateInput extends PageContextCarrier {
   readonly known_world_revision?: number;
   readonly known_plan_revision?: number;
   /** Up to 12 exact server-owned object IDs for a bounded geometry projection. */
@@ -42,8 +60,8 @@ export interface ReadSiteStateInput {
 export interface PourMovementInput {
   /** Existing truck identifier read from the live site context. */
   readonly truck_id: string;
-  /** Existing server-owned route identifier read from the live site context. */
-  readonly route_id: string;
+  /** Ordered directed edges read from inspect_movement_graph. Geometry is compiled server-side. */
+  readonly edge_ids: readonly string[];
   readonly scheduled_arrival_second: number;
 }
 
@@ -74,7 +92,7 @@ export type PourPlanChangeInput =
   | {
       readonly kind: "reroute_truck";
       readonly truck_id: string;
-      readonly route_id: string;
+      readonly edge_ids: readonly string[];
     }
   | {
       readonly kind: "remove_truck";
@@ -97,6 +115,25 @@ export interface RunPourRehearsalInput extends SiteMutationInput {
   readonly target: "baseline" | "candidate";
   readonly proposal_id?: string;
   readonly expected_proposal_revision?: number;
+}
+
+export interface InspectMovementGraphInput extends ExactSiteRevisionInput {
+  readonly anchor:
+    "entry_gates" | "service" | "current_selection" | "selected_ground_region" | "focused_conflict";
+  readonly node_id?: string;
+  readonly max_hops?: number;
+}
+
+export interface AskFieldQuestionInput extends SiteMutationInput {
+  readonly question_kind: "ground_condition" | "gate_availability";
+  readonly target_ref: "current_selection" | "selected_ground_region" | "focused_conflict";
+  readonly question: string;
+}
+
+export interface RunRobustnessRehearsalInput extends SiteMutationInput {
+  readonly proposal_id: string;
+  readonly expected_proposal_revision: number;
+  readonly profile: "operational-v1";
 }
 
 export interface RequestPlanReviewInput extends SiteMutationInput {
@@ -126,6 +163,10 @@ export interface SiteToolApi {
     input: ReadSiteStateInput,
     options: SiteToolRequestOptions,
   ): Promise<SiteToolResult>;
+  inspectMovementGraph(
+    input: InspectMovementGraphInput,
+    options: SiteToolRequestOptions,
+  ): Promise<SiteToolResult>;
   createPourProposal(
     input: CreatePourProposalInput,
     options: SiteToolRequestOptions,
@@ -140,6 +181,14 @@ export interface SiteToolApi {
   ): Promise<SiteToolResult>;
   runPourRehearsal(
     input: RunPourRehearsalInput,
+    options: SiteToolRequestOptions,
+  ): Promise<SiteToolResult>;
+  runRobustnessRehearsal(
+    input: RunRobustnessRehearsalInput,
+    options: SiteToolRequestOptions,
+  ): Promise<SiteToolResult>;
+  askFieldQuestion(
+    input: AskFieldQuestionInput,
     options: SiteToolRequestOptions,
   ): Promise<SiteToolResult>;
   requestPlanReview(
@@ -157,7 +206,16 @@ export interface SiteToolApi {
 }
 
 export type SiteToolSurface =
-  "activity" | "briefing" | "conflicts" | "history" | "proposal" | "rehearsal" | "review" | "site";
+  | "activity"
+  | "briefing"
+  | "conflicts"
+  | "field"
+  | "graph"
+  | "history"
+  | "proposal"
+  | "rehearsal"
+  | "review"
+  | "site";
 
 export interface SiteToolFocus {
   readonly surface: SiteToolSurface;
@@ -182,5 +240,6 @@ export interface SiteToolUiEffect {
  * page has visibly committed the activity/focus effect, not merely queued it.
  */
 export interface SiteToolUiBridge {
+  readPageContext(): SitePageContext;
   presentToolActivity(effect: SiteToolUiEffect, options: SiteToolRequestOptions): Promise<void>;
 }

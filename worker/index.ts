@@ -1,7 +1,11 @@
 import type { SiteJsonValue } from "../src/webmcp/site-contracts.js";
-import { HUMAN_SITE_CAPABILITY_HEADER } from "../src/api/site-contracts.js";
+import {
+  HUMAN_SITE_CAPABILITY_HEADER,
+  HUMAN_SITE_STREAM_PROTOCOL_PREFIX,
+} from "../src/api/site-contracts.js";
 import {
   SITE_ROOM_HTTP_ROUTES,
+  SITE_STREAM_ROLE_HEADER,
   type SiteRoomHttpMethod,
   type SiteRoomRouteName,
 } from "./site-contracts.js";
@@ -24,6 +28,27 @@ export { SiteRoom };
 const MAX_SITE_REQUEST_BODY_BYTES = 64 * 1024;
 const PROVISIONING_ACTION = "shiftscape_room";
 const DEVELOPMENT_PROVISIONING_TOKEN = "local-development";
+
+type StreamCredential =
+  | { readonly role: "agent" }
+  | { readonly role: "human"; readonly capability: string }
+  | { readonly role: "invalid" };
+
+function streamCredential(request: Request): StreamCredential {
+  const header = request.headers.get("Sec-WebSocket-Protocol");
+  if (header === null) return { role: "agent" };
+  const protocols = header
+    .split(",")
+    .map((protocol) => protocol.trim())
+    .filter(Boolean);
+  if (protocols.length !== 1) return { role: "invalid" };
+  const protocol = protocols[0] ?? "";
+  if (!protocol.startsWith(HUMAN_SITE_STREAM_PROTOCOL_PREFIX)) return { role: "invalid" };
+  const capability = SiteHumanCapabilitySchema.safeParse(
+    protocol.slice(HUMAN_SITE_STREAM_PROTOCOL_PREFIX.length),
+  );
+  return capability.success ? { role: "human", capability: capability.data } : { role: "invalid" };
+}
 
 interface ShiftscapeEnv extends Env {
   readonly ROOM_HANDLE_SECRET?: string;
@@ -115,6 +140,63 @@ function exactNumberQuery(url: URL, key: string): number | undefined | null {
   return Number.isSafeInteger(value) ? value : null;
 }
 
+const SITE_PAGE_CONTEXT_QUERY_KEYS = [
+  "page_timeline_second",
+  "page_visible_layer",
+  "page_selection_id",
+  "page_selection_kind",
+  "page_ground_region_id",
+  "page_conflict_id",
+] as const;
+
+function readPageContextQuery(
+  url: URL,
+):
+  | { readonly ok: true; readonly value: Record<string, unknown> }
+  | { readonly ok: false; readonly response: Response } {
+  const present = SITE_PAGE_CONTEXT_QUERY_KEYS.some((key) => url.searchParams.has(key));
+  if (!present) return { ok: true, value: {} };
+  const timeline = exactNumberQuery(url, "page_timeline_second");
+  const layers = url.searchParams.getAll("page_visible_layer");
+  const selectionIds = url.searchParams.getAll("page_selection_id");
+  const selectionKinds = url.searchParams.getAll("page_selection_kind");
+  const groundRegions = url.searchParams.getAll("page_ground_region_id");
+  const conflicts = url.searchParams.getAll("page_conflict_id");
+  if (
+    timeline === null ||
+    timeline === undefined ||
+    layers.length !== 1 ||
+    selectionIds.length > 1 ||
+    selectionKinds.length > 1 ||
+    selectionIds.length !== selectionKinds.length ||
+    groundRegions.length > 1 ||
+    conflicts.length > 1
+  ) {
+    return {
+      ok: false,
+      response: siteFailure(
+        400,
+        "invalid_page_context",
+        "Page context requires one timeline/layer and an unambiguous selection and focus.",
+      ),
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      page_context: {
+        timeline_second: timeline,
+        visible_layer: layers[0],
+        ...(selectionIds.length === 0
+          ? {}
+          : { selection: { id: selectionIds[0], kind: selectionKinds[0] } }),
+        ...(groundRegions.length === 0 ? {} : { selected_ground_region_id: groundRegions[0] }),
+        ...(conflicts.length === 0 ? {} : { focused_conflict_id: conflicts[0] }),
+      },
+    },
+  };
+}
+
 function readSiteQuery(
   route: SiteRoomRouteName,
   url: URL,
@@ -122,17 +204,42 @@ function readSiteQuery(
   | { readonly ok: true; readonly value: unknown }
   | { readonly ok: false; readonly response: Response } {
   let allowed: ReadonlySet<string>;
-  if (route === "read_site_state" || route === "read_full_site_context") {
-    allowed = new Set(["known_world_revision", "known_plan_revision", "include", "object_id"]);
+  if (
+    route === "read_site_state" ||
+    route === "read_full_site_context" ||
+    route === "read_agent_visual_context"
+  ) {
+    allowed = new Set([
+      "known_world_revision",
+      "known_plan_revision",
+      "include",
+      "object_id",
+      ...SITE_PAGE_CONTEXT_QUERY_KEYS,
+    ]);
+  } else if (route === "inspect_movement_graph") {
+    allowed = new Set([
+      "expected_world_revision",
+      "expected_plan_revision",
+      "anchor",
+      "node_id",
+      "max_hops",
+      ...SITE_PAGE_CONTEXT_QUERY_KEYS,
+    ]);
   } else if (route === "focus_rehearsal_event") {
     allowed = new Set([
       "expected_world_revision",
       "expected_plan_revision",
       "rehearsal_id",
       "event_id",
+      ...SITE_PAGE_CONTEXT_QUERY_KEYS,
     ]);
   } else if (route === "read_shift_briefing") {
-    allowed = new Set(["expected_world_revision", "expected_plan_revision", "format"]);
+    allowed = new Set([
+      "expected_world_revision",
+      "expected_plan_revision",
+      "format",
+      ...SITE_PAGE_CONTEXT_QUERY_KEYS,
+    ]);
   } else {
     allowed = new Set();
   }
@@ -146,7 +253,13 @@ function readSiteQuery(
       ),
     };
   }
-  if (route === "read_site_state" || route === "read_full_site_context") {
+  const pageContext = readPageContextQuery(url);
+  if (!pageContext.ok) return pageContext;
+  if (
+    route === "read_site_state" ||
+    route === "read_full_site_context" ||
+    route === "read_agent_visual_context"
+  ) {
     const knownWorld = exactNumberQuery(url, "known_world_revision");
     const knownPlan = exactNumberQuery(url, "known_plan_revision");
     if (knownWorld === null || knownPlan === null) {
@@ -170,6 +283,43 @@ function readSiteQuery(
         ...(url.searchParams.getAll("object_id").length === 0
           ? {}
           : { object_ids: url.searchParams.getAll("object_id") }),
+        ...pageContext.value,
+      },
+    };
+  }
+  if (route === "inspect_movement_graph") {
+    const world = exactNumberQuery(url, "expected_world_revision");
+    const plan = exactNumberQuery(url, "expected_plan_revision");
+    const anchors = url.searchParams.getAll("anchor");
+    const nodes = url.searchParams.getAll("node_id");
+    const hops = exactNumberQuery(url, "max_hops");
+    if (
+      world === null ||
+      plan === null ||
+      world === undefined ||
+      plan === undefined ||
+      anchors.length !== 1 ||
+      nodes.length > 1 ||
+      hops === null
+    ) {
+      return {
+        ok: false,
+        response: siteFailure(
+          400,
+          "invalid_query",
+          "Graph inspection requires one exact W/P, anchor, and optional node/hop bound.",
+        ),
+      };
+    }
+    return {
+      ok: true,
+      value: {
+        expected_world_revision: world,
+        expected_plan_revision: plan,
+        anchor: anchors[0],
+        ...(nodes.length === 0 ? {} : { node_id: nodes[0] }),
+        ...(hops === undefined ? {} : { max_hops: hops }),
+        ...pageContext.value,
       },
     };
   }
@@ -202,6 +352,7 @@ function readSiteQuery(
         expected_plan_revision: plan,
         rehearsal_id: rehearsals[0],
         event_id: events[0],
+        ...pageContext.value,
       },
     };
   }
@@ -231,6 +382,7 @@ function readSiteQuery(
         expected_world_revision: world,
         expected_plan_revision: plan,
         ...(formats.length === 0 ? {} : { format: formats[0] }),
+        ...pageContext.value,
       },
     };
   }
@@ -594,7 +746,27 @@ async function invokeSiteRoom(
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return siteFailure(426, "websocket_upgrade_required", "Upgrade: websocket is required.");
     }
-    return room.fetch(request);
+    const credential = streamCredential(request);
+    if (credential.role === "invalid") {
+      return siteFailure(
+        400,
+        "stream_protocol_invalid",
+        "The realtime stream protocol is invalid.",
+      );
+    }
+    if (
+      credential.role === "human" &&
+      !(await verifySiteRoomClaimBinding(env, route.roomId, credential.capability))
+    ) {
+      return siteFailure(
+        403,
+        "human_capability_invalid",
+        "This realtime stream is not bound to the workspace superintendent.",
+      );
+    }
+    const headers = new Headers(request.headers);
+    headers.set(SITE_STREAM_ROLE_HEADER, credential.role);
+    return room.fetch(new Request(request, { headers }));
   }
   let body: unknown;
   if (request.method === "GET") {

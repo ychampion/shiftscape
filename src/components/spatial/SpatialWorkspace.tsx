@@ -41,6 +41,7 @@ function focusPointForObject(
   if (objectId === "site" || objectId === model.boundary.id) return model.boundary.center;
   return (
     model.gates.find((item) => item.id === objectId)?.position ??
+    model.groundRegions.find((item) => item.id === objectId)?.center ??
     model.zones.find((item) => item.id === objectId)?.center ??
     model.barriers.find((item) => item.id === objectId)?.position ??
     model.vehicles.find((item) => item.id === objectId)?.position ??
@@ -80,8 +81,12 @@ export function SpatialWorkspace({
 }: SpatialWorkspaceProps) {
   const reducedMotion = useReducedMotion();
   const focusSequence = useRef(0);
-  const [localFocus, setLocalFocus] = useState<SiteFocusRequest | undefined>();
-  const activeFocus = focusRequest ?? localFocus;
+  const [localFocus, setLocalFocus] = useState<{
+    readonly request: SiteFocusRequest;
+    readonly externalFocusId: string | undefined;
+  }>();
+  const activeFocus =
+    localFocus?.externalFocusId === focusRequest?.id ? localFocus?.request : focusRequest;
 
   const activeConflict = useMemo(
     () =>
@@ -111,7 +116,7 @@ export function SpatialWorkspace({
       ...(cameraPosition ? { cameraPosition } : {}),
       ...(zoom ? { zoom } : {}),
     };
-    setLocalFocus(next);
+    setLocalFocus({ request: next, externalFocusId: focusRequest?.id });
   };
 
   const focusPreset = (preset: SiteFocusPreset) => {
@@ -239,9 +244,9 @@ export function SpatialWorkspace({
               <i className="is-constraint" />
               Locked reality
             </span>
-            <span aria-label="Calculated conflict heat">
+            <span aria-label="Calculated hazard heat">
               <i className="is-conflict" />
-              Conflict heat
+              Hazard heat
             </span>
           </div>
           {embedded ? (
@@ -259,8 +264,8 @@ export function SpatialWorkspace({
             gates, {scene.vehicles.length}
             vehicles, {scene.crews.length} crews, and{" "}
             {scene.conflicts.filter((conflict) => conflictIsVisible(conflict, viewMode)).length}{" "}
-            calculated conflicts in this spatial layer. Use the site object index after the canvas
-            for an equivalent structured view.
+            calculated hazard episodes in this spatial layer. Use the site object index after the
+            canvas for an equivalent structured view.
           </p>
         </div>
 

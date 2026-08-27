@@ -29,10 +29,12 @@ import { SpatialWorkspace } from "./components/spatial/SpatialWorkspace";
 import type {
   SiteCoordinate,
   SiteFocusRequest,
+  SiteObjectKind,
   SiteObjectSelection,
   SiteViewMode,
 } from "./components/spatial/spatial-workspace.types";
 import type { SiteWorld, SimulationEvent } from "./spatial/contracts";
+import { groupHazardEpisodes } from "./spatial/hazard-episodes";
 import {
   exactSitePrompt,
   passesReview,
@@ -42,6 +44,7 @@ import {
 } from "./ui/site-product-models";
 import {
   createFreshSiteRoomUrl,
+  createAgentCompanionUrl,
   createHumanCapability,
   createSiteOperationId,
   decodeSiteWorkspaceContext,
@@ -49,8 +52,11 @@ import {
   formatRehearsalTime,
   formatSiteTimestamp,
   persistSiteRoomSession,
+  isAgentCompanionLocation,
+  resolveAgentCompanionSession,
   resolveSiteRoomSession,
   shortDigest,
+  type AgentCompanionSession,
   type SiteRoomSession,
   type SiteWorkspaceContext,
 } from "./ui/site-runtime";
@@ -59,14 +65,18 @@ import {
   getNormalizedSiteTools,
   registerSiteTools,
   SITE_TOOL_NAMES,
+  type AskFieldQuestionInput,
   type CreatePourProposalInput,
   type FocusRehearsalEventInput,
+  type InspectMovementGraphInput,
   type NormalizedSiteTool,
   type ReadShiftBriefingInput,
   type ReadSiteStateInput,
   type RequestPlanReviewInput,
   type RevisePourProposalInput,
   type RunPourRehearsalInput,
+  type RunRobustnessRehearsalInput,
+  type SitePageContext,
   type SiteToolApi,
   type SiteToolName,
   type SiteToolRequestOptions,
@@ -99,6 +109,15 @@ interface FetchedContext {
 interface ToolExchange {
   readonly input: unknown;
   readonly result?: SiteToolResult;
+}
+
+interface FieldAnswerDraft {
+  readonly questionId: string;
+  readonly note: string;
+  readonly condition:
+    "paved" | "compacted" | "firm" | "gravel" | "soft" | "waterlogged" | "unstable";
+  readonly vehicleAccess: "open" | "closed";
+  readonly gateState: "open" | "closed";
 }
 
 function isAbortError(error: unknown): boolean {
@@ -170,7 +189,11 @@ function findObjectLabel(context: SiteWorkspaceContext, objectId: string): strin
   const world = context.world.snapshot;
   return (
     world.gates.find((item) => item.id === objectId)?.name ??
+    world.movementGraph.groundRegions.find((item) => item.id === objectId)?.name ??
     world.routes.find((item) => item.id === objectId)?.name ??
+    context.plan.snapshot.composedRoutes.find((item) => item.id === objectId)?.name ??
+    context.activeProposal?.proposal.plan.composedRoutes.find((item) => item.id === objectId)
+      ?.name ??
     world.zones.find((item) => item.id === objectId)?.name ??
     world.barriers.find((item) => item.id === objectId)?.name ??
     world.trucks.find((item) => item.id === objectId)?.label ??
@@ -178,6 +201,34 @@ function findObjectLabel(context: SiteWorkspaceContext, objectId: string): strin
     world.lockedConstraints.find((item) => item.id === objectId)?.id ??
     objectId
   );
+}
+
+function findObjectKind(context: SiteWorkspaceContext, objectId: string): SiteObjectKind {
+  const world = context.world.snapshot;
+  if (findEvent(context, objectId)) return "conflict";
+  if (world.gates.some((item) => item.id === objectId)) return "gate";
+  if (world.movementGraph.groundRegions.some((item) => item.id === objectId)) {
+    return "ground-region";
+  }
+  if (
+    world.routes.some((item) => item.id === objectId) ||
+    context.plan.snapshot.composedRoutes.some((item) => item.id === objectId) ||
+    context.activeProposal?.proposal.plan.composedRoutes.some((item) => item.id === objectId)
+  ) {
+    return "route";
+  }
+  const zone = world.zones.find((item) => item.id === objectId);
+  if (zone) return zone.kind === "existing_structure" ? "structure" : "staging-zone";
+  if (world.barriers.some((item) => item.id === objectId)) return "barrier";
+  if (world.trucks.some((item) => item.id === objectId)) return "truck";
+  if (world.crews.some((item) => item.id === objectId || item.crewId === objectId)) return "crew";
+  if (world.lockedConstraints.some((item) => item.id === objectId)) return "constraint";
+  if (world.notes.some((item) => item.id === objectId)) return "note";
+  if (context.activeProposal?.proposal.uncertainties.some((item) => item.id === objectId)) {
+    return "uncertainty";
+  }
+  if (world.crane.id === objectId) return "crane";
+  return "route";
 }
 
 function findEvent(context: SiteWorkspaceContext, eventId: string): SimulationEvent | undefined {
@@ -205,14 +256,20 @@ function createObservedToolApi(
   return {
     readSiteState: (input: ReadSiteStateInput, options: SiteToolRequestOptions) =>
       observe("read_site_state", input, () => api.readSiteState(input, options)),
+    inspectMovementGraph: (input: InspectMovementGraphInput, options: SiteToolRequestOptions) =>
+      observe("inspect_movement_graph", input, () => api.inspectMovementGraph(input, options)),
     createPourProposal: (input: CreatePourProposalInput, options: SiteToolRequestOptions) =>
       observe("create_pour_proposal", input, () => api.createPourProposal(input, options)),
     revisePourProposal: (input: RevisePourProposalInput, options: SiteToolRequestOptions) =>
       observe("revise_pour_proposal", input, () => api.revisePourProposal(input, options)),
     runPourRehearsal: (input: RunPourRehearsalInput, options: SiteToolRequestOptions) =>
       observe("run_pour_rehearsal", input, () => api.runPourRehearsal(input, options)),
+    runRobustnessRehearsal: (input: RunRobustnessRehearsalInput, options: SiteToolRequestOptions) =>
+      observe("run_robustness_rehearsal", input, () => api.runRobustnessRehearsal(input, options)),
     focusRehearsalEvent: (input: FocusRehearsalEventInput, options: SiteToolRequestOptions) =>
       observe("focus_rehearsal_event", input, () => api.focusRehearsalEvent(input, options)),
+    askFieldQuestion: (input: AskFieldQuestionInput, options: SiteToolRequestOptions) =>
+      observe("ask_field_question", input, () => api.askFieldQuestion(input, options)),
     requestPlanReview: (input: RequestPlanReviewInput, options: SiteToolRequestOptions) =>
       observe("request_plan_review", input, () => api.requestPlanReview(input, options)),
     readShiftBriefing: (input: ReadShiftBriefingInput, options: SiteToolRequestOptions) =>
@@ -279,13 +336,23 @@ function SiteProductShell({
   );
 }
 
-function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSession }) {
-  const { roomId, humanCapability } = roomSession;
+type WorkspaceSession = SiteRoomSession | AgentCompanionSession;
+
+function SiteWorkspaceApp({ roomSession }: { readonly roomSession: WorkspaceSession }) {
+  const { roomId } = roomSession;
+  const isAgentCompanion = "role" in roomSession && roomSession.role === "agent";
   const api = useMemo(() => new SiteApiClient({ roomId }), [roomId]);
   const humanApi = useMemo(
-    () => new HumanSiteApiClient({ roomId, humanCapability }),
-    [humanCapability, roomId],
+    () =>
+      isAgentCompanion
+        ? undefined
+        : new HumanSiteApiClient({
+            roomId,
+            humanCapability: "humanCapability" in roomSession ? roomSession.humanCapability : "",
+          }),
+    [isAgentCompanion, roomId, roomSession],
   );
+  const streamApi = humanApi ?? api;
   const [context, setContext] = useState<SiteWorkspaceContext | null>(null);
   const roomReady = context !== null;
   const contextRef = useRef<SiteWorkspaceContext | null>(null);
@@ -322,6 +389,7 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
   const [barrierOffsetMetres, setBarrierOffsetMetres] = useState(0);
   const [noteText, setNoteText] = useState("");
   const [notePlacementEnabled, setNotePlacementEnabled] = useState(false);
+  const [fieldAnswerDraft, setFieldAnswerDraft] = useState<FieldAnswerDraft | undefined>();
   const [briefingOpen, setBriefingOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [guideVisible, setGuideVisible] = useState(true);
@@ -331,10 +399,27 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
   const humanAccessReady = useRef(false);
   const humanAccessClaim = useRef<Promise<void> | null>(null);
   const humanController = useRef<AbortController | null>(null);
+  const activeToolActivities = useRef(new Set<string>());
+  const pendingRealtimeRefresh = useRef(false);
+  const realtimeRefreshRequest = useRef<(() => void) | null>(null);
   const [toolExchanges] = useState(() => new Map<SiteToolName, ToolExchange>());
+  const pageContextRef = useRef<SitePageContext>({
+    timeline_second: 0,
+    visible_layer: "baseline",
+  });
+  useEffect(() => {
+    pageContextRef.current = {
+      ...(selection ? { selection: { id: selection.id, kind: selection.kind } } : {}),
+      ...(selection?.kind === "ground-region" ? { selected_ground_region_id: selection.id } : {}),
+      ...(selection?.kind === "conflict" ? { focused_conflict_id: selection.id } : {}),
+      timeline_second: Math.max(0, Math.round(currentSecond)),
+      visible_layer: viewMode,
+    };
+  }, [currentSecond, selection, viewMode]);
 
   const ensureHumanAccess = useCallback(
     async (signal: AbortSignal): Promise<void> => {
+      if (!humanApi) throw new Error("Agent companions cannot claim human room authority.");
       if (humanAccessReady.current) return;
       humanAccessClaim.current ??= (async () => {
         const claimed = await humanApi.claimAccess({}, { signal });
@@ -349,9 +434,20 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
     [humanApi],
   );
 
+  const requireHumanApi = useCallback((): HumanSiteApiClient => {
+    if (!humanApi) throw new Error("Human controls are unavailable in the agent companion.");
+    return humanApi;
+  }, [humanApi]);
+
   const fetchContext = useCallback(
     async (signal: AbortSignal): Promise<FetchedContext> => {
       const sequence = ++contextRequestSequence.current;
+      if (isAgentCompanion) {
+        const response = await api.readVisualContext({}, { signal });
+        if (!response.ok) throw new Error(response.summary);
+        return { sequence, value: decodeSiteWorkspaceContext(response.context) };
+      }
+      if (!humanApi) throw new Error("Human site authority is unavailable.");
       let response = await humanApi.readFullContext({ include: fullContextSections }, { signal });
       if (!response.ok && response.error_code === "room_not_provisioned") {
         await ensureHumanAccess(signal);
@@ -361,7 +457,7 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
       humanAccessReady.current = true;
       return { sequence, value: decodeSiteWorkspaceContext(response.context) };
     },
-    [ensureHumanAccess, humanApi],
+    [api, ensureHumanAccess, humanApi, isAgentCompanion],
   );
 
   const installFetchedContext = useCallback((fetched: FetchedContext): boolean => {
@@ -464,23 +560,78 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
     let stopped = false;
     let connectedOnce = false;
     let reconnectAttempt = 0;
+    let connectionGeneration = 0;
+    let refreshController: AbortController | undefined;
     const lifecycle = new AbortController();
 
+    const clearRetry = () => {
+      if (retryTimer === undefined) return;
+      window.clearTimeout(retryTimer);
+      retryTimer = undefined;
+    };
+
+    const closeCurrentSocket = (reason: string) => {
+      const current = socket;
+      socket = undefined;
+      if (current === undefined || current.readyState >= 2) return;
+      try {
+        current.close(1000, reason);
+      } catch {
+        // A transport can cross into CLOSED between the readyState check and close().
+      }
+    };
+
     const refresh = () => {
+      if (
+        activeToolActivities.current.size > 0 ||
+        humanController.current !== null ||
+        refreshController !== undefined
+      ) {
+        pendingRealtimeRefresh.current = true;
+        return;
+      }
+      pendingRealtimeRefresh.current = false;
       const controller = new AbortController();
+      refreshController = controller;
       const abort = () => controller.abort(lifecycle.signal.reason);
       lifecycle.signal.addEventListener("abort", abort, { once: true });
+      const complete = () => {
+        lifecycle.signal.removeEventListener("abort", abort);
+        if (refreshController === controller) refreshController = undefined;
+        if (pendingRealtimeRefresh.current && !stopped && !lifecycle.signal.aborted) {
+          window.queueMicrotask(refresh);
+        }
+      };
       void fetchContext(controller.signal).then(
         (fetched) => {
-          lifecycle.signal.removeEventListener("abort", abort);
           installFetchedContext(fetched);
+          complete();
         },
         (error: unknown) => {
-          lifecycle.signal.removeEventListener("abort", abort);
+          complete();
           if (!isAbortError(error))
             setLiveMessage(`Realtime refresh failed: ${errorSummary(error)}`);
         },
       );
+    };
+    realtimeRefreshRequest.current = refresh;
+
+    const scheduleReconnect = (generation: number) => {
+      if (
+        generation !== connectionGeneration ||
+        stopped ||
+        lifecycle.signal.aborted ||
+        !navigator.onLine
+      )
+        return;
+      clearRetry();
+      const baseDelay = Math.min(30_000, 1_000 * 2 ** Math.min(reconnectAttempt, 5));
+      const jitteredDelay = Math.round(baseDelay * (0.8 + Math.random() * 0.4));
+      reconnectAttempt += 1;
+      retryTimer = window.setTimeout(() => {
+        retryTimer = undefined;
+        if (generation === connectionGeneration) connect();
+      }, jitteredDelay);
     };
 
     const connect = () => {
@@ -488,49 +639,75 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
         setConnection("offline");
         return;
       }
+      clearRetry();
+      const generation = ++connectionGeneration;
+      closeCurrentSocket("Replacing stale site-room subscription.");
       setConnection(connectedOnce ? "reconnecting" : "connecting");
+      let candidate: WebSocket;
       try {
-        socket = api.connect(() => refresh(), {
-          signal: lifecycle.signal,
-          onError: (failure) => setLiveMessage(failure.summary),
-        });
+        candidate = streamApi.connect(
+          () => {
+            if (generation === connectionGeneration) refresh();
+          },
+          {
+            signal: lifecycle.signal,
+            onError: (failure) => {
+              if (generation === connectionGeneration) setLiveMessage(failure.summary);
+            },
+          },
+        );
       } catch (error) {
-        if (!isAbortError(error)) setConnection("offline");
+        if (!isAbortError(error) && generation === connectionGeneration) {
+          setConnection(connectedOnce ? "reconnecting" : "offline");
+          scheduleReconnect(generation);
+        }
         return;
       }
-      socket.addEventListener("open", () => {
+      if (generation !== connectionGeneration || stopped || lifecycle.signal.aborted) {
+        if (candidate.readyState < 2) candidate.close(1000, "Stale site-room subscription.");
+        return;
+      }
+      socket = candidate;
+      candidate.addEventListener("open", () => {
+        if (generation !== connectionGeneration) return;
         connectedOnce = true;
         reconnectAttempt = 0;
         setConnection("live");
+        refresh();
       });
-      socket.addEventListener("close", () => {
+      candidate.addEventListener("close", () => {
+        if (generation !== connectionGeneration) return;
+        if (socket === candidate) socket = undefined;
         if (stopped || lifecycle.signal.aborted || !navigator.onLine) return;
         setConnection("reconnecting");
-        const baseDelay = Math.min(30_000, 1_000 * 2 ** Math.min(reconnectAttempt, 5));
-        const jitteredDelay = Math.round(baseDelay * (0.8 + Math.random() * 0.4));
-        reconnectAttempt += 1;
-        retryTimer = window.setTimeout(connect, jitteredDelay);
+        scheduleReconnect(generation);
       });
     };
 
     const online = () => {
       reconnectAttempt = 0;
-      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
       connect();
     };
-    const offline = () => setConnection("offline");
+    const offline = () => {
+      connectionGeneration += 1;
+      clearRetry();
+      closeCurrentSocket("Browser went offline.");
+      setConnection("offline");
+    };
     window.addEventListener("online", online);
     window.addEventListener("offline", offline);
     connect();
     return () => {
       stopped = true;
+      connectionGeneration += 1;
       lifecycle.abort();
-      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
-      socket?.close(1000, "Workspace closed.");
+      if (realtimeRefreshRequest.current === refresh) realtimeRefreshRequest.current = null;
+      clearRetry();
+      closeCurrentSocket("Workspace closed.");
       window.removeEventListener("online", online);
       window.removeEventListener("offline", offline);
     };
-  }, [api, fetchContext, installFetchedContext, roomReady]);
+  }, [fetchContext, installFetchedContext, roomReady, streamApi]);
 
   const observedToolApi = useMemo(
     () => createObservedToolApi(api, toolExchanges),
@@ -539,87 +716,111 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
 
   const presentToolActivity = useCallback(
     async (effect: SiteToolUiEffect, options: SiteToolRequestOptions): Promise<void> => {
-      let fetched: FetchedContext | undefined;
-      if (effect.phase === "settled" && effect.outcome === "success") {
-        fetched = await fetchContext(options.signal);
-      }
-      const exchange = toolExchanges.get(effect.tool_name as SiteToolName);
-      await commitVisible(() => {
-        if (fetched) installFetchedContext(fetched);
-        const visibleContext = fetched?.value ?? contextRef.current;
-        setActiveToolEffect(effect);
-        setLiveMessage(effect.summary);
-        setActionError(
-          effect.outcome === "error" || effect.outcome === "rejected" || effect.outcome === "stale"
-            ? effect.summary
-            : null,
-        );
-        if (effect.outcome === "stale") setStaleToolRejection(effect);
-        if (visibleContext?.proposalFresh) setStaleToolRejection(null);
-        setToolCalls((current) => {
-          const status = toolCallStatus(effect);
-          const previous = current.find((item) => item.id === effect.activity_id);
+      if (effect.phase === "started") activeToolActivities.current.add(effect.activity_id);
+      const settled = effect.phase === "settled";
+      try {
+        let fetched: FetchedContext | undefined;
+        if (settled) fetched = await fetchContext(options.signal);
+        const exchange = toolExchanges.get(effect.tool_name as SiteToolName);
+        await commitVisible(() => {
+          if (fetched) installFetchedContext(fetched);
+          const visibleContext = fetched?.value ?? contextRef.current;
+          setActiveToolEffect(effect);
+          setLiveMessage(effect.summary);
+          setActionError(
+            effect.outcome === "error" ||
+              effect.outcome === "rejected" ||
+              effect.outcome === "stale"
+              ? effect.summary
+              : null,
+          );
+          if (effect.outcome === "stale") setStaleToolRejection(effect);
+          if (visibleContext?.proposalFresh) setStaleToolRejection(null);
+          setToolCalls((current) => {
+            const status = toolCallStatus(effect);
+            const previous = current.find((item) => item.id === effect.activity_id);
+            const targetId = effect.focus.target_id;
+            const record: ToolCallRecord = {
+              id: effect.activity_id,
+              toolName: effect.tool_name,
+              status,
+              statusLabel: statusLabel(status),
+              summary: effect.summary,
+              timestampLabel:
+                previous?.timestampLabel ?? formatSiteTimestamp(new Date().toISOString()),
+              revisionLabel: visibleContext
+                ? `W${visibleContext.worldRevision} · P${visibleContext.planRevision}`
+                : "Revision pending",
+              affectedObjectLabels:
+                visibleContext && targetId ? [findObjectLabel(visibleContext, targetId)] : [],
+              inputPreview: exchange
+                ? previewJson(exchange.input)
+                : "Awaiting browser execution input",
+              outputPreview: exchange?.result ? previewJson(exchange.result) : effect.summary,
+            };
+            return [record, ...current.filter((item) => item.id !== effect.activity_id)].slice(
+              0,
+              16,
+            );
+          });
+
+          if (!visibleContext) return;
           const targetId = effect.focus.target_id;
-          const record: ToolCallRecord = {
-            id: effect.activity_id,
-            toolName: effect.tool_name,
-            status,
-            statusLabel: statusLabel(status),
-            summary: effect.summary,
-            timestampLabel:
-              previous?.timestampLabel ?? formatSiteTimestamp(new Date().toISOString()),
-            revisionLabel: visibleContext
-              ? `W${visibleContext.worldRevision} · P${visibleContext.planRevision}`
-              : "Revision pending",
-            affectedObjectLabels:
-              visibleContext && targetId ? [findObjectLabel(visibleContext, targetId)] : [],
-            inputPreview: exchange
-              ? previewJson(exchange.input)
-              : "Awaiting browser execution input",
-            outputPreview: exchange?.result ? previewJson(exchange.result) : effect.summary,
-          };
-          return [record, ...current.filter((item) => item.id !== effect.activity_id)].slice(0, 16);
-        });
+          if (effect.outcome === "success") {
+            if (targetId) {
+              focusSiteTarget(targetId, visibleContext, effect.focus.point_mm);
+              const event = findEvent(visibleContext, targetId);
+              setSelection({
+                id: targetId,
+                kind: event ? "conflict" : findObjectKind(visibleContext, targetId),
+                label: findObjectLabel(visibleContext, targetId),
+              });
+            }
+            if (effect.focus.surface === "proposal") setViewMode("compare");
+            if (effect.focus.surface === "rehearsal") {
+              const isRobustnessRun = effect.tool_name === "run_robustness_rehearsal";
+              const candidateId = visibleContext.candidateRehearsal?.id;
+              setViewMode(isRobustnessRun || targetId === candidateId ? "compare" : "baseline");
+              setCurrentSecond(0);
+              setIsPlaying(!isRobustnessRun);
+              setHasPlayedBaseline(true);
+            }
+            if (effect.focus.surface === "conflicts") {
+              const event = targetId ? findEvent(visibleContext, targetId) : undefined;
+              if (event) setCurrentSecond(event.startSecond);
+            }
+            if (effect.focus.surface === "briefing") setBriefingOpen(true);
+            if (effect.focus.surface === "review") setViewMode("compare");
+            if (effect.focus.surface === "history") {
+              setViewMode(visibleContext.activeProposal ? "compare" : "baseline");
+            }
+          }
+        }, options.signal);
 
-        if (!visibleContext) return;
-        const targetId = effect.focus.target_id ?? "site";
-        if (effect.outcome === "success") {
-          focusSiteTarget(targetId, visibleContext, effect.focus.point_mm);
-          if (effect.focus.surface === "proposal") setViewMode("compare");
-          if (effect.focus.surface === "rehearsal") {
-            const candidateId = visibleContext.candidateRehearsal?.id;
-            setViewMode(targetId === candidateId ? "compare" : "baseline");
-            setCurrentSecond(0);
-            setIsPlaying(true);
-            setHasPlayedBaseline(true);
-          }
-          if (effect.focus.surface === "conflicts") {
-            const event = findEvent(visibleContext, targetId);
-            if (event) setCurrentSecond(event.startSecond);
-          }
-          if (effect.focus.surface === "briefing") setBriefingOpen(true);
-          if (effect.focus.surface === "review") setViewMode("compare");
-          if (effect.focus.surface === "history") {
-            setViewMode(visibleContext.activeProposal ? "compare" : "baseline");
-          }
+        if (settled && effect.outcome === "success") {
+          const control =
+            effect.focus.surface === "review"
+              ? document.getElementById("ss-approval-title")
+              : effect.focus.surface === "briefing"
+                ? document.querySelector(".ss-briefing-drawer")
+                : null;
+          control?.scrollIntoView({ block: "nearest", behavior: "smooth" });
         }
-      }, options.signal);
-
-      if (effect.phase === "settled" && effect.outcome === "success") {
-        const control =
-          effect.focus.surface === "review"
-            ? document.getElementById("ss-approval-title")
-            : effect.focus.surface === "briefing"
-              ? document.querySelector(".ss-briefing-drawer")
-              : null;
-        control?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      } finally {
+        if (settled) {
+          activeToolActivities.current.delete(effect.activity_id);
+          if (pendingRealtimeRefresh.current) realtimeRefreshRequest.current?.();
+        }
       }
     },
     [commitVisible, fetchContext, focusSiteTarget, installFetchedContext, toolExchanges],
   );
 
   useEffect(() => {
-    const registration = registerSiteTools(observedToolApi, { presentToolActivity });
+    const registration = registerSiteTools(observedToolApi, {
+      readPageContext: () => pageContextRef.current,
+      presentToolActivity,
+    });
     const modelContext = document.modelContext;
     if (!registration.supported || !modelContext) {
       return () => registration.dispose();
@@ -671,6 +872,16 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
       setLiveMessage(`${label} is visible and ready to copy manually.`);
     }
   }, []);
+
+  const openAgentCompanion = useCallback(() => {
+    const url = createAgentCompanionUrl(window.location, roomId);
+    const companion = window.open(url, "_blank", "noopener,noreferrer");
+    setLiveMessage(
+      companion
+        ? "Agent companion opened with bounded room authority."
+        : "The browser blocked the companion tab; copy the room link from the address bar and open /companion.",
+    );
+  }, [roomId]);
 
   const inspectLatestWorldChange = useCallback(() => {
     const activeContext = contextRef.current;
@@ -730,6 +941,7 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
         if (humanController.current === controller) {
           humanController.current = null;
           setPendingAction(null);
+          if (pendingRealtimeRefresh.current) realtimeRefreshRequest.current?.();
         }
       }
     },
@@ -748,7 +960,7 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
   const setGateState = useCallback(
     (state: "open" | "closed") => {
       void runHumanMutation("gate-b", (activeContext, options) =>
-        humanApi.applyLockedWorldEvent(
+        requireHumanApi().applyLockedWorldEvent(
           {
             operation_id: createSiteOperationId(`gate-b-${state}`),
             expected_world_revision: activeContext.worldRevision,
@@ -767,7 +979,7 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
         ),
       );
     },
-    [humanApi, runHumanMutation],
+    [requireHumanApi, runHumanMutation],
   );
 
   const setSidewalkAccess = useCallback(
@@ -780,7 +992,7 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
         return;
       }
       void runHumanMutation("sidewalk-open", (activeContext, options) =>
-        humanApi.applyLockedWorldEvent(
+        requireHumanApi().applyLockedWorldEvent(
           {
             operation_id: createSiteOperationId("sidewalk-open"),
             expected_world_revision: activeContext.worldRevision,
@@ -795,7 +1007,7 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
         ),
       );
     },
-    [humanApi, runHumanMutation],
+    [requireHumanApi, runHumanMutation],
   );
 
   const commitBarrier = useCallback(() => {
@@ -810,7 +1022,7 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
           (item) => item.id === "barrier-water-main",
         );
         if (!barrier) throw new Error("The water-main protection barrier is unavailable.");
-        return humanApi.applyLockedWorldEvent(
+        return requireHumanApi().applyLockedWorldEvent(
           {
             operation_id: createSiteOperationId("barrier-position"),
             expected_world_revision: activeContext.worldRevision,
@@ -832,7 +1044,7 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
       },
       () => setBarrierOffsetMetres(0),
     );
-  }, [barrierOffsetMetres, humanApi, runHumanMutation]);
+  }, [barrierOffsetMetres, requireHumanApi, runHumanMutation]);
 
   const placeSiteNote = useCallback(
     (scenePosition: SiteCoordinate) => {
@@ -844,7 +1056,7 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
       void runHumanMutation(
         "site-note",
         (freshContext, options) =>
-          humanApi.applyLockedWorldEvent(
+          requireHumanApi().applyLockedWorldEvent(
             {
               operation_id: createSiteOperationId("site-note"),
               expected_world_revision: freshContext.worldRevision,
@@ -865,14 +1077,14 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
         },
       );
     },
-    [humanApi, noteText, runHumanMutation],
+    [noteText, requireHumanApi, runHumanMutation],
   );
 
   const approvePlan = useCallback(() => {
     void runHumanMutation("approval", (activeContext, options) => {
       const request = activeContext.currentReviewRequest;
       if (!request) throw new Error("No current agent review request is ready for approval.");
-      return humanApi.approvePlan(
+      return requireHumanApi().approvePlan(
         {
           operation_id: createSiteOperationId("approve-plan"),
           expected_world_revision: activeContext.worldRevision,
@@ -883,13 +1095,13 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
         options,
       );
     });
-  }, [humanApi, runHumanMutation]);
+  }, [requireHumanApi, runHumanMutation]);
 
   const exactUndo = useCallback(() => {
     void runHumanMutation("exact-undo", (activeContext, options) => {
       const change = activeContext.latestReversibleChange;
       if (!change) throw new Error("There is no reversible room change at the current head.");
-      return humanApi.undo(
+      return requireHumanApi().undo(
         {
           operation_id: createSiteOperationId("exact-undo"),
           expected_world_revision: activeContext.worldRevision,
@@ -900,7 +1112,68 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
         options,
       );
     });
-  }, [humanApi, runHumanMutation]);
+  }, [requireHumanApi, runHumanMutation]);
+
+  const answerFieldQuestion = useCallback(() => {
+    const activeContext = contextRef.current;
+    const question = activeContext?.pendingFieldQuestion;
+    if (!activeContext || !question) return;
+    const region = activeContext.world.snapshot.movementGraph.groundRegions.find(
+      (candidate) => candidate.id === question.targetId,
+    );
+    const gate = activeContext.world.snapshot.gates.find(
+      (candidate) => candidate.id === question.targetId,
+    );
+    const draft: FieldAnswerDraft =
+      fieldAnswerDraft?.questionId === question.id
+        ? fieldAnswerDraft
+        : {
+            questionId: question.id,
+            note: "",
+            condition: region?.condition ?? "firm",
+            vehicleAccess: region?.vehicleAccess ?? "open",
+            gateState: gate?.state ?? "open",
+          };
+    if (draft.note.trim().length === 0) {
+      setActionError("Record the field observation before locking it into the site.");
+      return;
+    }
+    void runHumanMutation(
+      "field-question-answer",
+      (freshContext, options) =>
+        requireHumanApi().answerFieldQuestion(
+          {
+            operation_id: createSiteOperationId("field-question-answer"),
+            expected_world_revision: freshContext.worldRevision,
+            expected_plan_revision: freshContext.planRevision,
+            question_id: question.id,
+            answer:
+              question.kind === "ground_condition"
+                ? {
+                    kind: "ground_condition",
+                    condition: draft.condition,
+                    vehicle_access: draft.vehicleAccess,
+                    note: draft.note.trim(),
+                  }
+                : {
+                    kind: "gate_availability",
+                    state: draft.gateState,
+                    note: draft.note.trim(),
+                  },
+          },
+          options,
+        ),
+      (nextContext) => {
+        setFieldAnswerDraft(undefined);
+        setSelection({
+          id: question.targetId,
+          kind: question.kind === "ground_condition" ? "ground-region" : "gate",
+          label: question.targetName,
+        });
+        focusSiteTarget(question.targetId, nextContext, question.position);
+      },
+    );
+  }, [fieldAnswerDraft, focusSiteTarget, requireHumanApi, runHumanMutation]);
 
   const resetWorkspace = useCallback(() => {
     window.location.assign(createFreshSiteRoomUrl(window.location, window.localStorage));
@@ -981,6 +1254,15 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
   const exactPrompt = exactSitePrompt(context);
   const baselineMetrics = baselineReport?.metrics;
   const proposalMetrics = candidateReport?.metrics;
+  const robustnessReport = context.currentRobustness?.report;
+  const baselineEpisodes = baselineReport ? groupHazardEpisodes(baselineReport.events) : [];
+  const candidateEpisodes = candidateReport ? groupHazardEpisodes(candidateReport.events) : [];
+  const baselineCriticalEpisodes = baselineEpisodes.filter(
+    (episode) => episode.severity === "critical",
+  ).length;
+  const candidateCriticalEpisodes = candidateEpisodes.filter(
+    (episode) => episode.severity === "critical",
+  ).length;
   const firstCriticalEvent = baselineReport?.events
     .filter((event) => event.severity === "critical")
     .toSorted((left, right) => left.startSecond - right.startSecond)[0];
@@ -1040,7 +1322,7 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
 
   let outcomeLabel = "Opening rehearsal exposes the movement risk";
   let outcomeSummary = baselineMetrics
-    ? `${baselineMetrics.blockingConflictCount} blocking of ${baselineMetrics.conflictCount} calculated conflict episodes across truck, pump, crew, crane, and protected-access movement.`
+    ? `${baselineCriticalEpisodes} critical of ${baselineEpisodes.length} calculated hazard episodes across truck, pump, crew, crane, and protected-access movement.`
     : "The opening rehearsal has not been recorded by the site room.";
   let outcomeTone: DecisionRailModel["outcomeTone"] = "warning";
   if (context.currentApproval) {
@@ -1056,11 +1338,25 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
     outcomeSummary = `The agent requested review of P${context.planRevision} and rehearsal ${context.currentReviewRequest.rehearsalArtifactId}. Only the superintendent can approve it.`;
     outcomeTone = "info";
   } else if (proposalMetrics) {
-    outcomeLabel = passesReview(proposalMetrics)
-      ? "The ghost plan clears the calculated safety gates"
-      : "The ghost plan still carries calculated conflicts";
-    outcomeSummary = `${proposalMetrics.blockingConflictCount} blocking of ${proposalMetrics.conflictCount} conflicts, ${proposalMetrics.vehicleOverlapEvents} vehicle overlaps, ${proposalMetrics.totalServiceQueueSeconds}s pump queue, and ${proposalMetrics.deliveredConcreteVolumeCubicYards}/${proposalMetrics.requiredConcreteVolumeCubicYards} yd³ delivered.`;
-    outcomeTone = passesReview(proposalMetrics) ? "positive" : "warning";
+    const nominalPasses = passesReview(proposalMetrics);
+    if (!nominalPasses) {
+      outcomeLabel = "The ghost plan still carries calculated hazards";
+      outcomeSummary = `${candidateCriticalEpisodes} critical of ${candidateEpisodes.length} hazard episodes, ${proposalMetrics.vehicleOverlapEvents} vehicle overlaps, ${proposalMetrics.totalServiceQueueSeconds}s pump queue, and ${proposalMetrics.deliveredConcreteVolumeCubicYards}/${proposalMetrics.requiredConcreteVolumeCubicYards} yd³ delivered.`;
+      outcomeTone = "warning";
+    } else if (robustnessReport === undefined) {
+      outcomeLabel = "The nominal rehearsal is clear; operational variation remains";
+      outcomeSummary =
+        "Run the server-owned delay and gate-closure matrix before this proposal can enter human review.";
+      outcomeTone = "info";
+    } else if (!robustnessReport.robust) {
+      outcomeLabel = "The plan fails realistic operational variation";
+      outcomeSummary = `${robustnessReport.passedScenarioCount}/${robustnessReport.scenarioCount} bounded delay and closure conditions passed. Worst case: ${robustnessReport.worstScenario.label}.`;
+      outcomeTone = "critical";
+    } else {
+      outcomeLabel = "The plan survives the bounded operational rehearsal";
+      outcomeSummary = `Nominal plus ${robustnessReport.passedScenarioCount}/${robustnessReport.scenarioCount} delay and gate-closure conditions pass against the exact W${context.worldRevision}/P${context.planRevision} fingerprint. The worst condition, ${robustnessReport.worstScenario.label}, holds trucks for ${formatDuration(robustnessReport.worstScenario.metrics.totalGateQueueSeconds)} at the controlled gate with ${formatDuration(robustnessReport.worstScenario.metrics.totalServiceQueueSeconds)} live-route queue and no safety episodes.`;
+      outcomeTone = "positive";
+    }
   } else if (context.activeProposal) {
     outcomeLabel = "The agent proposal is a non-destructive ghost";
     outcomeSummary = `${context.activeProposal.proposal.title}. It cannot be reviewed until the exact current candidate is rehearsed.`;
@@ -1155,12 +1451,12 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
     signals: [
       {
         id: "conflicts",
-        label: candidateReport ? "Candidate blocking / all" : "Baseline blocking / all",
-        value: `${candidateReport?.metrics.blockingConflictCount ?? baselineMetrics?.blockingConflictCount ?? 0} / ${candidateReport?.metrics.conflictCount ?? baselineMetrics?.conflictCount ?? 0}`,
+        label: candidateReport ? "Candidate critical / episodes" : "Baseline critical / episodes",
+        value: candidateReport
+          ? `${candidateCriticalEpisodes} / ${candidateEpisodes.length}`
+          : `${baselineCriticalEpisodes} / ${baselineEpisodes.length}`,
         tone:
-          (candidateReport?.metrics.blockingConflictCount ??
-            baselineMetrics?.blockingConflictCount ??
-            0) > 0
+          (candidateReport ? candidateCriticalEpisodes : baselineCriticalEpisodes) > 0
             ? "critical"
             : "positive",
       },
@@ -1169,6 +1465,20 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
         label: "Locked reality",
         value: `${context.lockedConstraintCount} constraint${context.lockedConstraintCount === 1 ? "" : "s"}`,
         tone: context.lockedConstraintCount > 0 ? "warning" : "neutral",
+      },
+      {
+        id: "robustness",
+        label: "Operational variation",
+        value:
+          robustnessReport === undefined
+            ? "Not rehearsed"
+            : `${robustnessReport.passedScenarioCount} / ${robustnessReport.scenarioCount} pass`,
+        tone:
+          robustnessReport === undefined
+            ? "neutral"
+            : robustnessReport.robust
+              ? "positive"
+              : "critical",
       },
       {
         id: "agent-activity",
@@ -1191,7 +1501,24 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
       ? `${stale ? "Stale " : ""}proposal P${context.activeProposal.proposal.plan.revision}`
       : "No proposal yet",
     proposalAvailable: proposalMetrics !== undefined,
-    items: baselineMetrics ? rehearsalMetricItems(baselineMetrics, proposalMetrics) : [],
+    items: baselineMetrics
+      ? rehearsalMetricItems(baselineMetrics, proposalMetrics, {
+          baseline: {
+            total: baselineEpisodes.length,
+            critical: baselineCriticalEpisodes,
+            rawEvents: baselineReport?.events.length ?? 0,
+          },
+          ...(proposalMetrics
+            ? {
+                proposal: {
+                  total: candidateEpisodes.length,
+                  critical: candidateCriticalEpisodes,
+                  rawEvents: candidateReport?.events.length ?? 0,
+                },
+              }
+            : {}),
+        })
+      : [],
   };
 
   const timeline: TimelineModel = {
@@ -1238,7 +1565,86 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
     (constraint) =>
       constraint.kind === "barrier_position" && constraint.barrierId === "barrier-water-main",
   );
+  const pendingFieldQuestion = context.pendingFieldQuestion;
+  const fieldRegion = pendingFieldQuestion
+    ? world.movementGraph.groundRegions.find(
+        (region) => region.id === pendingFieldQuestion.targetId,
+      )
+    : undefined;
+  const fieldGate = pendingFieldQuestion
+    ? world.gates.find((gate) => gate.id === pendingFieldQuestion.targetId)
+    : undefined;
+  const activeFieldDraft: FieldAnswerDraft | undefined = pendingFieldQuestion
+    ? fieldAnswerDraft?.questionId === pendingFieldQuestion.id
+      ? fieldAnswerDraft
+      : {
+          questionId: pendingFieldQuestion.id,
+          note: "",
+          condition: fieldRegion?.condition ?? "firm",
+          vehicleAccess: fieldRegion?.vehicleAccess ?? "open",
+          gateState: fieldGate?.state ?? "open",
+        }
+    : undefined;
+  const fieldQuestionControl: ConstraintEditorModel["fieldQuestion"] =
+    pendingFieldQuestion && activeFieldDraft
+      ? pendingFieldQuestion.kind === "ground_condition"
+        ? {
+            id: pendingFieldQuestion.id,
+            kind: "ground_condition",
+            question: pendingFieldQuestion.question,
+            targetLabel: pendingFieldQuestion.targetName,
+            condition: activeFieldDraft.condition,
+            vehicleAccess: activeFieldDraft.vehicleAccess,
+            note: activeFieldDraft.note,
+            maximumNoteLength: 240,
+            pending: pendingAction === "field-question-answer",
+            onConditionChange: (condition) =>
+              setFieldAnswerDraft({ ...activeFieldDraft, condition }),
+            onVehicleAccessChange: (vehicleAccess) =>
+              setFieldAnswerDraft({ ...activeFieldDraft, vehicleAccess }),
+            onNoteChange: (note) => setFieldAnswerDraft({ ...activeFieldDraft, note }),
+            onFocus: () => {
+              setSelection({
+                id: pendingFieldQuestion.targetId,
+                kind: "ground-region",
+                label: pendingFieldQuestion.targetName,
+              });
+              focusSiteTarget(
+                pendingFieldQuestion.targetId,
+                context,
+                pendingFieldQuestion.position,
+              );
+            },
+            onSubmit: answerFieldQuestion,
+          }
+        : {
+            id: pendingFieldQuestion.id,
+            kind: "gate_availability",
+            question: pendingFieldQuestion.question,
+            targetLabel: pendingFieldQuestion.targetName,
+            state: activeFieldDraft.gateState,
+            note: activeFieldDraft.note,
+            maximumNoteLength: 240,
+            pending: pendingAction === "field-question-answer",
+            onStateChange: (gateState) => setFieldAnswerDraft({ ...activeFieldDraft, gateState }),
+            onNoteChange: (note) => setFieldAnswerDraft({ ...activeFieldDraft, note }),
+            onFocus: () => {
+              setSelection({
+                id: pendingFieldQuestion.targetId,
+                kind: "gate",
+                label: pendingFieldQuestion.targetName,
+              });
+              focusSiteTarget(
+                pendingFieldQuestion.targetId,
+                context,
+                pendingFieldQuestion.position,
+              );
+            },
+            onSubmit: answerFieldQuestion,
+          }
+      : undefined;
   const constraints: ConstraintEditorModel = {
+    fieldQuestion: fieldQuestionControl,
     gateB: {
       id: "site-control-gate-b",
       label: gateB?.name ?? "Gate B",
@@ -1297,7 +1703,9 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
     },
   };
 
-  const candidatePasses = proposalMetrics ? passesReview(proposalMetrics) : false;
+  const candidatePasses = Boolean(
+    proposalMetrics && passesReview(proposalMetrics) && robustnessReport?.robust,
+  );
   const reviewReady = Boolean(context.currentReviewRequest && candidatePasses && !stale);
   const approval = {
     state: context.currentApproval
@@ -1330,11 +1738,16 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
             `${proposalMetrics.vehicleOverlapEvents} physical vehicle overlaps`,
             `${proposalMetrics.totalServiceQueueSeconds}s pump queue · max ${proposalMetrics.maximumServiceQueueLength} waiting`,
             `${proposalMetrics.deliveredConcreteVolumeCubicYards}/${proposalMetrics.requiredConcreteVolumeCubicYards} yd³ delivered`,
+            `Nominal + ${robustnessReport?.passedScenarioCount ?? 0}/${robustnessReport?.scenarioCount ?? 0} bounded operational conditions passed`,
           ]
         : [],
     disabledReason: stale
       ? "The proposal was created against an older world revision. No decision can be recorded."
-      : "A current passing rehearsal and agent review request are required.",
+      : robustnessReport === undefined
+        ? "A current passing nominal and operational robustness rehearsal are required."
+        : !robustnessReport.robust
+          ? "One or more bounded delay or gate-closure conditions failed. Replan before review."
+          : "A current passing rehearsal and agent review request are required.",
     approvedByLabel: context.currentApproval
       ? `${context.currentApproval.approvedBy.name} · ${formatSiteTimestamp(context.currentApproval.occurredAt)}`
       : "",
@@ -1379,10 +1792,45 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
       timestampLabel: formatSiteTimestamp(activity.occurredAt),
       revisionLabel: `W${activity.worldRevision} · P${activity.planRevision}`,
     }));
+  const selectedHazard =
+    selection?.kind === "conflict"
+      ? projection.scene.conflicts.find((conflict) => conflict.id === selection.id)
+      : undefined;
+  const allRawEvents = [candidateReport, baselineReport]
+    .filter((report) => report !== undefined)
+    .flatMap((report) => report.events);
+  const selectedRawEvents = selectedHazard
+    ? selectedHazard.rawEventIds.flatMap((eventId) => {
+        const event = allRawEvents.find((candidate) => candidate.id === eventId);
+        return event ? [event] : [];
+      })
+    : [];
   const inspector: InspectorDrawerModel = {
     open: inspectorOpen,
     registeredToolNames: registeredTools.map((tool) => tool.name),
     toolCalls,
+    ...(selectedHazard
+      ? {
+          hazardEvidence: {
+            episodeId: selectedHazard.id,
+            label: selectedHazard.label,
+            summary: `${selectedHazard.eventCount} raw event interval${selectedHazard.eventCount === 1 ? "" : "s"} grouped into ${Math.round(selectedHazard.exposureSeconds)}s exposure across a ${Math.round(selectedHazard.spanSeconds)}s span.`,
+            rawEvents: selectedRawEvents.map((event) => ({
+              id: event.id,
+              kindLabel: event.kind.replaceAll("_", " "),
+              severity: event.severity,
+              timeLabel: `${formatRehearsalTime(event.startSecond)}–${formatRehearsalTime(event.endSecond)}`,
+              durationLabel: `${event.durationSeconds}s exposure`,
+              message: event.message,
+              ...(event.minimumClearanceMm === undefined
+                ? {}
+                : {
+                    clearanceLabel: `${(event.minimumClearanceMm / 1_000).toFixed(2)}m minimum clearance`,
+                  }),
+            })),
+          },
+        }
+      : {}),
     auditRecords,
     fingerprintFields: [
       { label: "Site", value: shortDigest(context.siteDigest) },
@@ -1509,11 +1957,13 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
 
   return (
     <SiteProductShell
+      workspaceRole={isAgentCompanion ? "agent" : "human"}
       header={header}
       webMcp={webMcp}
       webMcpActions={{
         onCopyPrompt: (prompt) => copyText(prompt, "Exact WebMCP prompt"),
         onOpenInspector: () => setInspectorOpen(true),
+        ...(isAgentCompanion ? {} : { onOpenCompanion: openAgentCompanion }),
       }}
       decision={decision}
       metrics={metricModel}
@@ -1532,7 +1982,7 @@ function SiteWorkspaceApp({ roomSession }: { readonly roomSession: SiteRoomSessi
       liveMessage={liveMessage}
       canvas={canvas}
       staleProposal={staleModel}
-      onResetWorkspace={resetWorkspace}
+      {...(isAgentCompanion ? {} : { onResetWorkspace: resetWorkspace })}
     />
   );
 }
@@ -1572,15 +2022,18 @@ function ProvisioningWorkspace({
 }
 
 export function App() {
-  const [roomSession, setRoomSession] = useState<SiteRoomSession | undefined>(() =>
-    resolveSiteRoomSession(window.location, window.localStorage),
+  const companionRequested = isAgentCompanionLocation(window.location);
+  const [roomSession, setRoomSession] = useState<WorkspaceSession | undefined>(() =>
+    companionRequested
+      ? resolveAgentCompanionSession(window.location)
+      : resolveSiteRoomSession(window.location, window.localStorage),
   );
   const [provisioningError, setProvisioningError] = useState<string | null>(null);
   const [provisioningAttempt, setProvisioningAttempt] = useState(0);
   const inFlightProvisioning = useRef<Promise<SiteRoomSession> | null>(null);
 
   useEffect(() => {
-    if (roomSession) return;
+    if (roomSession || companionRequested) return;
     let active = true;
     const controller = new AbortController();
     inFlightProvisioning.current ??= (async () => {
@@ -1603,7 +2056,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [provisioningAttempt, roomSession]);
+  }, [companionRequested, provisioningAttempt, roomSession]);
 
   const retryProvisioning = useCallback(() => {
     inFlightProvisioning.current = null;
@@ -1612,6 +2065,14 @@ export function App() {
   }, []);
 
   if (!roomSession) {
+    if (companionRequested) {
+      return (
+        <ProvisioningWorkspace
+          error="This agent companion link is invalid or incomplete. Ask the superintendent to open a fresh companion link from the live workspace."
+          onRetry={() => window.location.assign("/")}
+        />
+      );
+    }
     return <ProvisioningWorkspace error={provisioningError} onRetry={retryProvisioning} />;
   }
   return <SiteWorkspaceApp roomSession={roomSession} />;

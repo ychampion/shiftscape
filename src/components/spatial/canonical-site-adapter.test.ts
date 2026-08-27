@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { createRiversideScenario } from "../../site/index.js";
 import { pointAlongPolyline, runSimulation } from "../../spatial/index.js";
+import { groupHazardEpisodes } from "../../spatial/hazard-episodes.js";
 import {
   projectSpatialWorkspace,
   scenePointToSiteMm,
@@ -96,17 +97,23 @@ describe("canonical site workspace projection", () => {
     });
     expect(
       projection.scene.conflicts.filter((conflict) => conflict.layer === "baseline"),
-    ).toHaveLength(baselineReport.events.length);
+    ).toHaveLength(groupHazardEpisodes(baselineReport.events).length);
     expect(
       projection.scene.conflicts.filter((conflict) => conflict.layer === "proposal"),
-    ).toHaveLength(recoveredReport.events.length);
+    ).toHaveLength(groupHazardEpisodes(recoveredReport.events).length);
     expect(projection.scene.conflicts.filter((conflict) => conflict.layer === "live")).toHaveLength(
-      recoveredReport.events.length,
+      groupHazardEpisodes(recoveredReport.events).length,
+    );
+    expect(projection.scene.conflicts.flatMap((conflict) => conflict.rawEventIds)).toEqual(
+      expect.arrayContaining(baselineReport.events.map((event) => event.id)),
     );
     expect(projection.scene.uncertainties).toHaveLength(
       scenario.recoveredProposal.uncertainties.length,
     );
-    expect(projection.scene.metrics?.conflicts).toBe(recoveredReport.metrics.conflictCount);
+    expect(projection.scene.metrics?.conflicts).toBe(
+      groupHazardEpisodes(recoveredReport.events).length,
+    );
+    expect(projection.scene.metrics?.rawConflictEvents).toBe(recoveredReport.events.length);
     expect(projection.scene.metrics?.minimumWorkerVehicleDistance).toBeNull();
     expect(
       projection.scene.vehicles.find((vehicle) => vehicle.id === "truck-01")?.position,
@@ -180,12 +187,57 @@ describe("canonical site workspace projection", () => {
       currentSecond: 1_900,
     });
 
-    expect(projection.scene.metrics?.conflicts).toBe(candidateReport.metrics.conflictCount);
+    expect(projection.scene.metrics?.conflicts).toBe(
+      groupHazardEpisodes(candidateReport.events).length,
+    );
     expect(projection.scene.conflicts.filter((conflict) => conflict.layer === "live")).toHaveLength(
-      baselineReport.events.length,
+      groupHazardEpisodes(baselineReport.events).length,
     );
     expect(projection.scene.vehicles.find((vehicle) => vehicle.id === "truck-01")?.routeId).toBe(
       "route-gate-a-baseline",
     );
+  });
+
+  it("projects server-owned ground regions and typed superintendent locks", () => {
+    const scenario = createRiversideScenario();
+    const world = {
+      ...scenario.initialWorld,
+      lockedConstraints: [
+        ...scenario.initialWorld.lockedConstraints,
+        {
+          id: "constraint-soft-utility-cut",
+          kind: "ground_condition" as const,
+          sourceEventId: "field-answer-soft-ground",
+          groundRegionId: "ground-soft-utility-cut",
+          requiredCondition: "soft" as const,
+          requiredVehicleAccess: "closed" as const,
+          locked: true as const,
+        },
+      ],
+    };
+    const projection = projectSpatialWorkspace({
+      world,
+      baselinePlan: scenario.baselinePlan,
+      currentSecond: 0,
+    });
+
+    expect(projection.scene.groundRegions).toHaveLength(world.movementGraph.groundRegions.length);
+    expect(
+      projection.scene.groundRegions.find((region) => region.id === "ground-soft-utility-cut"),
+    ).toMatchObject({
+      label: "Soft utility excavation ground",
+      condition: "soft",
+      vehicleAccess: "closed",
+      locked: true,
+    });
+    expect(
+      projection.scene.constraints.find(
+        (constraint) => constraint.id === "constraint-soft-utility-cut",
+      ),
+    ).toMatchObject({
+      targetId: "ground-soft-utility-cut",
+      kind: "ground-condition",
+      locked: true,
+    });
   });
 });

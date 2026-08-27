@@ -25,6 +25,11 @@ function createFixture() {
     changeNote: vi.fn(),
     beginPlacement: vi.fn(),
     cancelPlacement: vi.fn(),
+    fieldCondition: vi.fn(),
+    fieldAccess: vi.fn(),
+    fieldNote: vi.fn(),
+    focusFieldQuestion: vi.fn(),
+    submitFieldQuestion: vi.fn(),
     approve: vi.fn(),
     openBriefing: vi.fn(),
     undo: vi.fn(),
@@ -292,6 +297,56 @@ describe("ProductShell", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Place on site" }));
     expect(handlers.beginPlacement).toHaveBeenCalledOnce();
+  });
+
+  it("opens an agent field question as an explicit human-only site decision", () => {
+    const { handlers, props } = createFixture();
+    render(
+      <ProductShell
+        {...props}
+        constraints={{
+          ...props.constraints,
+          fieldQuestion: {
+            id: "field-question-1",
+            kind: "ground_condition",
+            question: "Can concrete trucks cross this ground tomorrow morning?",
+            targetLabel: "North staging shoulder",
+            condition: "firm",
+            vehicleAccess: "open",
+            note: "Probe test complete at 16:30.",
+            maximumNoteLength: 240,
+            pending: false,
+            onConditionChange: handlers.fieldCondition,
+            onVehicleAccessChange: handlers.fieldAccess,
+            onNoteChange: handlers.fieldNote,
+            onFocus: handlers.focusFieldQuestion,
+            onSubmit: handlers.submitFieldQuestion,
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Agent needs field truth")).toBeVisible();
+    expect(screen.getByText(/agent cannot answer this/i)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Focus location" }));
+    fireEvent.click(screen.getByRole("button", { name: "No truck access" }));
+    fireEvent.click(screen.getByRole("button", { name: "Lock answer into site" }));
+    expect(handlers.focusFieldQuestion).toHaveBeenCalledOnce();
+    expect(handlers.fieldAccess).toHaveBeenCalledWith("closed");
+    expect(handlers.submitFieldQuestion).toHaveBeenCalledOnce();
+  });
+
+  it("removes human controls from the agent companion surface", () => {
+    const { props } = createFixture();
+    render(<ProductShell {...props} workspaceRole="agent" />);
+
+    expect(screen.getByText("Agent companion")).toBeVisible();
+    expect(screen.getByText(/no human approval authority/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Site reality" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Approval" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Approve rehearsed plan" }),
+    ).not.toBeInTheDocument();
   });
 
   it("renders comparison values supplied by the simulation projection", () => {

@@ -9,6 +9,7 @@ export type SiteObjectKind =
   | "crane"
   | "crew"
   | "gate"
+  | "ground-region"
   | "note"
   | "route"
   | "staging-zone"
@@ -63,6 +64,20 @@ export interface SiteZone {
   locked?: boolean;
   height?: number;
   heightMetres?: number;
+}
+
+export type SiteGroundCondition =
+  "paved" | "compacted" | "firm" | "gravel" | "soft" | "waterlogged" | "unstable";
+
+export interface SiteGroundRegion {
+  id: string;
+  label: string;
+  center: SiteCoordinate;
+  size: SiteCoordinate;
+  polygon: readonly SiteCoordinate[];
+  condition: SiteGroundCondition;
+  vehicleAccess: "open" | "closed";
+  locked: boolean;
 }
 
 export interface SiteRoute {
@@ -123,14 +138,31 @@ export interface SiteCrane {
   locked?: boolean;
 }
 
+export type SiteHazardKind =
+  | "gate_blocked"
+  | "barrier_conflict"
+  | "emergency_access_blockage"
+  | "public_sidewalk_blockage"
+  | "no_truck_area_violation"
+  | "worker_vehicle_proximity"
+  | "vehicle_vehicle_proximity"
+  | "crane_zone_violation";
+
 export interface SiteConflict {
   id: string;
   label: string;
+  hazardKind: SiteHazardKind;
   position: SiteCoordinate;
   severity: "warning" | "critical";
   startMinute: number;
   endMinute: number;
   involvedObjectIds: readonly string[];
+  /** Raw, persisted simulator intervals grouped into this semantic hazard episode. */
+  rawEventIds: readonly string[];
+  peakEventId: string;
+  eventCount: number;
+  exposureSeconds: number;
+  spanSeconds: number;
   layer: "live" | "baseline" | "proposal";
   resolvedInProposal?: boolean;
 }
@@ -140,7 +172,7 @@ export interface SiteConstraint {
   label: string;
   targetId: string;
   position: SiteCoordinate;
-  kind: "gate-closed" | "sidewalk-open" | "barrier-locked" | "no-access";
+  kind: "gate-closed" | "sidewalk-open" | "barrier-locked" | "no-access" | "ground-condition";
   locked: true;
 }
 
@@ -168,7 +200,10 @@ export interface SiteTimeline {
 }
 
 export interface SiteMetricSummary {
+  /** Semantic hazard episodes shown in the primary product UI. */
   conflicts: number;
+  /** Raw simulator intervals retained for forensic inspection. */
+  rawConflictEvents: number;
   blockageMinutes: number;
   reversingCount: number;
   queueMinutes: number;
@@ -191,6 +226,7 @@ export interface SpatialSiteModel {
   boundary: SiteBoundary;
   gates: readonly SiteGate[];
   zones: readonly SiteZone[];
+  groundRegions: readonly SiteGroundRegion[];
   routes: readonly SiteRoute[];
   barriers: readonly SiteBarrier[];
   vehicles: readonly SiteVehicle[];

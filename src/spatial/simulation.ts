@@ -5,6 +5,7 @@ import type {
   Millimetres,
   PlanProposal,
   PointMm,
+  PumpMeteredGateReleaseControl,
   ProposalFreshness,
   ProposalRehearsalResult,
   Seconds,
@@ -28,18 +29,57 @@ import {
   polygonCentroid,
   polylineLengthMm,
 } from "./geometry.js";
+import {
+  isCompiledSiteRoute,
+  resolvePlanRoutes,
+  validateCompiledRoutes,
+} from "./route-compiler.js";
 
 const QUEUE_SPACING_MM = 11_000;
+
+export interface TruckDelayPerturbation {
+  readonly kind: "truck_delay";
+  readonly truckId: string;
+  readonly delaySeconds: Seconds;
+}
+
+export interface GateClosurePerturbation {
+  readonly kind: "gate_closure";
+  readonly gateId: string;
+  /** Inclusive start of the temporary operational closure. */
+  readonly startSecond: Seconds;
+  /** Inclusive end of the temporary operational closure. */
+  readonly endSecond: Seconds;
+}
+
+export type SimulationPerturbation = TruckDelayPerturbation | GateClosurePerturbation;
+
+/**
+ * Server-internal rehearsal controls. These are deliberately not part of the
+ * persisted plan or agent-callable contracts.
+ */
+export interface SimulationOptions {
+  readonly perturbations: readonly SimulationPerturbation[];
+}
+
+interface NormalizedSimulationOptions {
+  readonly delaysByTruckId: ReadonlyMap<string, Seconds>;
+  readonly closuresByGateId: ReadonlyMap<string, readonly GateClosurePerturbation[]>;
+}
 
 interface ResolvedRun {
   readonly movement: TruckMovementPlan;
   readonly truck: ConcreteTruck;
   readonly route: SiteRoute;
+  readonly effectiveArrivalSecond: Seconds;
+  readonly arrivalDelaySeconds: Seconds;
   readonly actualEntrySecond: Seconds | null;
   readonly serviceReadySecond: Seconds | null;
   readonly serviceStartSecond: Seconds | null;
   readonly serviceEndSecond: Seconds | null;
   readonly completedSecond: Seconds | null;
+  readonly entryGateQueueSeconds: Seconds;
+  readonly exitGateQueueSeconds: Seconds;
   readonly gateQueueSeconds: Seconds;
   readonly serviceQueueSeconds: Seconds;
   readonly queueSeconds: Seconds;
@@ -50,6 +90,11 @@ interface ResolvedRun {
 interface ActiveTruck {
   readonly run: ResolvedRun;
   readonly point: PointMm;
+}
+
+interface MeteredTrajectory {
+  readonly entrySecond: Seconds;
+  readonly points: readonly PointMm[];
 }
 
 interface Occurrence {
@@ -85,6 +130,125 @@ function assertInteger(value: number, label: string): void {
   if (!Number.isSafeInteger(value)) throw new Error(`${label} must be a safe integer.`);
 }
 
+function normalizeSimulationOptions(
+  world: SiteWorld,
+  options: SimulationOptions | undefined,
+): NormalizedSimulationOptions {
+  const delaysByTruckId = new Map<string, Seconds>();
+  const mutableClosuresByGateId = new Map<string, GateClosurePerturbation[]>();
+  const perturbations = options?.perturbations ?? [];
+  if (perturbations.length > 24) {
+    throw new Error("A simulation accepts at most 24 internal perturbations.");
+  }
+
+  for (const perturbation of perturbations) {
+    if (perturbation.kind === "truck_delay") {
+      getRequired(world.trucks, perturbation.truckId, "truck");
+      assertInteger(perturbation.delaySeconds, `${perturbation.truckId}.delaySeconds`);
+      if (perturbation.delaySeconds < 0) {
+        throw new Error(`${perturbation.truckId}.delaySeconds must not be negative.`);
+      }
+      if (delaysByTruckId.has(perturbation.truckId)) {
+        throw new Error(`Truck ${perturbation.truckId} has more than one delay perturbation.`);
+      }
+      delaysByTruckId.set(perturbation.truckId, perturbation.delaySeconds);
+      continue;
+    }
+
+    getRequired(world.gates, perturbation.gateId, "gate");
+    assertInteger(perturbation.startSecond, `${perturbation.gateId}.closure.startSecond`);
+    assertInteger(perturbation.endSecond, `${perturbation.gateId}.closure.endSecond`);
+    if (
+      perturbation.startSecond < 0 ||
+      perturbation.endSecond < perturbation.startSecond ||
+      perturbation.endSecond > world.settings.horizonSeconds
+    ) {
+      throw new Error(
+        `Gate ${perturbation.gateId} closure must be an ordered interval inside the rehearsal horizon.`,
+      );
+    }
+    const closures = mutableClosuresByGateId.get(perturbation.gateId) ?? [];
+    if (
+      closures.some(
+        (closure) =>
+          closure.startSecond === perturbation.startSecond &&
+          closure.endSecond === perturbation.endSecond,
+      )
+    ) {
+      throw new Error(`Gate ${perturbation.gateId} contains a duplicate closure interval.`);
+    }
+    closures.push(perturbation);
+    mutableClosuresByGateId.set(perturbation.gateId, closures);
+  }
+
+  const closuresByGateId = new Map<string, readonly GateClosurePerturbation[]>();
+  for (const [gateId, closures] of mutableClosuresByGateId) {
+    closuresByGateId.set(
+      gateId,
+      [...closures].sort(
+        (left, right) => left.startSecond - right.startSecond || left.endSecond - right.endSecond,
+      ),
+    );
+  }
+  return { delaysByTruckId, closuresByGateId };
+}
+
+function effectiveArrivalSecond(
+  movement: TruckMovementPlan,
+  normalized: NormalizedSimulationOptions,
+): Seconds {
+  return movement.scheduledArrivalSecond + (normalized.delaysByTruckId.get(movement.truckId) ?? 0);
+}
+
+function advanceBeyondGateClosures(
+  second: Seconds,
+  closures: readonly GateClosurePerturbation[],
+): Seconds {
+  let candidate = second;
+  for (;;) {
+    const closure = closures.find(
+      (window) => candidate >= window.startSecond && candidate <= window.endSecond,
+    );
+    if (closure === undefined) return candidate;
+    candidate = closure.endSecond + 1;
+  }
+}
+
+function resolveExitCompletion(
+  world: SiteWorld,
+  route: SiteRoute,
+  unboundedCompletion: Seconds,
+  normalized: NormalizedSimulationOptions,
+): {
+  readonly completedSecond: Seconds | null;
+  readonly exitGateQueueSeconds: Seconds;
+} {
+  if (unboundedCompletion > world.settings.horizonSeconds) {
+    return { completedSecond: null, exitGateQueueSeconds: 0 };
+  }
+  const exitGate = getRequired(world.gates, route.exitGateId, "exit gate");
+  const lockedExit = world.lockedConstraints.find(
+    (constraint): constraint is GateStateConstraint =>
+      constraint.kind === "gate_state" && constraint.gateId === exitGate.id,
+  );
+  if ((lockedExit?.requiredState ?? exitGate.state) === "closed") {
+    return {
+      completedSecond: null,
+      exitGateQueueSeconds: world.settings.horizonSeconds - unboundedCompletion,
+    };
+  }
+  const released = advanceBeyondGateClosures(
+    unboundedCompletion,
+    normalized.closuresByGateId.get(exitGate.id) ?? [],
+  );
+  return released <= world.settings.horizonSeconds
+    ? { completedSecond: released, exitGateQueueSeconds: released - unboundedCompletion }
+    : {
+        completedSecond: null,
+        exitGateQueueSeconds: world.settings.horizonSeconds - unboundedCompletion,
+      };
+}
+
 function getRequired<T extends { readonly id: string }>(
   items: readonly T[],
   id: string,
@@ -101,6 +265,33 @@ export function deriveServiceDwellSeconds(world: SiteWorld, truck: ConcreteTruck
     throw new Error("plannedPumpRateCubicYardsPerHour must be a positive integer.");
   }
   return Math.ceil((truck.capacityCubicYards * 3_600) / rate);
+}
+
+/**
+ * Returns the only gate-release control Shiftscape currently issues. Runtime
+ * proposal builders call this server-side; agent inputs never carry the rule.
+ */
+export function deriveRequiredGateReleaseControl(world: SiteWorld): PumpMeteredGateReleaseControl {
+  if (world.pourRequirement.dischargeCapacity !== 1) {
+    throw new Error("Pump-metered release requires a capacity-one discharge point.");
+  }
+  const rate = world.pourRequirement.plannedPumpRateCubicYardsPerHour;
+  if (!Number.isSafeInteger(rate) || rate <= 0) {
+    throw new Error("Pump-metered release requires a positive integer pump rate.");
+  }
+  return { kind: "pump_metered", holdAt: "entry_gate" };
+}
+
+function assertGateReleaseControl(plan: ShiftPlan): void {
+  const control = plan.gateReleaseControl;
+  if (control === undefined) return;
+  if (
+    control.kind !== "pump_metered" ||
+    control.holdAt !== "entry_gate" ||
+    Object.keys(control).some((key) => key !== "kind" && key !== "holdAt")
+  ) {
+    throw new Error("Unsupported or caller-tuned gate release control.");
+  }
 }
 
 function assertWorld(world: SiteWorld): void {
@@ -135,6 +326,13 @@ function travelSeconds(distance: Millimetres, speed: Millimetres): Seconds {
   return Math.ceil(distance / speed);
 }
 
+function physicalServiceClearanceSeconds(world: SiteWorld, route: SiteRoute): Seconds {
+  return Math.ceil(
+    (world.settings.truckRadiusMm * 2 + world.settings.vehicleVehicleClearanceMm * 3) /
+      route.nominalSpeedMmPerSecond,
+  );
+}
+
 function distanceTravelledAt(run: ResolvedRun, second: Seconds): Millimetres {
   if (
     run.actualEntrySecond === null ||
@@ -155,6 +353,95 @@ function distanceTravelledAt(run: ResolvedRun, second: Seconds): Millimetres {
   return Math.min(polylineLengthMm(run.route), serviceDistance + outboundSeconds * speed);
 }
 
+function meteredRunAtEntry(
+  world: SiteWorld,
+  movement: TruckMovementPlan,
+  truck: ConcreteTruck,
+  route: SiteRoute,
+  effectiveArrival: Seconds,
+  arrivalDelaySeconds: Seconds,
+  actualEntrySecond: Seconds,
+  nextServiceAvailable: Seconds,
+  normalized: NormalizedSimulationOptions,
+): ResolvedRun {
+  const serviceReadySecond =
+    actualEntrySecond + travelSeconds(movement.serviceAtDistanceMm, route.nominalSpeedMmPerSecond);
+  const serviceStartSecond = Math.max(serviceReadySecond, nextServiceAvailable);
+  const serviceEndSecond = serviceStartSecond + deriveServiceDwellSeconds(world, truck);
+  const afterServiceDistance = polylineLengthMm(route) - movement.serviceAtDistanceMm;
+  const unboundedCompletion =
+    serviceEndSecond + travelSeconds(afterServiceDistance, route.nominalSpeedMmPerSecond);
+  const { completedSecond, exitGateQueueSeconds } = resolveExitCompletion(
+    world,
+    route,
+    unboundedCompletion,
+    normalized,
+  );
+  const serviceQueueSeconds = serviceStartSecond - serviceReadySecond;
+  const entryGateQueueSeconds = actualEntrySecond - effectiveArrival;
+  const gateQueueSeconds = entryGateQueueSeconds + exitGateQueueSeconds;
+  return {
+    movement,
+    truck,
+    route,
+    effectiveArrivalSecond: effectiveArrival,
+    arrivalDelaySeconds,
+    actualEntrySecond,
+    serviceReadySecond,
+    serviceStartSecond,
+    serviceEndSecond,
+    completedSecond,
+    entryGateQueueSeconds,
+    exitGateQueueSeconds,
+    gateQueueSeconds,
+    serviceQueueSeconds,
+    queueSeconds: gateQueueSeconds + serviceQueueSeconds,
+    turnaroundSeconds:
+      (completedSecond ?? world.settings.horizonSeconds) - movement.scheduledArrivalSecond,
+    reversingCount: 0,
+  };
+}
+
+function buildMeteredTrajectory(run: ResolvedRun, horizonSeconds: Seconds): MeteredTrajectory {
+  if (
+    run.actualEntrySecond === null ||
+    run.serviceEndSecond === null ||
+    run.serviceQueueSeconds !== 0
+  ) {
+    throw new Error("Pump-metered admission requires a queue-free resolved trajectory.");
+  }
+  const durationSeconds = (run.completedSecond ?? horizonSeconds) - run.actualEntrySecond;
+  const points: PointMm[] = [];
+  for (let offset = 0; offset <= durationSeconds; offset += 1) {
+    points.push(
+      pointAlongPolyline(run.route, distanceTravelledAt(run, run.actualEntrySecond + offset)).point,
+    );
+  }
+  return { entrySecond: run.actualEntrySecond, points };
+}
+
+function meteredTrajectoriesPhysicallyOverlap(
+  world: SiteWorld,
+  candidateEntrySecond: Seconds,
+  candidatePoints: readonly PointMm[],
+  admitted: MeteredTrajectory,
+): boolean {
+  const startSecond = Math.max(candidateEntrySecond, admitted.entrySecond);
+  const endSecond = Math.min(
+    candidateEntrySecond + candidatePoints.length - 1,
+    admitted.entrySecond + admitted.points.length - 1,
+    world.settings.horizonSeconds,
+  );
+  for (let second = startSecond; second <= endSecond; second += 1) {
+    const candidatePoint = candidatePoints[second - candidateEntrySecond];
+    const admittedPoint = admitted.points[second - admitted.entrySecond];
+    if (candidatePoint === undefined || admittedPoint === undefined) continue;
+    const clearance = distanceMm(candidatePoint, admittedPoint) - world.settings.truckRadiusMm * 2;
+    if (clearance < 0) return true;
+  }
+  return false;
+}
+
 function countTraversedReverseSegments(run: ResolvedRun, horizonSeconds: Seconds): number {
   if (run.actualEntrySecond === null) return 0;
   const travelled = distanceTravelledAt(run, horizonSeconds);
@@ -169,16 +456,27 @@ function countTraversedReverseSegments(run: ResolvedRun, horizonSeconds: Seconds
   return count;
 }
 
-function resolveRuns(world: SiteWorld, plan: ShiftPlan): readonly ResolvedRun[] {
+function resolveRuns(
+  world: SiteWorld,
+  plan: ShiftPlan,
+  options: SimulationOptions | undefined,
+): readonly ResolvedRun[] {
+  validateCompiledRoutes(world, plan);
+  assertGateReleaseControl(plan);
+  const planRoutes = resolvePlanRoutes(world, plan);
+  const normalizedOptions = normalizeSimulationOptions(world, options);
   const nextGateEntry = new Map<string, Seconds>();
+  const admittedMeteredTrajectories: MeteredTrajectory[] = [];
+  let nextMeteredServiceAvailable = 0;
   const ordered = [...plan.movements].sort(
     (left, right) =>
-      left.scheduledArrivalSecond - right.scheduledArrivalSecond || left.id.localeCompare(right.id),
+      effectiveArrivalSecond(left, normalizedOptions) -
+        effectiveArrivalSecond(right, normalizedOptions) || left.id.localeCompare(right.id),
   );
   const gateResolved = ordered.map((movement): ResolvedRun => {
     assertInteger(movement.scheduledArrivalSecond, `${movement.id}.scheduledArrivalSecond`);
     const truck = getRequired(world.trucks, movement.truckId, "truck");
-    const route = getRequired(world.routes, movement.routeId, "route");
+    const route = getRequired(planRoutes, movement.routeId, "route");
     const gate = getRequired(world.gates, route.entryGateId, "gate");
     const routeLength = polylineLengthMm(route);
     if (route.nominalSpeedMmPerSecond <= 0) {
@@ -186,6 +484,11 @@ function resolveRuns(world: SiteWorld, plan: ShiftPlan): readonly ResolvedRun[] 
     }
     if (movement.serviceAtDistanceMm < 0 || movement.serviceAtDistanceMm > routeLength) {
       throw new Error(`Movement ${movement.id} service point is outside route ${route.id}.`);
+    }
+    if (isCompiledSiteRoute(route) && movement.serviceAtDistanceMm !== route.serviceAtDistanceMm) {
+      throw new Error(
+        `Movement ${movement.id} service point must match compiled route ${route.id}.`,
+      );
     }
     const derivedDwellSeconds = deriveServiceDwellSeconds(world, truck);
     if (movement.serviceDwellSeconds !== derivedDwellSeconds) {
@@ -201,51 +504,126 @@ function resolveRuns(world: SiteWorld, plan: ShiftPlan): readonly ResolvedRun[] 
         `Movement ${movement.id} schedules ${truck.label} outside its arrival window.`,
       );
     }
+    const arrivalDelaySeconds = normalizedOptions.delaysByTruckId.get(truck.id) ?? 0;
+    const effectiveArrival = movement.scheduledArrivalSecond + arrivalDelaySeconds;
     const constrainedGate = world.lockedConstraints.find(
       (constraint): constraint is GateStateConstraint =>
         constraint.kind === "gate_state" && constraint.gateId === gate.id,
     );
     if ((constrainedGate?.requiredState ?? gate.state) === "closed") {
-      const gateQueueSeconds = Math.max(
-        0,
-        world.settings.horizonSeconds - movement.scheduledArrivalSecond,
-      );
+      const gateQueueSeconds = Math.max(0, world.settings.horizonSeconds - effectiveArrival);
       return {
         movement,
         truck,
         route,
+        effectiveArrivalSecond: effectiveArrival,
+        arrivalDelaySeconds,
         actualEntrySecond: null,
         serviceReadySecond: null,
         serviceStartSecond: null,
         serviceEndSecond: null,
         completedSecond: null,
+        entryGateQueueSeconds: gateQueueSeconds,
+        exitGateQueueSeconds: 0,
         gateQueueSeconds,
         serviceQueueSeconds: 0,
         queueSeconds: gateQueueSeconds,
-        turnaroundSeconds: gateQueueSeconds,
+        turnaroundSeconds: Math.max(
+          0,
+          world.settings.horizonSeconds - movement.scheduledArrivalSecond,
+        ),
         reversingCount: 0,
       };
     }
-    const actualEntrySecond = Math.max(
-      movement.scheduledArrivalSecond,
-      nextGateEntry.get(gate.id) ?? movement.scheduledArrivalSecond,
+    const travelToServiceSeconds = travelSeconds(
+      movement.serviceAtDistanceMm,
+      route.nominalSpeedMmPerSecond,
     );
+    const pumpMeteredEntrySecond =
+      plan.gateReleaseControl?.kind === "pump_metered"
+        ? Math.max(0, nextMeteredServiceAvailable - travelToServiceSeconds)
+        : 0;
+    const gateClosures = normalizedOptions.closuresByGateId.get(gate.id) ?? [];
+    let actualEntrySecond = advanceBeyondGateClosures(
+      Math.max(
+        effectiveArrival,
+        nextGateEntry.get(gate.id) ?? effectiveArrival,
+        pumpMeteredEntrySecond,
+      ),
+      gateClosures,
+    );
+    if (plan.gateReleaseControl?.kind === "pump_metered") {
+      let meteredRun = meteredRunAtEntry(
+        world,
+        movement,
+        truck,
+        route,
+        effectiveArrival,
+        arrivalDelaySeconds,
+        actualEntrySecond,
+        nextMeteredServiceAvailable,
+        normalizedOptions,
+      );
+      let candidateTrajectory = buildMeteredTrajectory(
+        meteredRun,
+        world.settings.horizonSeconds,
+      ).points;
+      while (
+        actualEntrySecond <= world.settings.horizonSeconds &&
+        admittedMeteredTrajectories.some((admitted) =>
+          meteredTrajectoriesPhysicallyOverlap(
+            world,
+            actualEntrySecond,
+            candidateTrajectory,
+            admitted,
+          ),
+        )
+      ) {
+        actualEntrySecond = advanceBeyondGateClosures(actualEntrySecond + 1, gateClosures);
+        meteredRun = meteredRunAtEntry(
+          world,
+          movement,
+          truck,
+          route,
+          effectiveArrival,
+          arrivalDelaySeconds,
+          actualEntrySecond,
+          nextMeteredServiceAvailable,
+          normalizedOptions,
+        );
+        candidateTrajectory = buildMeteredTrajectory(
+          meteredRun,
+          world.settings.horizonSeconds,
+        ).points;
+      }
+      nextGateEntry.set(gate.id, actualEntrySecond + gate.entryHeadwaySeconds);
+      nextMeteredServiceAvailable =
+        (meteredRun.serviceEndSecond ?? world.settings.horizonSeconds) +
+        physicalServiceClearanceSeconds(world, route);
+      admittedMeteredTrajectories.push({
+        entrySecond: actualEntrySecond,
+        points: candidateTrajectory,
+      });
+      return meteredRun;
+    }
     nextGateEntry.set(gate.id, actualEntrySecond + gate.entryHeadwaySeconds);
-    const serviceReadySecond =
-      actualEntrySecond +
-      travelSeconds(movement.serviceAtDistanceMm, route.nominalSpeedMmPerSecond);
+    const serviceReadySecond = actualEntrySecond + travelToServiceSeconds;
     return {
       movement,
       truck,
       route,
+      effectiveArrivalSecond: effectiveArrival,
+      arrivalDelaySeconds,
       actualEntrySecond,
       serviceReadySecond,
       serviceStartSecond: null,
       serviceEndSecond: null,
       completedSecond: null,
-      gateQueueSeconds: actualEntrySecond - movement.scheduledArrivalSecond,
+      entryGateQueueSeconds: actualEntrySecond - effectiveArrival,
+      exitGateQueueSeconds: 0,
+      gateQueueSeconds: actualEntrySecond - effectiveArrival,
       serviceQueueSeconds: 0,
-      queueSeconds: actualEntrySecond - movement.scheduledArrivalSecond,
+      queueSeconds: actualEntrySecond - effectiveArrival,
       turnaroundSeconds: 0,
       reversingCount: 0,
     };
@@ -266,23 +644,27 @@ function resolveRuns(world: SiteWorld, plan: ShiftPlan): readonly ResolvedRun[] 
   for (const run of serviceOrder) {
     const serviceStartSecond = Math.max(run.serviceReadySecond, nextServiceAvailable);
     const serviceEndSecond = serviceStartSecond + deriveServiceDwellSeconds(world, run.truck);
-    const physicalClearanceSeconds = Math.ceil(
-      (world.settings.truckRadiusMm * 2 + world.settings.vehicleVehicleClearanceMm * 3) /
-        run.route.nominalSpeedMmPerSecond,
-    );
+    const physicalClearanceSeconds = physicalServiceClearanceSeconds(world, run.route);
     nextServiceAvailable = serviceEndSecond + physicalClearanceSeconds;
     const afterServiceDistance = polylineLengthMm(run.route) - run.movement.serviceAtDistanceMm;
     const unboundedCompletion =
       serviceEndSecond + travelSeconds(afterServiceDistance, run.route.nominalSpeedMmPerSecond);
-    const completedSecond =
-      unboundedCompletion <= world.settings.horizonSeconds ? unboundedCompletion : null;
+    const { completedSecond, exitGateQueueSeconds } = resolveExitCompletion(
+      world,
+      run.route,
+      unboundedCompletion,
+      normalizedOptions,
+    );
     const serviceQueueSeconds = serviceStartSecond - run.serviceReadySecond;
-    const queueSeconds = run.gateQueueSeconds + serviceQueueSeconds;
+    const gateQueueSeconds = run.entryGateQueueSeconds + exitGateQueueSeconds;
+    const queueSeconds = gateQueueSeconds + serviceQueueSeconds;
     const resolved: ResolvedRun = {
       ...run,
       serviceStartSecond,
       serviceEndSecond,
       completedSecond,
+      exitGateQueueSeconds,
+      gateQueueSeconds,
       serviceQueueSeconds,
       queueSeconds,
       turnaroundSeconds:
@@ -334,16 +716,18 @@ function queueRanks(
 ): {
   readonly gate: ReadonlyMap<string, number>;
   readonly service: ReadonlyMap<string, number>;
+  readonly maximumGateQueueLength: number;
 } {
   const gateWaiting = runs
     .filter(
       (run) =>
-        second >= run.movement.scheduledArrivalSecond &&
+        second >= run.effectiveArrivalSecond &&
         (run.actualEntrySecond === null || second < run.actualEntrySecond),
     )
     .sort(
       (left, right) =>
-        left.movement.scheduledArrivalSecond - right.movement.scheduledArrivalSecond ||
+        left.route.entryGateId.localeCompare(right.route.entryGateId) ||
+        left.effectiveArrivalSecond - right.effectiveArrivalSecond ||
         left.movement.id.localeCompare(right.movement.id),
     );
   const serviceWaiting = runs
@@ -359,9 +743,17 @@ function queueRanks(
         (left.serviceReadySecond ?? 0) - (right.serviceReadySecond ?? 0) ||
         left.movement.id.localeCompare(right.movement.id),
     );
+  const gateCounts = new Map<string, number>();
+  const gateRanks = new Map<string, number>();
+  for (const run of gateWaiting) {
+    const rank = gateCounts.get(run.route.entryGateId) ?? 0;
+    gateRanks.set(run.movement.id, rank);
+    gateCounts.set(run.route.entryGateId, rank + 1);
+  }
   return {
-    gate: new Map(gateWaiting.map((run, index) => [run.movement.id, index])),
+    gate: gateRanks,
     service: new Map(serviceWaiting.map((run, index) => [run.movement.id, index])),
+    maximumGateQueueLength: Math.max(0, ...gateCounts.values()),
   };
 }
 
@@ -371,7 +763,7 @@ function truckPointAt(
   gateQueueRank: number | undefined,
   serviceQueueRank: number | undefined,
 ): PointMm | null {
-  if (second < run.movement.scheduledArrivalSecond) return null;
+  if (second < run.effectiveArrivalSecond) return null;
   if (run.completedSecond !== null && second > run.completedSecond) return null;
   if (gateQueueRank !== undefined) return queuePointBeforeRoute(run.route, gateQueueRank);
   if (run.actualEntrySecond === null) return null;
@@ -500,7 +892,7 @@ function occurrenceForBlockedRun(
   run: ResolvedRun,
   second: Seconds,
 ): Occurrence | null {
-  if (run.actualEntrySecond !== null || second < run.movement.scheduledArrivalSecond) return null;
+  if (run.actualEntrySecond !== null || second < run.effectiveArrivalSecond) return null;
   const gate = getRequired(world.gates, run.route.entryGateId, "gate");
   return eventOccurrence(
     "gate_blocked",
@@ -688,9 +1080,13 @@ function runMetrics(
   };
 }
 
-export function runSimulation(world: SiteWorld, plan: ShiftPlan): SimulationReport {
+export function runSimulation(
+  world: SiteWorld,
+  plan: ShiftPlan,
+  options?: SimulationOptions,
+): SimulationReport {
   assertWorld(world);
-  const runs = resolveRuns(world, plan);
+  const runs = resolveRuns(world, plan, options);
   const episodes: MutableEpisode[] = [];
   const activeEpisodes = new Map<string, MutableEpisode>();
   const emergencyBlockedSeconds = new Set<Seconds>();
@@ -701,7 +1097,7 @@ export function runSimulation(world: SiteWorld, plan: ShiftPlan): SimulationRepo
 
   for (let second = 0; second <= world.settings.horizonSeconds; second += 1) {
     const ranks = queueRanks(runs, second);
-    maximumGateQueueLength = Math.max(maximumGateQueueLength, ranks.gate.size);
+    maximumGateQueueLength = Math.max(maximumGateQueueLength, ranks.maximumGateQueueLength);
     maximumServiceQueueLength = Math.max(maximumServiceQueueLength, ranks.service.size);
     maximumQueueLength = Math.max(maximumQueueLength, ranks.gate.size + ranks.service.size);
     const occurrences: Occurrence[] = [];
@@ -787,6 +1183,8 @@ export function runSimulation(world: SiteWorld, plan: ShiftPlan): SimulationRepo
     serviceStartSecond: run.serviceStartSecond,
     serviceEndSecond: run.serviceEndSecond,
     completedSecond: run.completedSecond,
+    entryGateQueueSeconds: run.entryGateQueueSeconds,
+    exitGateQueueSeconds: run.exitGateQueueSeconds,
     gateQueueSeconds: run.gateQueueSeconds,
     serviceQueueSeconds: run.serviceQueueSeconds,
     queueSeconds: run.queueSeconds,

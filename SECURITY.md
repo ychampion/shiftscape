@@ -32,8 +32,9 @@ impact, and any suggested mitigation. Do not test against systems or data you do
 - Proposal-dependent calls also require the exact proposal identity and revision.
 - Stale commands do not change world, plan, rehearsal, review, approval, briefing, or audit
   state.
-- Agents submit existing truck and route IDs plus arrival times; the server derives route
-  service distance and the 480-second unload at the 75 yd³/h capacity-one pump.
+- Agents submit existing truck IDs, ordered directed edge IDs from the bounded movement
+  graph, and arrival times. The server compiles route geometry, validates every spatial
+  constraint, and derives the 480-second unload at the 75 yd³/h capacity-one pump.
 - Physical site edits and approval are available only through separate human routes.
 - Full context and human routes require a separate 256-bit superintendent capability; only
   its SHA-256 digest is stored, and WebMCP tools never receive the secret.

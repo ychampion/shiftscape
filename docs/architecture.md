@@ -1,252 +1,380 @@
 # Architecture
 
-Shiftscape is a spatial rehearsal room for one construction operation: Riverside Medical
-Center's east-wing concrete pour. A superintendent and a browser agent work from the same
-versioned physical world, but authority remains split deliberately. The agent can read,
-propose, rehearse, focus, and request review. Only the human surface can change field reality
-or approve the resulting plan.
-
-Shiftscape is a planning and rehearsal aid. It does not actuate equipment, dispatch people,
-or control trucks.
-
-## System boundary
+Shiftscape is one spatial planning product with two browser roles and one authoritative room.
+The React workspace, WebMCP callbacks, Worker routes, Durable Object, simulation, and briefing
+all operate on the same canonical site and revision model.
 
 ```text
-Browser agent ── document.modelContext ── eight WebMCP tools ─┐
-                                                              │
-Human operator ─ React controls + R3F site workspace ─────────┤
-                                                              ▼
-                                                   Cloudflare Worker
-                                                    same-origin API
-                                                              │
-                                                              ▼
-                                                  SiteRoom Durable Object
-                                                  ├─ room command queue
-                                                  ├─ SiteRoomEngine authority
-                                                  ├─ deterministic simulation
-                                                  ├─ SQLite state + operations
-                                                  └─ WebSocket revision fan-out
+Superintendent workspace ── human capability header ─┐
+                                                     ├─ Worker boundary ─ SiteRoom Durable Object
+Agent companion / WebMCP ─ signed room handle only ──┘                     │
+                                                                            ├─ movement graph compiler
+                                                                            ├─ deterministic simulation
+                                                                            ├─ robustness matrix
+                                                                            └─ SQLite state + idempotency
 ```
 
-The UI and the WebMCP adapter are clients of the same Worker routes. Both send untrusted
-inputs to the Durable Object. The Worker derives actor identity from the route, derives
-server-owned movement fields, and validates the resulting transition before persistence.
+The UI is a projection, not an authority. The Durable Object is the only current data store.
+There is no D1, KV, R2, queue, vector database, model service, or hidden route planner.
 
-The HMAC-signed room handle routes a bounded agent surface and is verified before Durable
-Object lookup. The first superintendent browser separately claims human authority with the
-locally generated 256-bit capability to which that handle was bound; the Durable Object stores
-only its SHA-256 digest. Full context and human mutations require that capability header, and
-the WebMCP client is constructed without it. This is cryptographic role authority, not proof
-that the holder is a particular person. There are no accounts, invitations, revocation, or
-capability-recovery flows.
+## Runtime components
 
-## Canonical spatial world
+### Human workspace
 
-`src/site/riverside.ts` defines a 112 m × 85 m synthetic urban construction site with:
+The main React application loads full room context through a capability-bearing
+`HumanSiteApiClient`. It projects the world and plans into:
 
-- Gate A and Gate B, including entry headways;
-- three server-owned truck routes with millimetre geometry;
-- a pour zone, staging area, public sidewalk, emergency-access lane, and welfare area;
-- the occupied hospital footprint as a canonical 22 m `existing_structure` zone;
-- a movable water-main barrier and fixed public-protection barrier;
-- a tower crane and 12 m exclusion radius;
-- formwork and pump crew paths with active time windows;
-- eight 10 yd³ mixers with arrival windows; and
-- a capacity-one pump planned at 75 yd³/h for an 80 yd³ pour.
+- an isometric React Three Fiber site;
+- a synchronized timeline and movement animation;
+- baseline/proposal/compare overlays;
+- semantic hazard episodes and heat;
+- selected objects, ground regions, constraints, and field questions;
+- human site-reality and approval controls; and
+- a secondary inspector containing raw events, tool payloads, fingerprints, and audit.
 
-Coordinates are integer millimetres. Time is an integer offset from the rehearsal start.
-The fixed timestep is one second and the current horizon is 7,200 seconds.
+The page owns ephemeral context—selection, focused conflict, timeline, and visible layer—but
+never owns a second world or plan.
 
-The server owns route geometry and derives two fields that an agent cannot submit:
+### Agent companion
 
-- the service distance along each selected route; and
-- the unload duration from truck capacity and pump rate.
+`/companion?room=<signed-handle>` uses the same product shell and site projection with a
+strictly smaller runtime:
 
-For the current 10 yd³ trucks and 75 yd³/h pump, every unload is 480 seconds. The engine
-rejects a persisted plan whose dwell differs from that derivation.
+- capless `SiteApiClient` only;
+- bounded visual context only;
+- the same 11 WebMCP tools;
+- the same server-to-client room stream; and
+- no provisioning, full-context, site-reality, approval, or human undo code path.
 
-## Deterministic rehearsal
+Agent proposals and rehearsals appear live in the human page. Human field changes appear in
+the companion and invalidate stale agent work.
 
-`src/spatial/simulation.ts` calculates movement from the exact world and plan. It does not
-load canned conflict records. The report contains time-ordered events, truck run summaries,
-and metrics for:
+### Worker boundary
 
-- route, barrier, and locked no-truck-area conflicts;
-- emergency-access and public-sidewalk blockage duration;
-- reverse-segment traversal;
-- gate queue and capacity-one pump-service queue;
+The Worker:
+
+- parses the room route and HTTP method;
+- enforces same-origin mutation and WebSocket boundaries;
+- verifies the HMAC-signed room handle before Durable Object lookup;
+- applies separate agent, human, room, source, and provisioning rate-limit scopes;
+- checks Turnstile only for production provisioning;
+- validates body size, content type, query fields, and strict Zod schemas; and
+- invokes one typed Durable Object route.
+
+The Worker maps public snake-case contracts to domain commands. It does not calculate route
+geometry or simulation results.
+
+### SiteRoom Durable Object
+
+One Durable Object owns one room. Its responsibilities are:
+
+- room binding and superintendent capability digest;
+- server-owned actors and role policy;
+- serialized command execution;
+- exact W/P and proposal preconditions;
+- movement-graph route compilation;
+- field-question creation and answer authority;
+- deterministic nominal and robustness evidence;
+- review, approval, briefing, and undo rules;
+- append-only state validation;
+- atomic SQLite state/idempotency writes; and
+- small committed-head WebSocket broadcasts.
+
+The object caches a successfully hydrated `SiteRoomEngine` while the persisted `state_json`
+string remains identical. Every call still reads the persisted row. Each atomic state commit
+also updates a separate trusted checkpoint digest in room metadata. A cache miss whose bytes
+match that checkpoint runs schema, authority, lineage, event, and content-digest validation;
+a mismatch or missing checkpoint fails closed. The live room never accepts rollback or
+out-of-band replacement as a new trusted head. Successful mutations execute on a detached
+engine, validate into a fresh canonical engine, and update state plus checkpoint in the same
+SQLite transaction before the cache is replaced.
+
+## Canonical Riverside world
+
+`src/site/riverside.ts` defines a fictional 120-minute concrete-pour operation:
+
+- site bounds and an occupied 22 m hospital mass;
+- Gate A and Gate B with widths and entry headways;
+- a 15-node, 19-edge directed movement graph;
+- three typed ground regions;
+- pour, staging, sidewalk, emergency-access, welfare, and structure zones;
+- two barriers;
+- one crane with a 12 m exclusion radius;
+- two crew paths and active windows;
+- eight 10 yd³ mixers and arrival windows; and
+- an 80 yd³ pour served by one 75 yd³/h discharge position.
+
+Coordinates are integer millimetres. Time is an integer offset from the shift start. The
+simulation step is one second and the horizon is 7,200 seconds.
+
+The opening world stores one whole truck route: the issued Gate A baseline. Candidate routes
+are compiled into plans from graph edges and never appended to the physical world.
+
+## Movement graph and route compiler
+
+The graph separates planning choices from server-derived geometry.
+
+Agent input:
+
+```ts
+{
+  truck_id: "truck-01",
+  edge_ids: ["edge-a-enter", "edge-a-north", "..."],
+  scheduled_arrival_second: 1800
+}
+```
+
+Server output inside the plan:
+
+```ts
+{
+  id: "route-<operation-digest>-1",
+  edgeIds: ["..."],
+  points: [{ x: 0, z: 15000 }, "..."],
+  entryGateId: "gate-a",
+  nominalSpeedMmPerSecond: 500,
+  reverseSegmentIndexes: [],
+  serviceAtDistanceMm: 127902
+}
+```
+
+Compilation validates:
+
+1. known unique edge IDs within the bounded count;
+2. directed continuity and no zero-length segments;
+3. one legal gate entry, the required service node, and a legal exit;
+4. maximum turn angle and no implicit U-turn;
+5. gate width and current state;
+6. edge width, barriers, protected zones, crane exclusion, locked polygons, and ground access;
+7. stable route identity and derived service distance; and
+8. semantic equality during hydration replay.
+
+Identical compositions inside one plan share one compiled route. Route IDs are derived from
+the operation digest and composition order, so persistence is deterministic.
+
+## Server-derived movement control
+
+Candidate plans include one explicit server-owned control:
+
+```ts
+gateReleaseControl: {
+  kind: "pump_metered",
+  holdAt: "entry_gate"
+}
+```
+
+Tools cannot set, remove, or tune it. For each mixer, the simulator derives release from:
+
+- effective supplier arrival;
+- gate headway;
+- temporary closure windows;
+- pump capacity and rate;
+- route travel to the service point; and
+- exact already-admitted mixer trajectories.
+
+If a candidate trajectory would physically overlap an admitted truck, release advances in
+one-second steps, respecting closures, until the path is clear. The delay is reported as gate
+queue. A truck is never hidden in an abstract service queue while occupying the live route.
+
+The issued baseline intentionally omits this candidate control, preserving the unsafe
+opening evidence.
+
+## Deterministic nominal rehearsal
+
+`src/spatial/simulation.ts` builds exact truck runs, then evaluates each one-second timestep
+against world geometry. It calculates:
+
+- route, barrier, locked polygon, and ground violations;
+- emergency-access and public-sidewalk blockage;
+- gate and pump-service queues;
+- reversing traversal;
 - worker–vehicle proximity and minimum clearance;
-- crane exclusion-zone violations and duration;
-- vehicle–vehicle proximity, physical overlaps, and minimum clearance;
-- truck turnaround and completed-load timing; and
-- delivered versus required concrete volume.
+- crane-zone entry and duration;
+- vehicle–vehicle proximity and physical overlap;
+- turnaround, pour idle time, and completion; and
+- delivered versus required volume.
 
-Queue placement is part of the spatial result. A truck waiting for the pump remains at a
-deterministic point on its route rather than occupying the single discharge position.
-The React Three Fiber projection extrudes the canonical hospital height, renders formwork
-and rebar over the pour polygon, and places the pump from the plan's server-derived service
-distance. Those physical cues are projections of room state and plan geometry, not an
-independent decorative scene model.
+`SimulationReport.events` retains raw time intervals for forensic evidence. The simulator
+does not load canned conflict records.
 
-The room records a rehearsal artifact with exact world, plan, and result digests. During
-hydration, the engine reruns the simulation and rejects state when the reproduced report no
-longer matches the persisted artifact.
+### Semantic hazard episodes
 
-### Passing gate
+The primary product groups raw intervals by hazard kind plus the exact sorted entity set.
+Intervals separated by at most five uncovered seconds remain one episode. Severity changes do
+not split the episode.
 
-A candidate can reach human review only when the current rehearsal has:
+Each `HazardEpisode` stores:
 
-- zero critical conflicts;
-- zero protected-access blockage;
-- zero physical vehicle overlaps or negative vehicle clearance;
-- zero worker–vehicle proximity events;
-- zero crane-zone violations; and
-- all eight trucks completed with at least 80 yd³ delivered.
+- stable semantic ID;
+- start/end/span and actual exposure seconds;
+- critical/warning severity;
+- member raw event IDs;
+- peak event and focus point; and
+- minimum clearance when applicable.
 
-Warnings with positive clearance may remain visible, but they cannot satisfy review if any
-blocking condition above is present.
+Every raw event belongs to exactly one episode. The scene, decision rail, accessible index,
+and comparison strip use episodes. The inspector retains raw event details.
 
-## Revision model
+## Operational robustness
 
-The room keeps separate append-only world and plan histories.
+`operational-v1` is fixed and deterministic:
 
-- **World revision (W):** physical site state, locked constraints, and spatial notes.
-- **Plan revision (P):** truck, route, and arrival decisions.
-- **Proposal:** a non-destructive candidate bound to its source W and parent P.
-- **Rehearsal:** a deterministic artifact bound to exact W/P snapshots and their digests.
-- **Review request:** an agent request bound to the current passing rehearsal fingerprint.
-- **Approval:** a human decision bound to that exact review request.
-- **Briefing:** a human-approved handoff bound to the approval fingerprint.
+- +300 seconds for each of at most eight movements; and
+- an opening and mid-sequence 600-second closure for each used gate;
+- deduplicated, stably sorted, and capped at 12 conditions.
 
-Proposal freshness is strict:
+Each condition reruns the same movement simulator with internal options. Exogenous supplier
+delay does not count as gate queue. Temporary rehearsal closures do not become permanent
+world constraints.
+
+The artifact contains nominal evidence, all compact condition summaries, and one full worst
+case. Worst-case selection is deterministic: failures first, then critical episodes,
+blockage, overlap, worker exposure, crane violations, incomplete delivery, late completion,
+queue, and stable scenario ID.
+
+Robustness passes only when nominal and every generated condition pass.
+
+## Revision and evidence model
+
+The room maintains separate append-only histories:
+
+- **W** — physical world, locked constraints, and spatial notes;
+- **P** — truck schedules and compiled candidate routes;
+- **proposal** — non-destructive candidate bound to source W and parent P;
+- **nominal rehearsal** — exact simulation artifact bound to W/P;
+- **robustness artifact** — fixed-profile matrix bound to W/P and proposal digest;
+- **review request** — agent request bound to current nominal and robustness evidence;
+- **approval** — human decision bound to that review fingerprint; and
+- **briefing** — approved handoff bound to the approval.
+
+Freshness is strict:
 
 ```text
-proposal.baseWorldRevision === currentWorldRevision
-proposal.plan.revision === currentPlanRevision
+proposal.baseWorldRevision === live W
+proposal.plan.revision === live P
 ```
 
-There is no automatic safe rebase. A human field edit advances W and leaves P unchanged,
-making the active proposal visibly stale. A stale mutation returns a conflict and does not
-append plan, rehearsal, review, approval, briefing, or activity state.
+There is no automatic rebase.
 
-The canonical recovery is:
+The verified recovery path is:
 
 ```text
-opening W12/P4
-  → agent creates Gate B proposal P5 on W12
-  → human closes Gate B, producing W13 while P5 remains
-  → P5 is rejected as stale
-  → agent reads W13/P5 and revises through Gate A as P6
-  → candidate rehearsal passes on W13/P6
+W12/P4 unsafe issued baseline
+  → inspect graph and compose a new Gate A-in / Gate B-out P5
+  → nominal P5 passes
+  → agent asks whether Gate B is physically available
+  → superintendent answers “closed,” creating one locked constraint and W13
+  → old P5 rehearsal call is rejected without mutation
+  → agent rereads W13 and the graph, then composes Gate A-return P6
+  → nominal P6 passes
+  → operational-v1 passes 10/10
   → agent requests review
-  → superintendent approves the exact fingerprint
+  → superintendent approves exact evidence
+  → briefing is generated
+  → exact undo appends compensation without deleting history
 ```
 
-The review fingerprint is SHA-256 over the site definition digest, world revision and
-snapshot digest, plan revision and snapshot digest, rehearsal ID, and rehearsal result
-digest.
+## Field questions
 
-## Human field edits
+The agent may ask only one of two bounded question kinds:
 
-The human UI exposes four typed physical edits:
+- `gate_availability`; or
+- `ground_condition`.
 
-- set Gate B open or closed;
-- lock the Riverside Avenue sidewalk open and prohibit vehicle access;
-- move and lock the water-main barrier to a surveyed polyline; and
-- place a note that becomes a structured 6 m × 6 m no-truck polygon.
+The target must resolve from live page context to a canonical gate or ground region. Asking a
+question changes neither W nor P. It appends a server-identified pending question with exact
+location and typed answer choices.
 
-The server converts the selected edit into a world event with stable event and constraint
-identities. It appends the new world snapshot only after the event reproduces that snapshot.
-Agent tools cannot call these routes.
+Only the human capability route can answer. The answer produces exactly one structured world
+event:
 
-## Human approval and briefing
+- gate availability → locked gate state; or
+- ground condition → locked condition plus vehicle access.
 
-`request_plan_review` is agent-callable, but it only creates a review request after the room
-rechecks W, P, proposal revision, rehearsal identity, and the passing gate. The WebMCP
-surface has no approval tool.
+The resulting W+1 state, question answer, constraint, activity, and undo linkage are persisted
+atomically and replayed on hydration.
 
-The human approval route rechecks the current review fingerprint and rehearsal result.
-Approval and briefing generation happen in the same serialized mutation. The briefing
-includes the current mixer count and volume, route names, locked-constraint count, rehearsal
-summary, queue and turnaround metrics, human approver, and digest prefixes.
+## Review, approval, and briefing fingerprints
 
-## Exact undo
+Human review requires current nominal and robustness artifacts. The fingerprint binds:
 
-Undo never rewrites history. It appends a compensation record whose snapshot is an exact
-restamp of a prior canonical world or plan:
+- site definition digest;
+- world revision and snapshot digest;
+- plan revision and snapshot digest;
+- proposal identity and digest;
+- the complete proposal-record digest, including rationale, affected objects, uncertainties,
+  and restoration lineage;
+- nominal artifact ID and result digest; and
+- robustness artifact ID and report digest.
 
-- an agent may compensate only its named latest eligible proposal change;
-- an agent cannot cross a later human world edit or approval;
-- only a human may compensate physical site state; and
-- system actors cannot compensate room decisions.
+The human approval route recomputes every gate. Approval and briefing are created in one
+serialized mutation. The WebMCP surface has no approval route.
 
-The compensation stores the activity it reverses, the source revision, and the source
-snapshot digest. Hydration verifies that link and the restored content.
+## Persistence and exact undo
 
-## Durable Object persistence
+SQLite stores:
 
-Each room identifier maps to one `SiteRoom` Durable Object. The object uses SQLite tables
-for:
-
-- the bound room identity and superintendent-capability digest;
+- bound room metadata and superintendent-capability digest;
+- the trusted digest of the last deterministically accepted room state;
 - the complete serialized room state; and
-- operation ID, route, payload hash, response status, and response body.
+- operation ID, route, request hash, response status, response body, and time.
 
-Production room creation begins outside the Durable Object. A rate-limited provisioning request
-passes a server-side Turnstile Siteverify check bound to the `shiftscape_room` action and exact
-request hostname. The Worker returns an HMAC-signed room handle bound to the superintendent
-capability fingerprint. Every site-room route verifies that handle before `getByName`, so an
-arbitrary or forged room ID allocates no empty SQLite database. The bound `human/claim` is then
-the only route that migrates the schema and seeds a new room. One Worker rate-limit binding
-isolates access by a capability-independent hashed room/surface key and separately bounds the
-Cloudflare source. A tighter binding checks both a hashed capability principal and Cloudflare
-source before Turnstile verification and signed-handle issuance.
+Mutations execute through an in-object promise queue on a detached canonical engine. The
+candidate is schema-, authority-, lineage-, event-, and digest-validated; new nominal and
+robustness evidence comes only from the server-owned deterministic solvers. The transaction
+writes state, its trusted checkpoint, and the idempotent response together. A checkpoint
+mismatch later fails closed without advancing the checkpoint. Broadcast occurs only after
+commit.
 
-Mutations execute through an in-object promise queue. After a successful command, the room
-hydrates and validates the candidate state, then writes state and the idempotent operation
-result in one `transactionSync` transaction. Only after commit does it broadcast the new W/P
-head over hibernatable WebSockets.
+Undo is compensation:
 
-Replaying an operation ID with the same route and payload returns the stored response.
-Reusing that ID for different content returns an idempotency conflict. Schema-invalid requests
-are not retained. Other accepted mutation attempts retain their response for deterministic
-retry but do not persist changed room state when rejected. Exact duplicate rehearsals reuse
-the existing artifact rather than growing history.
+- it targets the latest uncompensated reversible activity;
+- an agent may compensate only its eligible proposal change;
+- an agent cannot cross a later human world edit or approval;
+- only a human may compensate physical state; and
+- no earlier record is deleted or rewritten.
 
-Each room bounds history, proposals, rehearsals, decisions, activity, and idempotency records.
-Agent routes may consume at most 384 stored operations, preserving 128 of the 512 total slots
-for human decisions. Lower agent-only state ceilings also retain human headroom inside the
-global activity, plan-history, and proposal-history bounds; an unrelated agent-only ceiling
-does not reject a human mutation.
+## Capacity and realtime behavior
 
-The Durable Object is the only authoritative data store in the current architecture. There
-is no D1, KV, R2, queue, vector database, or server-side model dependency.
+Room histories, proposals, rehearsals, robustness artifacts, questions, decisions, activity,
+and operations are bounded. Agent routes are limited below global ceilings so human field and
+approval decisions retain headroom.
 
-## Read models and rendering
+Only committed state transitions count toward the 512-operation lifetime ceiling (384 agent,
+128 human). Failed requests and successful no-op artifact reuses share a 128-entry replay
+window, preventing either class from exhausting mutation capacity. Robustness history is
+capped at 12 artifacts.
 
-The human application loads full context and projects it through a canonical site adapter
-into React Three Fiber. The scene shows world geometry, baseline and proposal routes,
-animated mixers and workers, queues, conflict heat, uncertainty markers, selection, and
-agent focus.
+After commit, the room sends only:
 
-The WebMCP surface receives compact projections with a strict 1,500-character result budget.
-`read_site_state` can request named sections and up to 12 `object_ids`; exact object
-projections include geometry for routes, zones, barriers, gates, crews, the crane, trucks,
-and spatial notes. Oversized sections or objects are explicitly listed as omitted.
+```json
+{
+  "type": "room_changed",
+  "world_revision": 13,
+  "plan_revision": 6,
+  "operation_id": "..."
+}
+```
 
-An accessible DOM index mirrors the meaningful site objects and events. The Three.js canvas
-is not the only way to inspect the operation.
+Clients then read authoritative context. The WebSocket is server-to-client only. A local
+tool or human mutation suppresses its own duplicate refresh because its settled path already
+loads the committed state; other connected browsers still refresh immediately.
 
-## Realtime collaboration
+Each room admits eight live views. Agent-only handles may occupy at most six; two slots remain
+reserved for superintendent views authenticated through a WebSocket subprotocol rather than
+the URL. Client reconnects use generation tokens so late callbacks cannot multiply sockets.
 
-Committed mutations broadcast only a small `room_changed` message containing the new world
-revision, plan revision, and operation ID. Connected clients then reread authoritative full
-context. The WebSocket is server-to-client only; inbound messages are closed with a policy
-violation.
+Persisted room state is format version 2. Because no production version-1 room was deployed,
+the pre-release policy is to reject version-1 local state rather than fabricate the new
+robustness, field-question, or full-proposal approval evidence.
+
+Schema migrations run before any request to an existing room. Legacy operation rows are
+conservatively counted as state-changing, and an existing state row without a trusted
+checkpoint is rejected rather than silently adopted. No production room depends on that
+pre-release state shape.
 
 ## Deployment status
 
-Cloudflare Workers and Durable Objects are the configured production target. The repository
-is private and no hosted instance exists yet. `wrangler deploy --dry-run` is part of the
-verification pipeline; an actual deployment remains a separate owner-controlled release
-step.
+Cloudflare Workers plus SQLite Durable Objects are the configured target. The application is
+not deployed from this repository. `wrangler deploy --dry-run` is part of verification; an
+actual deployment is an owner-controlled release action.

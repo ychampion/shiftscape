@@ -35,6 +35,7 @@ export interface WebMcpStatusModel {
 export interface WebMcpStatusActions {
   readonly onCopyPrompt: (prompt: string) => void | Promise<void>;
   readonly onOpenInspector: () => void;
+  readonly onOpenCompanion?: () => void;
 }
 
 export interface DecisionSignal {
@@ -171,7 +172,37 @@ export interface SpatialNoteControl {
   readonly onCancelPlacement: () => void;
 }
 
+interface FieldQuestionControlBase {
+  readonly id: string;
+  readonly question: string;
+  readonly targetLabel: string;
+  readonly note: string;
+  readonly maximumNoteLength: number;
+  readonly pending: boolean;
+  readonly onNoteChange: (value: string) => void;
+  readonly onFocus: () => void;
+  readonly onSubmit: () => void;
+}
+
+export type FieldQuestionControl =
+  | (FieldQuestionControlBase & {
+      readonly kind: "ground_condition";
+      readonly condition:
+        "paved" | "compacted" | "firm" | "gravel" | "soft" | "waterlogged" | "unstable";
+      readonly vehicleAccess: "open" | "closed";
+      readonly onConditionChange: (
+        value: "paved" | "compacted" | "firm" | "gravel" | "soft" | "waterlogged" | "unstable",
+      ) => void;
+      readonly onVehicleAccessChange: (value: "open" | "closed") => void;
+    })
+  | (FieldQuestionControlBase & {
+      readonly kind: "gate_availability";
+      readonly state: "open" | "closed";
+      readonly onStateChange: (value: "open" | "closed") => void;
+    });
+
 export interface ConstraintEditorModel {
+  readonly fieldQuestion?: FieldQuestionControl | undefined;
   readonly gateB: GateConstraintControl;
   readonly publicSidewalk: SidewalkConstraintControl;
   readonly barrier: BarrierConstraintControl;
@@ -250,6 +281,20 @@ export interface InspectorDrawerModel {
   readonly open: boolean;
   readonly registeredToolNames: readonly string[];
   readonly toolCalls: readonly ToolCallRecord[];
+  readonly hazardEvidence?: {
+    readonly episodeId: string;
+    readonly label: string;
+    readonly summary: string;
+    readonly rawEvents: readonly {
+      readonly id: string;
+      readonly kindLabel: string;
+      readonly severity: "warning" | "critical";
+      readonly timeLabel: string;
+      readonly durationLabel: string;
+      readonly message: string;
+      readonly clearanceLabel?: string;
+    }[];
+  };
   readonly auditRecords: readonly AuditRecord[];
   readonly fingerprintFields: readonly InspectorField[];
   readonly onClose: () => void;
@@ -272,6 +317,7 @@ export interface GuideStripModel {
 }
 
 export interface ProductShellProps {
+  readonly workspaceRole?: "human" | "agent";
   readonly header: SiteHeaderModel;
   readonly webMcp: WebMcpStatusModel;
   readonly webMcpActions: WebMcpStatusActions;

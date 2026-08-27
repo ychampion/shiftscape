@@ -209,6 +209,33 @@ export function InspectorDrawer({ model }: { readonly model: InspectorDrawerMode
         </div>
       </section>
 
+      {model.hazardEvidence ? (
+        <section className="ss-inspector-section" aria-labelledby="ss-hazard-evidence">
+          <h3 id="ss-hazard-evidence">Selected hazard evidence</h3>
+          <div className="ss-hazard-evidence">
+            <strong>{model.hazardEvidence.label}</strong>
+            <p>{model.hazardEvidence.summary}</p>
+            <code>{model.hazardEvidence.episodeId}</code>
+            <ol>
+              {model.hazardEvidence.rawEvents.map((event) => (
+                <li key={event.id}>
+                  <div>
+                    <strong>{event.kindLabel}</strong>
+                    <span data-severity={event.severity}>{event.severity}</span>
+                  </div>
+                  <small>
+                    {event.timeLabel} · {event.durationLabel}
+                    {event.clearanceLabel ? ` · ${event.clearanceLabel}` : ""}
+                  </small>
+                  <p>{event.message}</p>
+                  <code>{event.id}</code>
+                </li>
+              ))}
+            </ol>
+          </div>
+        </section>
+      ) : null}
+
       <section className="ss-inspector-section" aria-labelledby="ss-audit-history">
         <h3 id="ss-audit-history">Room audit history</h3>
         <ol className="ss-audit-list">

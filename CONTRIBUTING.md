@@ -70,30 +70,38 @@ pnpm eval:tools
 
 - The canonical pour uses eight 10 yd³ mixers to satisfy an 80 yd³ requirement.
 - Pump service has capacity one at 75 yd³/h; the server derives 480 seconds per unload.
-- Agents select existing trucks, existing server-owned routes, and arrival seconds only.
+- Agents select existing trucks, ordered directed edges from the server-owned movement graph,
+  and arrival seconds only; the server compiles and validates route geometry.
 - Every canonical truck must remain scheduled exactly once.
 - Simulation results come from current geometry and timing on the fixed timestep.
 - Gate, service, worker, vehicle, crane, barrier, protected-access, and concrete-volume metrics
   must remain deterministic and covered by golden tests.
+- The `operational-v1` robustness matrix remains server-owned, bounded, deterministic, and
+  required alongside the nominal rehearsal before review.
 - A human world edit increments W and makes a proposal based on an older W stale.
 - No mutation may silently rebase a stale proposal.
 
 ## WebMCP invariants
 
-The product registers exactly these eight tools:
+The product registers exactly these eleven tools:
 
 - `read_site_state`
+- `inspect_movement_graph`
 - `create_pour_proposal`
 - `revise_pour_proposal`
 - `run_pour_rehearsal`
+- `run_robustness_rehearsal`
 - `focus_rehearsal_event`
+- `ask_field_question`
 - `request_plan_review`
 - `read_shift_briefing`
 - `undo_agent_change`
 
 Do not add an agent-callable physical-world edit, approval, reset, dispatch, or actuation
 tool. Tool mutations require exact W/P preconditions and stable operation IDs. Proposal
-operations also require exact proposal identity and revision.
+operations also require exact proposal identity and revision. Graph reads accept only bounded
+server-owned anchors or nodes, and field questions can record a request for human truth but
+cannot answer it or create a locked constraint.
 
 Tool results must stay within the 1,500-character budget. Prefer bounded sections and exact
 `object_ids` over broad output. Treat field notes and operator text as untrusted data, keep
@@ -108,8 +116,9 @@ execute callback settles.
 - Full context and human routes require the browser-held superintendent capability. Never
   expose it to WebMCP tools, URLs, logs, or rendered content.
 - The capability grants a role; it is not proof of a named person's identity.
-- Review requires a fresh candidate and a current passing rehearsal.
-- Approval must recompute the exact site/world/plan/rehearsal fingerprint.
+- Review requires a fresh candidate, a current passing nominal rehearsal, and current passing
+  robustness evidence.
+- Approval must recompute the exact site/world/plan/rehearsal/robustness fingerprint.
 - A briefing is readable only while its approval remains current.
 - Undo appends an exact compensation and retains the activity it reverses.
 - Agent undo cannot cross a human field edit or approval.
@@ -128,8 +137,8 @@ execute callback settles.
 - Reusing an operation ID with different content must remain a conflict.
 - Broadcast only after commit; browsers should reread authoritative context after a revision
   notification.
-- Hydration must continue to replay world events, reproduce rehearsals, verify digests, and
-  validate authority and compensation links.
+- Hydration must continue to replay world events, reproduce nominal and robustness evidence,
+  verify digests, and validate authority and compensation links.
 
 Read [docs/architecture.md](docs/architecture.md),
 [docs/security-model.md](docs/security-model.md), and

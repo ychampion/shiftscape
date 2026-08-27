@@ -25,7 +25,7 @@
     "eval:tools": "node scripts/export-webmcp-tools.mjs",
     "cf:typegen": "wrangler types",
     "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm typecheck:e2e && pnpm test && pnpm test:worker && pnpm test:e2e -- --list && pnpm build && wrangler deploy --dry-run",
-    "deploy": "wrangler deploy"
+    "deploy": "pnpm build && wrangler deploy"
   },
   "dependencies": {
     "@react-three/drei": "10.7.8",

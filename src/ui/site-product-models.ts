@@ -1,5 +1,6 @@
 import type { MetricComparisonItem, ProductTone, ShiftBriefingModel } from "../components/product";
 import type { SimulationMetrics } from "../spatial/contracts";
+import { resolvePlanRoutes } from "../spatial/index.js";
 
 import {
   formatDistance,
@@ -8,14 +9,20 @@ import {
   type SiteWorkspaceContext,
 } from "./site-runtime";
 
+export interface RehearsalEpisodeCounts {
+  readonly total: number;
+  readonly critical: number;
+  readonly rawEvents: number;
+}
+
 const BASELINE_PROMPT =
-  "Read the exact live Riverside Medical Center east-wing pour state. Inspect the opening baseline rehearsal, focus its highest-risk spatial conflict, then create a non-destructive ghost proposal that preserves emergency access and public sidewalk access. Do not change the physical world or approve anything.";
+  "Read the exact live Riverside Medical Center east-wing pour state and the page context I am looking at. Inspect the opening hazard rehearsal, then inspect the server-owned movement graph from the entry gates and service point. Compose a continuous route from edge IDs rather than selecting a complete route answer, schedule the pour, and run the non-destructive ghost rehearsal. Preserve emergency access and public sidewalk access. If safe planning depends on missing site truth at the selected object or ground region, ask the superintendent a field question instead of guessing. Do not change physical reality or approve anything.";
 
 const RECOVERY_PROMPT =
-  "The Riverside site changed. Re-read the exact live world and explain why the prior proposal is stale. Revise the proposal around every locked human constraint, run the candidate rehearsal, focus any remaining conflict, and request human review only if the calculated result is ready. Do not weaken constraints or approve anything.";
+  "The Riverside site changed. Re-read the exact live world and page context, explain why the prior proposal is stale, and inspect the movement graph again. Compose a fresh edge-ID route around every locked human field constraint, run the candidate rehearsal and the operational-v1 robustness rehearsal, focus any remaining hazard episode, and request human review only if the exact current evidence is ready. Do not weaken constraints or approve anything.";
 
 const REHEARSAL_PROMPT =
-  "Run the deterministic rehearsal for the current Riverside ghost proposal. Compare it with the opening baseline, focus the highest-risk remaining event if one exists, and request human review only when the exact current result passes. Do not approve anything.";
+  "Run the deterministic rehearsal for the current Riverside edge-composed ghost proposal. Compare it with the opening baseline, focus the highest-risk remaining hazard episode if one exists, then run the bounded operational-v1 robustness rehearsal. Request human review only when the exact current result and realistic delay/closure conditions are ready. Do not approve anything.";
 
 const REVIEW_PROMPT =
   "Request human review of the exact current Riverside proposal and its current candidate rehearsal. Do not approve the plan or change the physical site.";
@@ -23,8 +30,12 @@ const REVIEW_PROMPT =
 const BRIEFING_PROMPT =
   "Read the current human-approved Riverside shift briefing in structured form. Do not change the site, plan, approval, or audit history.";
 
+const FIELD_QUESTION_PENDING_PROMPT =
+  "A superintendent field question is pending in the live Riverside site. Focus its exact location and wait for the human answer. Do not infer, answer, commit, or route around unverified field truth. After the world revision advances, re-read the site and movement graph before composing a fresh plan.";
+
 export function exactSitePrompt(context: SiteWorkspaceContext): string {
   if (context.currentApproval) return BRIEFING_PROMPT;
+  if (context.pendingFieldQuestion) return FIELD_QUESTION_PENDING_PROMPT;
   if (context.activeProposal && !context.proposalFresh) return RECOVERY_PROMPT;
   if (context.currentReviewRequest) return REVIEW_PROMPT;
   if (context.activeProposal) return REHEARSAL_PROMPT;
@@ -42,9 +53,13 @@ export function workspaceStatus(context: SiteWorkspaceContext): {
   if (context.currentReviewRequest) return { label: "Awaiting human review", tone: "info" };
   if (context.candidateRehearsal) {
     const metrics = context.candidateRehearsal.report.metrics;
-    return passesReview(metrics)
-      ? { label: "Rehearsal ready", tone: "positive" }
-      : { label: "Conflicts remain", tone: "warning" };
+    if (!passesReview(metrics)) return { label: "Hazards remain", tone: "warning" };
+    if (context.currentRobustness === undefined) {
+      return { label: "Needs robustness rehearsal", tone: "info" };
+    }
+    return context.currentRobustness.report.robust
+      ? { label: "Operationally rehearsed", tone: "positive" }
+      : { label: "Variation failed", tone: "critical" };
   }
   if (context.activeProposal) return { label: "Proposal needs rehearsal", tone: "info" };
   return { label: "Baseline risks found", tone: "warning" };
@@ -94,7 +109,24 @@ function optionalValue(value: number | undefined, format: (value: number) => str
 export function rehearsalMetricItems(
   baseline: SimulationMetrics,
   proposal?: SimulationMetrics,
+  episodeCounts?: {
+    readonly baseline: RehearsalEpisodeCounts;
+    readonly proposal?: RehearsalEpisodeCounts;
+  },
 ): readonly MetricComparisonItem[] {
+  const baselineEpisodeCount = episodeCounts?.baseline.total ?? baseline.conflictCount;
+  const proposalEpisodeCount = proposal
+    ? (episodeCounts?.proposal?.total ?? proposal.conflictCount)
+    : undefined;
+  const baselineCriticalEpisodeCount =
+    episodeCounts?.baseline.critical ?? baseline.criticalConflictCount;
+  const proposalCriticalEpisodeCount = proposal
+    ? (episodeCounts?.proposal?.critical ?? proposal.criticalConflictCount)
+    : undefined;
+  const baselineRawEventCount = episodeCounts?.baseline.rawEvents ?? baseline.conflictCount;
+  const proposalRawEventCount = proposal
+    ? (episodeCounts?.proposal?.rawEvents ?? proposal.conflictCount)
+    : undefined;
   const proposalClearance = proposal?.minimumWorkerVehicleClearanceMm ?? undefined;
   const proposalHasNoProximityExposure =
     proposal !== undefined && proposal.minimumWorkerVehicleClearanceMm === null;
@@ -102,21 +134,21 @@ export function rehearsalMetricItems(
   return [
     {
       id: "conflicts",
-      label: "Blocking / all conflicts",
+      label: "Critical / hazard episodes",
       baseline: {
-        value: `${baseline.blockingConflictCount} / ${baseline.conflictCount}`,
-        accessibleLabel: `${baseline.blockingConflictCount} blocking of ${baseline.conflictCount} total baseline conflicts`,
+        value: `${baselineCriticalEpisodeCount} / ${baselineEpisodeCount}`,
+        accessibleLabel: `${baselineCriticalEpisodeCount} critical of ${baselineEpisodeCount} baseline hazard episodes, derived from ${baselineRawEventCount} raw evidence intervals`,
       },
       proposal: {
-        value: proposal ? `${proposal.blockingConflictCount} / ${proposal.conflictCount}` : "—",
+        value: proposal ? `${proposalCriticalEpisodeCount} / ${proposalEpisodeCount}` : "—",
         ...(proposal
           ? {
-              accessibleLabel: `${proposal.blockingConflictCount} blocking of ${proposal.conflictCount} total proposal conflicts`,
+              accessibleLabel: `${proposalCriticalEpisodeCount} critical of ${proposalEpisodeCount} proposal hazard episodes, derived from ${proposalRawEventCount} raw evidence intervals`,
             }
           : {}),
       },
-      deltaLabel: signedDelta(baseline.blockingConflictCount, proposal?.blockingConflictCount),
-      trend: trend(baseline.blockingConflictCount, proposal?.blockingConflictCount),
+      deltaLabel: signedDelta(baselineCriticalEpisodeCount, proposalCriticalEpisodeCount),
+      trend: trend(baselineCriticalEpisodeCount, proposalCriticalEpisodeCount),
     },
     {
       id: "blockage",
@@ -311,6 +343,12 @@ function lockedConstraintLabels(context: SiteWorkspaceContext): string[] {
       const barrier = world.barriers.find((item) => item.id === constraint.barrierId);
       return `${barrier?.name ?? constraint.barrierId} remains at its locked surveyed position.`;
     }
+    if (constraint.kind === "ground_condition") {
+      const region = world.movementGraph.groundRegions.find(
+        (item) => item.id === constraint.groundRegionId,
+      );
+      return `${region?.name ?? constraint.groundRegionId} is locked as ${constraint.requiredCondition}; truck access ${constraint.requiredVehicleAccess}.`;
+    }
     return constraint.reason;
   });
 }
@@ -319,9 +357,10 @@ export function shiftBriefingModel(context: SiteWorkspaceContext): ShiftBriefing
   const briefing = context.latestBriefing;
   const world = context.world.snapshot;
   const plan = context.plan.snapshot;
+  const routes = new Map(resolvePlanRoutes(world, plan).map((route) => [route.id, route]));
   const arrivalSequence = plan.movements.map((movement) => {
     const truck = world.trucks.find((item) => item.id === movement.truckId);
-    const route = world.routes.find((item) => item.id === movement.routeId);
+    const route = routes.get(movement.routeId);
     return `${formatRehearsalTime(movement.scheduledArrivalSecond)} · ${truck?.label ?? movement.truckId} · ${route?.name ?? movement.routeId}`;
   });
   const siteControls = lockedConstraintLabels(context);

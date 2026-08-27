@@ -30,12 +30,38 @@ const operationId = z
 const revision = z.number().int().min(1).max(MAX_SAFE_REVISION);
 const shiftSecond = z.number().int().min(0).max(MAX_SHIFT_SECOND);
 
+export const SitePageContextSchema = z
+  .object({
+    selection: z
+      .object({
+        id: identifier,
+        kind: identifier,
+      })
+      .strict()
+      .optional(),
+    selected_ground_region_id: identifier.optional(),
+    focused_conflict_id: identifier.optional(),
+    timeline_second: shiftSecond,
+    visible_layer: z.enum(["live", "baseline", "proposal", "compare"]),
+  })
+  .strict();
+
 const exactRevisionFields = {
   expected_world_revision: revision,
   expected_plan_revision: revision,
 };
 
+const pageContextFields = {
+  page_context: SitePageContextSchema.optional(),
+};
+
 const mutationFields = {
+  operation_id: operationId,
+  ...exactRevisionFields,
+  ...pageContextFields,
+};
+
+const humanMutationFields = {
   operation_id: operationId,
   ...exactRevisionFields,
 };
@@ -92,6 +118,7 @@ export const ReadSiteStateQuerySchema = z
     known_plan_revision: revision.optional(),
     object_ids: z.array(identifier).max(12).optional(),
     include: z.array(SiteContextSectionSchema).max(7).optional(),
+    page_context: SitePageContextSchema.optional(),
   })
   .strict()
   .superRefine((input, context) => {
@@ -116,10 +143,19 @@ export const ReadSiteStateQuerySchema = z
 export const PourMovementInputSchema = z
   .object({
     truck_id: identifier,
-    route_id: identifier,
+    edge_ids: z.array(identifier).min(2).max(32),
     scheduled_arrival_second: shiftSecond,
   })
-  .strict();
+  .strict()
+  .superRefine((input, context) => {
+    if (new Set(input.edge_ids).size !== input.edge_ids.length) {
+      context.addIssue({
+        code: "custom",
+        path: ["edge_ids"],
+        message: "A composed route may traverse each directed edge only once.",
+      });
+    }
+  });
 
 export const ProposalUncertaintyInputSchema = z
   .object({
@@ -176,9 +212,18 @@ export const PourPlanChangeInputSchema = z.discriminatedUnion("kind", [
     .object({
       kind: z.literal("reroute_truck"),
       truck_id: identifier,
-      route_id: identifier,
+      edge_ids: z.array(identifier).min(2).max(32),
     })
-    .strict(),
+    .strict()
+    .superRefine((input, context) => {
+      if (new Set(input.edge_ids).size !== input.edge_ids.length) {
+        context.addIssue({
+          code: "custom",
+          path: ["edge_ids"],
+          message: "A composed route may traverse each directed edge only once.",
+        });
+      }
+    }),
   z
     .object({
       kind: z.literal("remove_truck"),
@@ -223,11 +268,62 @@ export const RunPourRehearsalBodySchema = z
     }
   });
 
+export const RunRobustnessRehearsalBodySchema = z
+  .object({
+    ...mutationFields,
+    ...proposalRevisionFields,
+    profile: z.literal("operational-v1"),
+  })
+  .strict();
+
 export const FocusRehearsalEventQuerySchema = z
   .object({
     ...exactRevisionFields,
+    ...pageContextFields,
     rehearsal_id: identifier,
     event_id: identifier,
+  })
+  .strict();
+
+export const AskFieldQuestionBodySchema = z
+  .object({
+    operation_id: operationId,
+    ...exactRevisionFields,
+    page_context: SitePageContextSchema,
+    question_kind: z.enum(["ground_condition", "gate_availability"]),
+    target_ref: z.enum(["current_selection", "selected_ground_region", "focused_conflict"]),
+    question: boundedText(240),
+  })
+  .strict()
+  .superRefine((input, context) => {
+    const anchorPresent =
+      (input.target_ref === "current_selection" && input.page_context.selection !== undefined) ||
+      (input.target_ref === "selected_ground_region" &&
+        input.page_context.selected_ground_region_id !== undefined) ||
+      (input.target_ref === "focused_conflict" &&
+        input.page_context.focused_conflict_id !== undefined);
+    if (!anchorPresent) {
+      context.addIssue({
+        code: "custom",
+        path: ["page_context", input.target_ref],
+        message: `The injected page context does not contain ${input.target_ref}.`,
+      });
+    }
+  });
+
+export const InspectMovementGraphQuerySchema = z
+  .object({
+    ...exactRevisionFields,
+    ...pageContextFields,
+    anchor: z.enum([
+      "entry_gates",
+      "service",
+      "current_selection",
+      "selected_ground_region",
+      "focused_conflict",
+    ]),
+    node_id: identifier.optional(),
+    max_hops: z.number().int().min(1).max(3).optional(),
   })
   .strict();
 
@@ -243,6 +339,7 @@ export const RequestPlanReviewBodySchema = z
 export const ReadShiftBriefingQuerySchema = z
   .object({
     ...exactRevisionFields,
+    ...pageContextFields,
     format: z.enum(["structured", "text"]).optional(),
   })
   .strict();
@@ -293,14 +390,48 @@ export const HumanWorldEditSchema = z.discriminatedUnion("kind", [
 
 export const HumanLockedWorldEventBodySchema = z
   .object({
-    ...mutationFields,
+    ...humanMutationFields,
     edit: HumanWorldEditSchema,
+  })
+  .strict();
+
+const HumanFieldQuestionAnswerSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("ground_condition"),
+      condition: z.enum([
+        "paved",
+        "compacted",
+        "firm",
+        "gravel",
+        "soft",
+        "waterlogged",
+        "unstable",
+      ]),
+      vehicle_access: z.enum(["open", "closed"]),
+      note: boundedText(500),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("gate_availability"),
+      state: z.enum(["open", "closed"]),
+      note: boundedText(500),
+    })
+    .strict(),
+]);
+
+export const HumanAnswerFieldQuestionBodySchema = z
+  .object({
+    ...humanMutationFields,
+    question_id: identifier,
+    answer: HumanFieldQuestionAnswerSchema,
   })
   .strict();
 
 export const HumanApprovePlanBodySchema = z
   .object({
-    ...mutationFields,
+    ...humanMutationFields,
     request_id: identifier,
     note: z.string().trim().min(1).max(300).optional(),
   })
@@ -308,13 +439,14 @@ export const HumanApprovePlanBodySchema = z
 
 export const HumanExactUndoBodySchema = z
   .object({
-    ...mutationFields,
+    ...humanMutationFields,
     target_activity_id: identifier,
     reason: boundedText(240),
   })
   .strict();
 
 export type SiteContextSection = z.infer<typeof SiteContextSectionSchema>;
+export type SitePageContext = z.infer<typeof SitePageContextSchema>;
 export type ReadSiteStateQuery = z.infer<typeof ReadSiteStateQuerySchema>;
 export type PourMovementInput = z.infer<typeof PourMovementInputSchema>;
 export type ProposalUncertaintyInput = z.infer<typeof ProposalUncertaintyInputSchema>;
@@ -322,11 +454,15 @@ export type CreatePourProposalBody = z.infer<typeof CreatePourProposalBodySchema
 export type PourPlanChangeInput = z.infer<typeof PourPlanChangeInputSchema>;
 export type RevisePourProposalBody = z.infer<typeof RevisePourProposalBodySchema>;
 export type RunPourRehearsalBody = z.infer<typeof RunPourRehearsalBodySchema>;
+export type RunRobustnessRehearsalBody = z.infer<typeof RunRobustnessRehearsalBodySchema>;
 export type FocusRehearsalEventQuery = z.infer<typeof FocusRehearsalEventQuerySchema>;
+export type AskFieldQuestionBody = z.infer<typeof AskFieldQuestionBodySchema>;
+export type InspectMovementGraphQuery = z.infer<typeof InspectMovementGraphQuerySchema>;
 export type RequestPlanReviewBody = z.infer<typeof RequestPlanReviewBodySchema>;
 export type ReadShiftBriefingQuery = z.infer<typeof ReadShiftBriefingQuerySchema>;
 export type UndoAgentChangeBody = z.infer<typeof UndoAgentChangeBodySchema>;
 export type HumanWorldEdit = z.infer<typeof HumanWorldEditSchema>;
 export type HumanLockedWorldEventBody = z.infer<typeof HumanLockedWorldEventBodySchema>;
+export type HumanAnswerFieldQuestionBody = z.infer<typeof HumanAnswerFieldQuestionBodySchema>;
 export type HumanApprovePlanBody = z.infer<typeof HumanApprovePlanBodySchema>;
 export type HumanExactUndoBody = z.infer<typeof HumanExactUndoBodySchema>;

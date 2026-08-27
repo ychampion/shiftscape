@@ -20,6 +20,7 @@ test-results/
 
 # Local tooling state
 .omx/
+.devpost-hackathon-state.json
 .private/
 
 # Editors and operating systems

@@ -14,8 +14,11 @@ The current design protects:
 
 - the exact physical world and locked field constraints;
 - the plan's source world and parent plan identity;
-- server-owned route geometry, pump rate, discharge capacity, and unload duration;
+- server-owned movement graph, compiled route geometry, pump rate, discharge capacity,
+  release control, and unload duration;
 - deterministic rehearsal artifacts and calculated metrics;
+- pending and answered field-question records;
+- fixed-profile robustness evidence;
 - the human review and approval fingerprint;
 - the approved shift briefing; and
 - append-only audit and compensation history.
@@ -27,13 +30,16 @@ sensitive or real operational information in the current release.
 
 ### Browser agent
 
-The eight WebMCP tools can read, draft, revise, rehearse, focus, request review, read an
-approved briefing, and compensate an eligible agent change. They cannot:
+The eleven WebMCP tools can read, inspect bounded movement-graph neighborhoods, draft and
+revise edge-composed plans, rehearse nominal and bounded operational variation, focus
+evidence, ask for field truth, request review, read an approved briefing, and compensate an
+eligible agent change. They cannot:
 
 - call a physical-world edit;
 - open or close a gate;
 - change sidewalk access;
 - move a barrier or create a no-truck area;
+- answer a field question or lock its answer into the site;
 - approve a plan;
 - erase or reset a room; or
 - dispatch or actuate anything.
@@ -51,6 +57,12 @@ The Durable Object stores only its SHA-256 digest. Full context and every human 
 require the capability header, while the registered WebMCP client never receives it. A room
 URL alone reaches only the bounded agent surface. This authenticates possession of a role
 secret, not a named person or account.
+
+“Open with agent” creates `/companion?room=<signed-handle>`. The companion runtime never reads
+the human local-storage key, creates `HumanSiteApiClient`, calls full-context or human routes,
+or renders site-reality and approval controls. The signed handle remains bearer authority for
+the bounded agent surface. Open it in a separate browser context for meaningful role
+separation; a compromised same-origin human page remains inside the same origin trust boundary.
 
 Starting fresh navigates to a new room and capability. There is no reset endpoint; the prior
 room and its audit history remain intact.
@@ -97,14 +109,18 @@ live room and create a new plan revision from W13.
 
 ## Spatial and scheduling integrity
 
-Agents choose only existing truck IDs, existing server-owned route IDs, and bounded arrival
-seconds. The room enforces:
+Agents choose only existing truck IDs, ordered server-returned movement-graph edge IDs, and
+bounded arrival seconds. The room compiles the route from the canonical graph and enforces:
 
 - every canonical truck appears exactly once;
-- no unknown truck or route identity;
+- no unknown truck or edge identity;
+- edge continuity, legal entry and service traversal, width, turn, ground, and locked-site
+  constraints;
 - arrivals remain inside the rehearsal horizon;
-- service distance is derived from the selected route and pour zone; and
-- unload duration is derived from truck capacity and the current pump rate.
+- service distance is derived from the compiled route and pour zone; and
+- unload duration is derived from truck capacity and the current pump rate; and
+- candidate release is pump-metered at the entry gate using live arrivals, closures, gate
+  headway, pump capacity, route travel, and complete admitted-truck trajectories.
 
 At 75 yd³/h, a 10 yd³ truck requires 480 seconds at the capacity-one discharge point. The
 engine rejects persisted dwell that does not match this server derivation.
@@ -112,7 +128,8 @@ engine rejects persisted dwell that does not match this server derivation.
 The review gate is calculated from the exact site and plan. It requires zero critical
 conflicts, protected-access blockage, physical vehicle overlaps, negative vehicle clearance,
 worker–vehicle proximity events, and crane violations, plus all eight loads and the complete
-80 yd³ volume.
+80 yd³ volume. It also requires a current `operational-v1` artifact whose nominal and every
+server-generated delay or closure condition pass.
 
 ## Human field events
 
@@ -122,6 +139,11 @@ Human edits are discriminated structured inputs rather than arbitrary world repl
 - `keep_sidewalk_open` locks an existing zone open and prohibits vehicles;
 - `move_barrier` targets a movable barrier with a bounded polyline; and
 - `add_no_truck_note` stores bounded text plus a bounded position and polygon.
+
+Field-question answers are a separate human-only boundary. A pending question targets one
+server-resolved gate or ground region and exposes only typed allowed answers. One answer
+creates exactly one locked gate-state or ground-condition/vehicle-access event and advances W
+once. Agents may ask but cannot answer, commit, or continue on the human's behalf.
 
 The server creates stable event, constraint, path, and note IDs from the operation digest.
 The spatial engine applies the event. Hydration later replays each event from its preceding
@@ -133,13 +155,16 @@ not from parsing its words.
 
 ## Review, approval, and briefing
 
-The agent can request review only for the exact current candidate rehearsal and only when the
-rehearsal passes the server gate. The request fingerprint binds:
+The agent can request review only for the exact current nominal and robustness evidence and
+only when both pass the server gate. The request fingerprint binds:
 
 - the server-owned site definition digest;
 - world revision and snapshot digest;
-- plan revision and snapshot digest; and
-- rehearsal artifact ID and result digest.
+- plan revision and snapshot digest;
+- complete proposal-record digest, including rationale, affected objects, uncertainties, and
+  restoration lineage;
+- nominal rehearsal artifact ID and result digest; and
+- robustness artifact ID and report digest.
 
 Only the human route can grant approval. It recomputes the fingerprint and passing gate, and
 rejects stale or altered requests. A briefing is available only for a current approval and
@@ -155,13 +180,15 @@ returns the stored status and body. Reusing an operation ID for different conten
 409 idempotency conflict.
 
 Schema-invalid requests are not stored. Exact duplicate rehearsals reuse their existing
-artifact. Each room caps audit structures and stored operations; agent routes are capped at
-384 operations so 128 of the 512 total operation slots remain available to human decisions.
-Separate agent ceilings also leave at least 128 activity slots, 64 plan revisions, and 32
-proposal revisions below the global room ceilings. Human mutations are checked against the
-global ceilings rather than an unrelated saturated agent-only history.
+artifact. Only committed state transitions consume lifetime operation capacity; failed calls
+and successful no-op reuses share a 128-entry idempotency replay window. Agent routes are
+capped at 384 committed operations so 128 of the 512 total slots remain available to human
+decisions. Separate agent ceilings also leave at least 128 activity slots, 64 plan revisions,
+and 32 proposal revisions below the global room ceilings. Human mutations are checked against
+the global ceilings rather than an unrelated saturated agent-only history. Robustness
+evidence is capped at 12 artifacts per room.
 
-Before persistence, the room hydrates the proposed state and verifies:
+Before persistence, the room validates the detached proposed state and verifies:
 
 - the static server authority policy;
 - contiguous world, plan, and activity history;
@@ -169,9 +196,19 @@ Before persistence, the room hydrates the proposed state and verifies:
 - proposal parent and world fingerprints;
 - replay of every world event;
 - exact compensation sources;
-- deterministic reproduction of every rehearsal;
-- review and approval fingerprints; and
-- briefing linkage to the current approval.
+- lineage and content digests for every rehearsal and robustness artifact;
+- field-question target, answer, and linked world-event digests;
+- exact plan/proposal/rehearsal/robustness lineage for every review and approval;
+- decision-activity digests binding review and approval notes, actors, and timestamps; and
+- deterministic briefing reconstruction plus exact approval, site, W/P, plan, evidence, and
+  generation-activity linkage.
+
+Nominal and robustness artifacts can only be created by the server-owned deterministic
+solvers. State and a separate trusted checkpoint digest commit atomically. On a cache miss,
+matching state bytes use the bounded checks above; any byte mismatch or absent checkpoint
+fails closed without advancing trust. Offline `SiteRoomEngine.hydrate()` still defaults to
+full deterministic replay for forensic verification, where it also enforces exact decision
+lineage and canonical briefing content.
 
 ## Undo boundary
 
@@ -192,6 +229,18 @@ After an atomic commit, the Durable Object broadcasts a small revision-head noti
 connected browsers. Clients reread authoritative context. The WebSocket accepts no client
 commands; any inbound message closes the connection.
 
+The Durable Object may reuse an in-memory engine only while the persisted `state_json` string
+is byte-identical to the last accepted state. A separately stored checkpoint binds committed
+bytes; a mismatch fails closed and cannot ratchet a rolled-back or altered row into trust.
+Successful mutations replace the cache only with a detached, separately validated canonical
+engine and atomically advance the checkpoint.
+
+There are eight realtime slots per room. Agent handles can occupy at most six, reserving two
+for superintendent browsers. The latter authenticate through a WebSocket subprotocol, so the
+human capability is sent in the handshake header and never placed in the room URL. The client
+keeps one generation-guarded socket and ignores stale close callbacks. Streams remain
+server-to-client only.
+
 ## Browser and response controls
 
 The Worker applies no-store and same-origin response controls, a `tools=(self)` permissions
@@ -204,7 +253,9 @@ sections and objects are reported explicitly so the caller can narrow the next r
 
 ## Known limitations
 
-- The room ID grants the bounded agent surface; it is not an authenticated account.
+- The signed room handle grants the bounded agent surface; it is not an authenticated account.
+- A copied companion handle grants the same bounded agent surface until the room is retired;
+  there is no handle revocation in the current release.
 - The superintendent capability grants a role, not verified identity.
 - There is no invitation, multi-device transfer, recovery, access revocation, or tenant
   administration.

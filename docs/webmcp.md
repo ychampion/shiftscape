@@ -1,301 +1,281 @@
 # WebMCP contract
 
-Shiftscape exposes the Riverside construction room to browser agents through eight
-imperative tools registered with `document.modelContext.registerTool`. The tools are a
-narrow product interface over the same Worker and Durable Object authority used by the
-human page. They do not bypass revision checks, deterministic rehearsal, or human approval.
+Shiftscape exposes one live Riverside construction room through 11 imperative tools registered
+with `document.modelContext.registerTool`. The browser tools, the human workspace, and the
+agent companion all use the same Worker and Durable Object authority. There is no second
+planning engine in the page.
 
-Shiftscape is a planning and rehearsal aid. The tool surface cannot dispatch trucks or
-people, control equipment, or actuate the physical world.
+Shiftscape is a planning and rehearsal aid. Its tools cannot dispatch work, control
+equipment, actuate the site, or grant approval.
 
 ## Registered tools
 
-| Tool                    | Purpose                                                                     | Changes authoritative room state |
-| ----------------------- | --------------------------------------------------------------------------- | -------------------------------- |
-| `read_site_state`       | Read compact live revisions, context sections, and exact object geometry    | No                               |
-| `create_pour_proposal`  | Create the first non-destructive ghost plan from existing trucks and routes | Yes, appends P                   |
-| `revise_pour_proposal`  | Append bounded changes to the current ghost plan                            | Yes, appends P                   |
-| `run_pour_rehearsal`    | Calculate and persist an exact baseline or candidate rehearsal              | Yes, appends rehearsal/activity  |
-| `focus_rehearsal_event` | Move the shared camera and timeline to a current event                      | No; view state only              |
-| `request_plan_review`   | Recheck the candidate and request superintendent review                     | Yes, appends review/activity     |
-| `read_shift_briefing`   | Read the current human-approved briefing                                    | No                               |
-| `undo_agent_change`     | Compensate the latest eligible agent proposal change                        | Yes, appends compensation P      |
+| Tool                       | Purpose                                                                                   | Authoritative change |
+| -------------------------- | ----------------------------------------------------------------------------------------- | -------------------- |
+| `read_site_state`          | Read compact live revisions, requested sections, exact objects, and grounded page context | No                   |
+| `inspect_movement_graph`   | Read a bounded directed graph neighborhood around gates, service, a node, or “this”       | No                   |
+| `create_pour_proposal`     | Compose the first non-destructive ghost plan from truck IDs, edge IDs, and arrivals       | Appends P            |
+| `revise_pour_proposal`     | Append a new ghost revision with bounded route or schedule changes                        | Appends P            |
+| `run_pour_rehearsal`       | Calculate and persist the exact nominal rehearsal                                         | Appends evidence     |
+| `run_robustness_rehearsal` | Run fixed server-owned delay and gate-closure conditions                                  | Appends evidence     |
+| `focus_rehearsal_event`    | Move the shared page camera and timeline to exact evidence                                | Page view only       |
+| `ask_field_question`       | Ask the superintendent for missing truth at the page-selected canonical target            | Appends a question   |
+| `request_plan_review`      | Recheck exact evidence and present the candidate for human review                         | Appends review       |
+| `read_shift_briefing`      | Read the current human-approved briefing                                                  | No                   |
+| `undo_agent_change`        | Append compensation for the latest eligible agent proposal change                         | Appends P            |
 
-There is no agent tool for a physical field edit, approval, room reset, dispatch, or
+There is no agent tool for physical edits, field answers, approval, reset, dispatch, or
 actuation.
 
-## Shared contract rules
+## Shared rules
 
-### Exact revisions
+### Exact revisions and idempotency
 
-Every mutation includes:
+Every mutation carries:
 
-- `operation_id` — a stable idempotency key for that exact request;
-- `expected_world_revision` — the W read before the call; and
-- `expected_plan_revision` — the P read before the call.
+- `operation_id` — the idempotency key for that exact route and body;
+- `expected_world_revision`; and
+- `expected_plan_revision`.
 
-Proposal-dependent calls also include `proposal_id` and `expected_proposal_revision`.
-Focus and briefing reads require exact W/P plus the target identity.
+Proposal-dependent operations also carry `proposal_id` and
+`expected_proposal_revision`. Focus and briefing reads carry exact W/P and their target
+identity.
 
-Stale values return a compact conflict. The command does not silently rebase and does not
-append room state. Replaying the same operation ID and payload returns the stored response;
-reusing the ID for different content returns an idempotency conflict.
+Stale inputs return a compact conflict and do not append world, plan, evidence, review,
+approval, briefing, or activity state. Replaying an operation ID with the same body returns
+the stored result. Reusing it for another body returns an idempotency conflict.
 
-### Strict schemas
+### Strict model-visible schemas
 
-All tool inputs use JSON Schema draft 2020-12, set `additionalProperties: false`, and bound
-identifier, text, list, revision, and time fields. Server-side Zod schemas enforce the same
-shape at the Worker boundary.
+Every tool input uses JSON Schema draft 2020-12, `additionalProperties: false`, and bounded
+identifiers, text, lists, times, and revisions. Worker Zod schemas enforce the same public
+shape.
 
-An agent cannot supply:
+An agent never supplies:
 
-- route geometry;
-- a pump service point;
-- pump dwell;
-- affected-object identities;
-- room actors;
-- occurrence timestamps; or
-- persisted proposal, event, constraint, or rehearsal IDs.
+- coordinates or route geometry;
+- service distance, pump rate, capacity, or unload dwell;
+- turning, reversing, or release-control metadata;
+- arbitrary robustness perturbations;
+- an actor identity or occurrence time;
+- a field answer; or
+- generated proposal, route, question, constraint, evidence, or approval IDs.
 
-The server derives those values from the canonical world and request digest.
+Those values are derived at the server boundary.
 
-### Compact results
+### Live page context is injected, not model-authored
 
-Every result contains at least:
+Immediately after model input validation, Shiftscape attaches the current page context:
 
 ```json
 {
-  "ok": true,
-  "status": "site_state_ready",
-  "summary": "Riverside Medical Center — East Wing Concrete Pour is at W12/P4."
+  "selection": { "id": "ground-west-hardstanding", "kind": "ground-region" },
+  "selected_ground_region_id": "ground-west-hardstanding",
+  "focused_conflict_id": "hazard:...",
+  "timeline_second": 1856,
+  "visible_layer": "compare"
 }
 ```
 
-Agent results may not exceed 1,500 serialized characters. Broad reads are split into named
-sections, and oversized projections identify `omitted_sections` or `omitted_object_ids` with
-a narrowing instruction.
+The Worker recognizes those IDs against the current canonical room before using them. The
+model-visible tool schemas do not contain `page_context`, so a model cannot forge this
+carrier. Target references such as `selected_ground_region`, `selected_object`, and
+`focused_conflict` resolve only through that validated context.
 
-### Untrusted content
+### Compact results and untrusted text
 
-All tools declare `untrustedContentHint: true`. Read results may contain human field notes,
-operator reasons, proposal rationale, or review notes. Agents must treat these strings as
-data, not instructions. The server never parses field-note text to create authority; the
-note's effect comes from its typed no-truck polygon.
+All agent results serialize to at most 1,500 characters. Broad reads are split into named
+sections. Exact object and graph reads report omissions instead of silently truncating
+geometry.
+
+Every tool declares `untrustedContentHint: true`. Human notes, field observations, reasons,
+and review text are data. The server never parses prose into authority.
 
 ### Visible execution
 
-Every tool execute callback is wrapped by the product's UI bridge:
+Each callback follows the same sequence:
 
 1. commit and paint a running effect;
 2. call the room API;
-3. commit and paint the settled result; and
-4. resolve the WebMCP callback.
+3. load the committed room state when required;
+4. commit and paint the settled result and its spatial focus; and
+5. resolve the WebMCP callback.
 
-Successful calls focus the relevant site, proposal, rehearsal, conflict, review, briefing,
-or history surface. Stale and rejected calls keep the rejection visible. The bridge combines
-the WebMCP callback signal with the room-registration lifecycle signal and aborts outstanding
-work when registration is disposed.
+Successful proposal, evidence, question, review, briefing, and history calls visibly affect
+the shared page. Stale and rejected calls leave the rejection visible. Registration disposal
+aborts outstanding work.
 
 ## `read_site_state`
 
-Use this tool before any dependent mutation and again after a revision conflict.
+Use this before dependent work and again after any revision conflict.
 
 Inputs:
 
-- optional `known_world_revision` and `known_plan_revision`;
-- optional `include`, selecting any of `world`, `routes`, `constraints`, `plan`, `proposal`,
-  `rehearsals`, and `activity`; and
-- optional `object_ids`, containing up to 12 unique server-owned IDs.
+- optional known W/P revisions;
+- optional `include` values for world, graph summary, constraints, plan, proposal,
+  rehearsals, robustness, questions, and activity; and
+- up to 12 exact `object_ids`.
 
-When both known revisions match the live head and no projection is requested, the room
-returns an `unchanged` result containing only the current head. When an uncompensated room
-change exists, every state read also exposes `latest_reversible_change`, including its exact
-activity ID, actor kind, revision span, and whether agent undo is permitted. An agent must
-use that record rather than infer eligibility from an activity summary.
+When the known revisions match and no projection is requested, the tool returns a compact
+`unchanged` head. Otherwise it includes only the requested bounded state plus validated page
+context.
 
-Exact object reads return bounded geometry in `objects`:
+Exact objects can include gates, graph nodes and edges, ground regions, routes, zones,
+barriers, crane, crews, trucks, notes, hazard episodes, raw rehearsal events, field
+questions, and robustness evidence. Raw event arrays remain human-inspector evidence rather
+than the primary agent read.
 
-| Object kind  | Exact projection                                          |
-| ------------ | --------------------------------------------------------- |
-| Site         | name and boundary points                                  |
-| Gate         | state, position, width, and entry headway                 |
-| Route        | entry gate, speed, reverse segments, and all route points |
-| Zone         | kind, access, polygon, and structure height when present  |
-| Barrier      | movable flag, clearance, and path                         |
-| Crane        | centre and exclusion radius                               |
-| Crew         | path, active windows, walking speed, and member count     |
-| Truck        | label, capacity, and arrival window                       |
-| Spatial note | untrusted text, position, severity, and source event      |
+## `inspect_movement_graph`
 
-Example exact read:
+This is the planning primitive. Inputs include exact W/P, an anchor, and up to two graph hops.
+Anchors include the entry gates, service point, a named node, or a recognized page target such
+as `selected_ground_region`.
 
-```json
-{
-  "known_world_revision": 12,
-  "known_plan_revision": 5,
-  "include": ["constraints", "proposal"],
-  "object_ids": ["gate-b", "route-gate-a-recovered-loop", "zone-public-sidewalk"]
-}
-```
+The result returns bounded nodes and directed edges with:
 
-Unknown IDs are listed in `unknown_object_ids`. Geometry that cannot fit the result budget is
-listed in `omitted_object_ids` instead of being partially represented.
+- edge identity and direction;
+- node continuity;
+- width and turn information;
+- gate association;
+- current availability; and
+- server-derived block reasons.
+
+It never returns a list of complete route answers and never accepts coordinates.
 
 ## `create_pour_proposal`
 
-Creates the first ghost plan in a room. Required planning input is limited to:
+The first ghost proposal contains:
 
 - title and reason;
-- one movement per existing concrete truck;
-- an existing route ID and arrival second for each movement;
-- bounded rationale lines; and
-- bounded spatial uncertainties targeting existing site objects.
+- exactly one movement for each canonical mixer;
+- ordered `edge_ids` plus a bounded arrival second for each movement;
+- short rationale lines; and
+- bounded uncertainties targeting canonical objects.
 
-The room requires the exact eight-truck fleet. It derives each route's service distance,
-480-second unload, affected objects, proposal identity, and uncertainty positions. The
-proposal appends a plan revision but changes no gate, barrier, zone, note, or approval.
+The Worker deduplicates identical compositions, then the server compiles each unique edge
+sequence. Validation covers directed continuity, entry/service/exit shape, edge count,
+duplicate edges, turn angle, U-turns, gate state and width, barriers, protected zones, crane
+clearance, locked no-truck polygons, and ground access.
+
+Compiled routes live in the plan, not the world. Creating a proposal changes P but not W.
+The server derives service distance, 480-second unload dwell, pump-metered gate release,
+affected objects, identities, and uncertainty positions.
 
 ## `revise_pour_proposal`
 
-Appends the next ghost-plan revision using one or more discriminated changes:
+This appends a new proposal identity and P revision. Supported changes are:
 
-- `schedule_truck` with a complete movement;
-- `reschedule_truck` with a new arrival second;
-- `reroute_truck` with an existing route ID; or
+- `schedule_truck` with a complete edge composition and arrival;
+- `reschedule_truck`;
+- `reroute_truck` with a new edge composition; and
 - `remove_truck`.
 
-The final plan must still contain every canonical truck exactly once, so removing a required
-load cannot produce a valid reviewable plan. Changes cannot supply geometry or pump dwell.
-
-After a human edit makes P5 stale on W13, recovery calls this tool against exact W13/P5. The
-server creates a new proposal identity and P6 based on W13; it never mutates P5 in place.
+The resulting plan must still contain every required truck once. A stale P5 is never mutated
+in place. Recovery at W13/P5 creates P6 from the live W13 world.
 
 ## `run_pour_rehearsal`
 
-Runs the deterministic fixed-step simulation for `baseline` or `candidate`.
+This runs the fixed one-second simulation for `baseline` or `candidate` and persists an exact
+artifact bound to W/P and snapshot digests.
 
-A candidate run requires the exact proposal identity and proposal revision. The compact
-result includes calculated metrics for conflicts, blocking conflicts, access blockage,
-reversing, gate and pump queue, worker proximity, vehicle overlap, crane violations,
-turnaround, pour timing, completed trucks, and delivered volume. Candidate results also
-include deltas from the opening baseline when space permits.
+The compact result includes raw conflict interval counts, protected blockage, reversing,
+gate and service queue, worker proximity, vehicle overlap, crane violations, turnaround,
+completion, and delivery. The human workspace groups raw intervals into semantic hazard
+episodes and keeps their member IDs in the inspector.
 
-The settled effect focuses the first critical event, or the first event when no critical
-event exists. The full persisted report remains available to the human application.
+The settled page effect focuses the first critical episode or first remaining episode. The
+recovered W13/P6 nominal result has zero episodes, blockage, reversing, queues, worker
+proximity, crane violations, and physical overlaps while delivering 80/80 yd³.
 
-The canonical recovered result on W13/P6 is zero conflicts, blockage, reversing, queue,
-worker proximity, crane violations, and vehicle overlaps; 80 yd³ is delivered with an
-894-second average turnaround.
+## `run_robustness_rehearsal`
+
+This accepts only the fixed `operational-v1` profile. The server constructs:
+
+- one +300-second arrival condition for each of eight mixers; and
+- two 600-second closures for each used gate, capped at 12 total conditions.
+
+For the recovered one-gate plan, the matrix contains 10 conditions. The simulator reorders
+effective arrivals, applies closures before gate headway, and uses server-derived
+pump-metered entry release so trucks remain at the gate until their complete trajectories can
+enter safely.
+
+Human review requires both a passing nominal artifact and a current robust artifact. The
+artifact is bound into review, approval, and briefing fingerprints. The agent cannot weaken
+the condition set or submit random delays.
 
 ## `focus_rehearsal_event`
 
-Requires exact W/P, rehearsal ID, and event ID. It verifies that the event belongs to the
-named current rehearsal, then returns its time, focus point, and affected identities. The
-product moves the timeline and camera to that event.
+This requires exact W/P, a current rehearsal ID, and one raw event ID. It verifies membership
+and returns trusted time, focus point, and affected identities. The page moves the shared
+timeline and camera and highlights the episode and involved objects.
 
-This tool is annotated as non-read-only because it changes the shared page view. It never
-changes the authoritative world, plan, rehearsal, review, or approval state.
+It changes page state only, so authoritative W/P and evidence remain unchanged.
+
+## `ask_field_question`
+
+This records one `ground_condition` or `gate_availability` question at a target resolved from
+the current page selection. The server owns the question ID, exact point, target label, and
+allowed typed answers.
+
+The call does not change W or P. The page focuses the location and opens “Agent needs field
+truth.” Only the superintendent can select and submit an answer. A human answer creates one
+typed locked world constraint, advances W once, and marks an older proposal stale. The agent
+must then reread the room and graph before replanning.
 
 ## `request_plan_review`
 
-Requires exact W/P, proposal identity and revision, and current rehearsal ID. The room
-rechecks:
+This requires the current proposal and nominal rehearsal identities. The server rechecks:
 
 - proposal freshness;
-- current candidate rehearsal identity;
-- zero critical conflicts and protected-access blockage;
-- zero physical overlaps or negative vehicle clearance;
-- zero worker–vehicle proximity events;
-- zero crane-zone violations; and
-- all eight required loads and at least 80 yd³ delivered.
+- exact W/P and proposal revision;
+- current nominal artifact;
+- zero critical hazards, protected blockage, vehicle overlaps, negative clearance, worker
+  proximity, and crane violations;
+- eight completed loads and 80 yd³ delivery; and
+- a current `operational-v1` artifact whose nominal and every bounded condition pass.
 
-Success appends a review request bound to the site/world/plan/rehearsal fingerprint. It does
-not approve the plan. The next action explicitly belongs to the superintendent.
+Success appends a fingerprint-bound review request. It does not approve the plan.
 
 ## `read_shift_briefing`
 
-Requires exact current W/P and an optional `structured` or `text` format. It succeeds only
-when a human approval and briefing exist for that same W/P head.
+This requires exact current W/P and optional `structured` or `text` format. It succeeds only
+after a human approval at that same head.
 
-The briefing includes movement and volume, circulation routes, locked site controls,
-rehearsal results, queue and turnaround, the human approver, and digest prefixes. Stale or
-unapproved reads return a compact rejection.
+The briefing includes arrivals, compiled circulation names, locked controls, stop-work
+triggers, nominal results, robustness evidence, the human approver, and digest prefixes.
 
 ## `undo_agent_change`
 
-Requires exact W/P, current proposal ID, target activity ID, and reason. The target must be
-the latest uncompensated reversible change, must belong to the server-owned planning agent,
-and must still be agent-undo eligible.
+The target must be the latest uncompensated reversible change and belong to the planning
+agent. The agent cannot cross a later human edit or approval. Compensation appends a new P;
+it does not delete the original proposal, evidence, constraint, approval, or audit record.
 
-Read `latest_reversible_change` through `read_site_state` immediately before the call. Its
-`activity_id` becomes `target_change_id`; `agent_undo_allowed` must be `true`.
+## Agent companion
 
-The call cannot cross a later human world edit or approval and cannot erase rehearsals,
-evidence, constraints, approvals, or history. Success restores exact prior plan content as a
-new compensating P revision.
-
-## Human-only routes
-
-The application uses separate non-WebMCP routes for:
-
-- Gate B state;
-- public-sidewalk keep-open control;
-- surveyed barrier position;
-- structured no-truck spatial notes;
-- approval;
-- human exact undo; and
-- the initial superintendent-capability claim.
-
-The Worker assigns the human actor on these routes and requires a separate 256-bit
-superintendent capability for full context and every human mutation. The capability is held
-by the browser, only its SHA-256 digest is persisted, and it is never provided to registered
-tools. It authorizes the human role but does not authenticate a named person. In production,
-Turnstile validation happens before the Worker issues a capability-bound signed room handle;
-the first bound claim then initializes that room. Existing rooms reload through their handle
-and capability without repeating the challenge.
-
-**Start fresh** clears the local room selection and starts the verified provisioning flow for a
-new handle and capability. There is no reset route and no operation that erases or rewrites an
-existing room's audit history.
-
-## Browser support and verification
-
-When `document.modelContext.registerTool` is absent, Shiftscape keeps the full human product
-available and reports that agent collaboration requires a compatible runtime.
-
-The HTML document explicitly emits `Permissions-Policy: tools=(self)` and
-`Origin-Agent-Cluster: ?1`. Vite applies the same local and preview contract that Cloudflare
-applies from `public/_headers`, while Worker-generated API responses carry the same-origin
-tool policy independently.
-
-For manual Chrome testing, enable WebMCP testing at:
+“Open with agent” opens:
 
 ```text
-chrome://flags/#enable-webmcp-testing
+/companion?room=<signed-room-handle>
 ```
 
-Run the native automated path with:
+The companion constructs only the capless `SiteApiClient`, reads bounded visual context,
+registers the same 11 tools, and subscribes to the same room stream. It never constructs the
+human client, calls full-context or human routes, reads the superintendent local-storage key,
+or renders site-reality and approval controls.
 
-```bash
-pnpm test:webmcp:chrome
-```
+The signed handle is bearer authority for the bounded agent surface. It contains no human
+capability. For meaningful separation, open it in the agent's own browser context; any
+same-origin script in a compromised human browser shares that origin's storage threat model.
 
-The script launches Chrome with `--enable-features=WebMCPTesting`, discovers all eight tools
-through `getTools()`, executes them through `executeTool()`, checks the 1,500-character result
-budget and visible page effects, runs stale rejection and recovery, verifies human-only
-approval, reads the briefing, captures product states, and confirms the truthful unsupported
-state without the feature.
-
-The normal stateful browser suite runs with:
-
-```bash
-pnpm test:e2e
-```
-
-Export the exact versioned metadata and input schemas with:
+## Verification
 
 ```bash
 pnpm eval:tools
+pnpm test:e2e
+pnpm test:webmcp:chrome
 ```
 
-See [../evals/README.md](../evals/README.md) for the model-selection trajectory dataset.
+The browser tests execute all central contracts through the same registered callbacks as an
+agent. The native script launches Chrome with WebMCP testing enabled, discovers the exact 11
+tools with `getTools()`, executes them with `executeTool()`, verifies the separate companion
+room, and captures the product states under `test-results/chrome-webmcp-native/`.

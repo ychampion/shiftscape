@@ -1,11 +1,15 @@
 import type {
+  AskFieldQuestionInput,
   CreatePourProposalInput,
   FocusRehearsalEventInput,
+  InspectMovementGraphInput,
   ReadShiftBriefingInput,
   ReadSiteStateInput,
   RequestPlanReviewInput,
   RevisePourProposalInput,
   RunPourRehearsalInput,
+  RunRobustnessRehearsalInput,
+  SitePageContext,
   SiteToolApi,
   SiteToolRequestOptions,
   SiteToolResult,
@@ -14,6 +18,7 @@ import type {
 import { SITE_TOOL_OUTPUT_BUDGET_CHARS } from "../webmcp/site-contracts.js";
 import {
   type ApplyHumanWorldEventInput,
+  type HumanAnswerFieldQuestionInput,
   type HumanApprovePlanInput,
   type HumanExactUndoInput,
   type SiteApiClientOptions,
@@ -22,6 +27,7 @@ import {
   type SiteRoomChangedMessage,
   type SiteStreamOptions,
   HUMAN_SITE_CAPABILITY_HEADER,
+  HUMAN_SITE_STREAM_PROTOCOL_PREFIX,
   isSiteApiFailure,
   isSiteApiSuccess,
   isSiteFullContextResponse,
@@ -62,6 +68,22 @@ function appendExactRevisions(
   query.set("expected_plan_revision", String(input.expected_plan_revision));
 }
 
+function appendPageContext(query: URLSearchParams, context: SitePageContext | undefined): void {
+  if (context === undefined) return;
+  query.set("page_timeline_second", String(context.timeline_second));
+  query.set("page_visible_layer", context.visible_layer);
+  if (context.selection !== undefined) {
+    query.set("page_selection_id", context.selection.id);
+    query.set("page_selection_kind", context.selection.kind);
+  }
+  if (context.selected_ground_region_id !== undefined) {
+    query.set("page_ground_region_id", context.selected_ground_region_id);
+  }
+  if (context.focused_conflict_id !== undefined) {
+    query.set("page_conflict_id", context.focused_conflict_id);
+  }
+}
+
 export class SiteApiClient implements SiteToolApi {
   readonly #roomPath: string;
   readonly #fetch: NonNullable<SiteApiClientOptions["fetch"]>;
@@ -72,7 +94,12 @@ export class SiteApiClient implements SiteToolApi {
     const basePath = trimTrailingSlash(options.basePath ?? "/api/site-rooms");
     this.#roomPath = `${basePath}/${encodeURIComponent(options.roomId)}`;
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
-    this.#webSocket = options.webSocket ?? ((url) => new WebSocket(url));
+    this.#webSocket =
+      options.webSocket ??
+      ((url, protocols) =>
+        protocols === undefined
+          ? new WebSocket(url)
+          : new WebSocket(url, typeof protocols === "string" ? protocols : [...protocols]));
     this.#humanCapability = options.humanCapability;
   }
 
@@ -89,7 +116,20 @@ export class SiteApiClient implements SiteToolApi {
     }
     for (const section of input.include ?? []) query.append("include", section);
     for (const objectId of input.object_ids ?? []) query.append("object_id", objectId);
+    appendPageContext(query, input.page_context);
     return this.requestCompact(this.#withQuery("/context", query), options);
+  }
+
+  inspectMovementGraph(
+    input: InspectMovementGraphInput,
+    options: SiteToolRequestOptions,
+  ): Promise<SiteToolResult> {
+    const query = new URLSearchParams({ anchor: input.anchor });
+    appendExactRevisions(query, input);
+    if (input.node_id !== undefined) query.set("node_id", input.node_id);
+    if (input.max_hops !== undefined) query.set("max_hops", String(input.max_hops));
+    appendPageContext(query, input.page_context);
+    return this.requestCompact(this.#withQuery("/movement-graph", query), options);
   }
 
   createPourProposal(
@@ -113,6 +153,20 @@ export class SiteApiClient implements SiteToolApi {
     return this.requestCompact("/rehearsals/run", options, input);
   }
 
+  runRobustnessRehearsal(
+    input: RunRobustnessRehearsalInput,
+    options: SiteToolRequestOptions,
+  ): Promise<SiteToolResult> {
+    return this.requestCompact("/rehearsals/robustness", options, input);
+  }
+
+  askFieldQuestion(
+    input: AskFieldQuestionInput,
+    options: SiteToolRequestOptions,
+  ): Promise<SiteToolResult> {
+    return this.requestCompact("/field-questions", options, input);
+  }
+
   focusRehearsalEvent(
     input: FocusRehearsalEventInput,
     options: SiteToolRequestOptions,
@@ -122,6 +176,7 @@ export class SiteApiClient implements SiteToolApi {
       event_id: input.event_id,
     });
     appendExactRevisions(query, input);
+    appendPageContext(query, input.page_context);
     return this.requestCompact(this.#withQuery("/rehearsals/events/focus", query), options);
   }
 
@@ -138,6 +193,7 @@ export class SiteApiClient implements SiteToolApi {
   ): Promise<SiteToolResult> {
     const query = new URLSearchParams();
     appendExactRevisions(query, input);
+    appendPageContext(query, input.page_context);
     if (input.format !== undefined) query.set("format", input.format);
     return this.requestCompact(this.#withQuery("/briefing", query), options);
   }
@@ -165,6 +221,20 @@ export class SiteApiClient implements SiteToolApi {
     return this.#requestFull(this.#withQuery("/context/full", query), options);
   }
 
+  readVisualContext(
+    input: ReadSiteStateInput,
+    options: SiteToolRequestOptions,
+  ): Promise<SiteFullContextResponse> {
+    const query = new URLSearchParams();
+    if (input.known_world_revision !== undefined) {
+      query.set("known_world_revision", String(input.known_world_revision));
+    }
+    if (input.known_plan_revision !== undefined) {
+      query.set("known_plan_revision", String(input.known_plan_revision));
+    }
+    return this.#requestFull(this.#withQuery("/context/visual", query), options);
+  }
+
   streamUrl(): string {
     const fallbackBase = "http://localhost/";
     const base =
@@ -181,7 +251,11 @@ export class SiteApiClient implements SiteToolApi {
     if (options.signal.aborted) {
       throw options.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
     }
-    const socket = this.#webSocket(this.streamUrl());
+    const protocols =
+      this.#humanCapability === undefined
+        ? undefined
+        : [`${HUMAN_SITE_STREAM_PROTOCOL_PREFIX}${this.#humanCapability}`];
+    const socket = this.#webSocket(this.streamUrl(), protocols);
     const abort = () => socket.close(1000, "Site room subscription cancelled.");
     options.signal.addEventListener("abort", abort, { once: true });
     socket.addEventListener("close", () => options.signal.removeEventListener("abort", abort), {
@@ -347,11 +421,25 @@ export class HumanSiteApiClient {
     return this.#client.readFullContext(input, options);
   }
 
+  connect(
+    onMessage: (message: SiteRoomChangedMessage) => void,
+    options: SiteStreamOptions,
+  ): WebSocket {
+    return this.#client.connect(onMessage, options);
+  }
+
   applyLockedWorldEvent(
     input: ApplyHumanWorldEventInput,
     options: SiteToolRequestOptions,
   ): Promise<SiteToolResult> {
     return this.#request("/human/world-events", input, options);
+  }
+
+  answerFieldQuestion(
+    input: HumanAnswerFieldQuestionInput,
+    options: SiteToolRequestOptions,
+  ): Promise<SiteToolResult> {
+    return this.#request("/human/field-questions/answer", input, options);
   }
 
   approvePlan(

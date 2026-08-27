@@ -2,6 +2,7 @@ import type {
   AppliedWorldEvent,
   BarrierPositionConstraint,
   GateStateConstraint,
+  GroundConditionConstraint,
   LockedConstraint,
   NoTruckAreaConstraint,
   SiteWorld,
@@ -63,6 +64,24 @@ function assertChangeReferences(world: SiteWorld, change: WorldChange): void {
       assertPointMm(change.position, `${change.noteId}.position`);
       assertPolygon(change.area);
       break;
+    case "set_ground_condition":
+      if (
+        !world.movementGraph.groundRegions.some((region) => region.id === change.groundRegionId)
+      ) {
+        throw new Error(`Unknown ground region ${change.groundRegionId}.`);
+      }
+      if (
+        world.lockedConstraints.some(
+          (constraint) =>
+            constraint.kind === "ground_condition" &&
+            constraint.groundRegionId === change.groundRegionId,
+        )
+      ) {
+        throw new Error(
+          `Ground region ${change.groundRegionId} already has an active locked constraint.`,
+        );
+      }
+      break;
   }
 }
 
@@ -76,6 +95,8 @@ function lockedTargetKey(change: WorldChange): string | undefined {
       return `barrier:${change.barrierId}`;
     case "add_no_truck_note":
       return undefined;
+    case "set_ground_condition":
+      return `ground:${change.groundRegionId}`;
   }
 }
 
@@ -126,6 +147,18 @@ function constraintForChange(eventId: string, change: WorldChange): LockedConstr
       };
       return constraint;
     }
+    case "set_ground_condition": {
+      const constraint: GroundConditionConstraint = {
+        id: change.constraintId,
+        kind: "ground_condition",
+        sourceEventId: eventId,
+        groundRegionId: change.groundRegionId,
+        requiredCondition: change.condition,
+        requiredVehicleAccess: change.vehicleAccess,
+        locked: true,
+      };
+      return constraint;
+    }
   }
 }
 
@@ -155,6 +188,7 @@ export function applyWorldEvent(
   let zones = world.zones;
   let barriers = world.barriers;
   let notes = world.notes;
+  let movementGraph = world.movementGraph;
   const constraints = [...world.lockedConstraints];
 
   for (const change of event.changes) {
@@ -186,6 +220,20 @@ export function applyWorldEvent(
         notes = [...notes, note];
         break;
       }
+      case "set_ground_condition":
+        movementGraph = {
+          ...movementGraph,
+          groundRegions: movementGraph.groundRegions.map((region) =>
+            region.id === change.groundRegionId
+              ? {
+                  ...region,
+                  condition: change.condition,
+                  vehicleAccess: change.vehicleAccess,
+                }
+              : region,
+          ),
+        };
+        break;
     }
   }
 
@@ -195,6 +243,7 @@ export function applyWorldEvent(
     gates,
     zones,
     barriers,
+    movementGraph,
     lockedConstraints: constraints,
     notes,
   };

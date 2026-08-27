@@ -7,25 +7,34 @@ import type {
   RoomContext,
   RoomFailure,
   RoomResult,
-  SiteRoomState,
   SiteRoomStateStamp,
 } from "../src/room/contracts.js";
 import { SiteRoomEngine } from "../src/room/engine.js";
 import { sha256Hex } from "../src/room/immutability.js";
 import { createRiversideWorld, riversideBaselinePlan } from "../src/site/index.js";
 import {
+  compileRoute,
   deriveServiceDwellSeconds,
   distanceMm,
+  groupHazardEpisodes,
   polygonCentroid,
+  type CompiledSiteRoute,
   type PointMm,
   type ProposalUncertainty,
+  type RouteCompositionInput,
   type SiteRoute,
   type SiteWorld,
   type TruckMovementPlan,
 } from "../src/spatial/index.js";
 import type { SiteJsonValue, SiteToolResult } from "../src/webmcp/site-contracts.js";
-import type { SiteRoomInvocation } from "./site-contracts.js";
 import {
+  SITE_STREAM_ROLE_HEADER,
+  type SiteRoomInvocation,
+  type SiteStreamRole,
+} from "./site-contracts.js";
+import {
+  mapAnswerFieldQuestion,
+  mapAskFieldQuestion,
   mapCreateProposal,
   mapGrantApproval,
   mapHumanUndo,
@@ -33,31 +42,37 @@ import {
   mapReadBriefing,
   mapReviseProposal,
   mapRunRehearsal,
+  mapRunRobustness,
   mapRequestReview,
   mapUndoAgentChange,
   projectCompactMutation,
+  projectCompactRobustnessEvidence,
   projectCompactSiteState,
   projectFocusRehearsalEvent,
   projectFullSiteContext,
+  projectMovementGraph,
   projectSiteContextHead,
   toSiteWireValue,
   type CreateProposalCommand,
-  type PourMovementDecision,
   type ProposalChangeDecision,
   type ReviseProposalCommand,
 } from "./site-domain-adapter.js";
 import {
+  AskFieldQuestionBodySchema,
   CreatePourProposalBodySchema,
   FocusRehearsalEventQuerySchema,
   HumanClaimBodySchema,
   HumanApprovePlanBodySchema,
+  HumanAnswerFieldQuestionBodySchema,
   HumanExactUndoBodySchema,
   HumanLockedWorldEventBodySchema,
+  InspectMovementGraphQuerySchema,
   ReadShiftBriefingQuerySchema,
   ReadSiteStateQuerySchema,
   RequestPlanReviewBodySchema,
   RevisePourProposalBodySchema,
   RunPourRehearsalBodySchema,
+  RunRobustnessRehearsalBodySchema,
   SiteOperationIdSchema,
   SiteHumanCapabilitySchema,
   SiteRoomIdSchema,
@@ -73,6 +88,39 @@ const SYSTEM_ACTOR_ID = "room-system";
 export const MAX_SITE_ROOM_OPERATIONS = 512;
 export const MAX_AGENT_SITE_ROOM_OPERATIONS = 384;
 export const MAX_HUMAN_SITE_ROOM_OPERATIONS = 128;
+export const MAX_TRANSIENT_SITE_ROOM_OPERATIONS = 128;
+export const MAX_REJECTED_SITE_ROOM_OPERATIONS = MAX_TRANSIENT_SITE_ROOM_OPERATIONS;
+export const MAX_SITE_ROOM_STREAMS = 8;
+export const MAX_AGENT_SITE_ROOM_STREAMS = 6;
+
+export function siteRoomStreamCapacityReached(
+  activeStreams: number,
+  requestedRole: SiteStreamRole = "agent",
+  activeAgentStreams = activeStreams,
+): boolean {
+  return (
+    activeStreams >= MAX_SITE_ROOM_STREAMS ||
+    (requestedRole === "agent" && activeAgentStreams >= MAX_AGENT_SITE_ROOM_STREAMS)
+  );
+}
+
+interface SiteRoomStreamAttachment {
+  readonly roomId: string;
+  readonly role: SiteStreamRole;
+}
+
+function siteRoomStreamRole(webSocket: WebSocket): SiteStreamRole {
+  try {
+    const attachment = webSocket.deserializeAttachment() as unknown;
+    return attachment !== null &&
+      typeof attachment === "object" &&
+      Reflect.get(attachment, "role") === "human"
+      ? "human"
+      : "agent";
+  } catch {
+    return "agent";
+  }
+}
 const MAX_SITE_ROOM_ACTIVITY = 512;
 const MAX_SITE_ROOM_WORLD_REVISIONS = 96;
 const MAX_SITE_ROOM_PLAN_REVISIONS = 192;
@@ -82,6 +130,10 @@ const MAX_SITE_ROOM_DECISIONS = 96;
 const MAX_AGENT_SITE_ROOM_ACTIVITY = 384;
 const MAX_AGENT_SITE_ROOM_PLAN_REVISIONS = 128;
 export const MAX_AGENT_SITE_ROOM_PROPOSALS = 96;
+export const MAX_SITE_ROOM_ROBUSTNESS_ARTIFACTS = 12;
+export const MAX_AGENT_SITE_ROOM_ROBUSTNESS_ARTIFACTS = 12;
+export const MAX_SITE_ROOM_FIELD_QUESTIONS = 128;
+export const MAX_AGENT_SITE_ROOM_FIELD_QUESTIONS = 96;
 const MAX_AGENT_SITE_ROOM_REHEARSALS = 96;
 const MAX_AGENT_SITE_ROOM_REVIEW_REQUESTS = 64;
 
@@ -92,6 +144,8 @@ export function siteRoomStateExceedsCapacity(stamp: SiteRoomStateStamp): boolean
     stamp.planHistoryLength > MAX_SITE_ROOM_PLAN_REVISIONS ||
     stamp.proposalCount > MAX_SITE_ROOM_PROPOSALS ||
     stamp.rehearsalCount > MAX_SITE_ROOM_REHEARSALS ||
+    stamp.robustnessCount > MAX_SITE_ROOM_ROBUSTNESS_ARTIFACTS ||
+    stamp.fieldQuestionCount > MAX_SITE_ROOM_FIELD_QUESTIONS ||
     stamp.reviewRequestCount > MAX_SITE_ROOM_DECISIONS ||
     stamp.approvalCount > MAX_SITE_ROOM_DECISIONS ||
     stamp.briefingCount > MAX_SITE_ROOM_DECISIONS
@@ -109,6 +163,8 @@ export function siteRoomStateExceedsMutationCapacity(
     stamp.planHistoryLength > MAX_AGENT_SITE_ROOM_PLAN_REVISIONS ||
     stamp.proposalCount > MAX_AGENT_SITE_ROOM_PROPOSALS ||
     stamp.rehearsalCount > MAX_AGENT_SITE_ROOM_REHEARSALS ||
+    stamp.robustnessCount > MAX_AGENT_SITE_ROOM_ROBUSTNESS_ARTIFACTS ||
+    stamp.fieldQuestionCount > MAX_AGENT_SITE_ROOM_FIELD_QUESTIONS ||
     stamp.reviewRequestCount > MAX_AGENT_SITE_ROOM_REVIEW_REQUESTS
   );
 }
@@ -150,6 +206,7 @@ interface StoredRoomRow {
   readonly [key: string]: SqlStorageValue;
   readonly room_id: string;
   readonly human_capability_hash: string | null;
+  readonly validated_state_digest?: string | null;
 }
 
 interface MutationMetadata {
@@ -157,12 +214,15 @@ interface MutationMetadata {
   readonly payloadHash: string;
 }
 
+class SiteRoomIntegrityError extends Error {}
+
 interface MutationProjection {
   readonly status: string;
   readonly summary: string;
   readonly proposalId?: string;
   readonly proposalRevision?: number;
   readonly rehearsalId?: string;
+  readonly robustnessId?: string;
   readonly reviewRequestId?: string;
   readonly approvalId?: string;
   readonly briefingId?: string;
@@ -227,6 +287,8 @@ function statusForFailure(error: RoomFailure): number {
     case "rehearsal_required":
     case "approval_required":
       return 428;
+    case "robustness_required":
+      return error.reason === "stale" ? 409 : 428;
     case "invalid_operation":
       return 422;
     case "revision_conflict":
@@ -263,6 +325,12 @@ function summaryForFailure(error: RoomFailure): string {
       return error.reason === "missing"
         ? "Run the current candidate rehearsal before requesting review."
         : "The current rehearsal does not meet the review gate.";
+    case "robustness_required":
+      return error.reason === "missing"
+        ? "Run the current bounded robustness rehearsal before requesting review."
+        : error.reason === "stale"
+          ? "The robustness evidence is stale; reread the live world and rehearse it again."
+          : "The candidate did not pass the bounded robustness gate.";
     case "review_request_stale":
       return `Review request ${error.requestId} no longer matches the live world and plan.`;
     case "approval_required":
@@ -282,6 +350,7 @@ function isStaleFailure(error: RoomFailure): boolean {
   return (
     error.code === "revision_conflict" ||
     error.code === "plan_stale" ||
+    (error.code === "robustness_required" && error.reason === "stale") ||
     error.code === "review_request_stale"
   );
 }
@@ -322,6 +391,17 @@ function serviceDwellSecondsForTruck(world: SiteWorld, truckId: string): number 
 }
 
 function targetPoint(world: SiteWorld, targetId: string): PointMm | undefined {
+  const graphNode = world.movementGraph.nodes.find((candidate) => candidate.id === targetId);
+  if (graphNode !== undefined) return graphNode.point;
+  const graphEdge = world.movementGraph.edges.find((candidate) => candidate.id === targetId);
+  if (graphEdge !== undefined) {
+    return world.movementGraph.nodes.find((candidate) => candidate.id === graphEdge.fromNodeId)
+      ?.point;
+  }
+  const groundRegion = world.movementGraph.groundRegions.find(
+    (candidate) => candidate.id === targetId,
+  );
+  if (groundRegion !== undefined) return polygonCentroid(groundRegion.polygon);
   const gate = world.gates.find((candidate) => candidate.id === targetId);
   if (gate !== undefined) return gate.position;
   const route = world.routes.find((candidate) => candidate.id === targetId);
@@ -339,35 +419,120 @@ function targetPoint(world: SiteWorld, targetId: string): PointMm | undefined {
   return note?.position;
 }
 
-function movementFromDecision(
-  world: SiteWorld,
-  decision: PourMovementDecision,
-  identity: string,
-): RoomResult<TruckMovementPlan> {
-  if (!world.trucks.some((truck) => truck.id === decision.truckId)) {
-    return failure({ code: "not_found", resource: "truck", id: decision.truckId });
-  }
-  const route = world.routes.find((candidate) => candidate.id === decision.routeId);
-  if (route === undefined) {
-    return failure({ code: "not_found", resource: "route", id: decision.routeId });
-  }
-  return success({
-    id: `movement-${identity}-${decision.truckId}`,
-    truckId: decision.truckId,
-    routeId: decision.routeId,
-    scheduledArrivalSecond: decision.scheduledArrivalSecond,
-    serviceAtDistanceMm: serviceDistanceForRoute(world, route),
-    serviceDwellSeconds: serviceDwellSecondsForTruck(world, decision.truckId),
-  });
+interface DraftMovement {
+  readonly truckId: string;
+  readonly scheduledArrivalSecond: number;
+  readonly edgeIds?: readonly string[];
+  readonly issuedRouteId?: string;
 }
 
-function affectedObjects(world: SiteWorld, movements: readonly TruckMovementPlan[]): string[] {
+interface MaterializedPlan {
+  readonly movements: readonly TruckMovementPlan[];
+  readonly routeCompositions: readonly RouteCompositionInput[];
+  readonly composedRoutes: readonly CompiledSiteRoute[];
+}
+
+function routeCompositionName(world: SiteWorld, edgeIds: readonly string[]): string {
+  const firstEdge = world.movementGraph.edges.find((edge) => edge.id === edgeIds[0]);
+  const lastEdge = world.movementGraph.edges.find((edge) => edge.id === edgeIds.at(-1));
+  const firstNode = world.movementGraph.nodes.find((node) => node.id === firstEdge?.fromNodeId);
+  const lastNode = world.movementGraph.nodes.find((node) => node.id === lastEdge?.toNodeId);
+  const firstGate = world.gates.find((gate) => gate.id === firstNode?.gateId)?.name;
+  const lastGate = world.gates.find((gate) => gate.id === lastNode?.gateId)?.name;
+  if (firstGate !== undefined && lastGate !== undefined) {
+    return firstGate === lastGate
+      ? `${firstGate} composed circulation`
+      : `${firstGate} to ${lastGate} composed circulation`;
+  }
+  return "Server-compiled site circulation";
+}
+
+function materializePlan(
+  world: SiteWorld,
+  drafts: readonly DraftMovement[],
+  identity: string,
+): RoomResult<MaterializedPlan> {
+  const compositions: RouteCompositionInput[] = [];
+  const composedRoutes: CompiledSiteRoute[] = [];
+  const routesByEdges = new Map<string, CompiledSiteRoute>();
+  const movements: TruckMovementPlan[] = [];
+  for (const [index, draft] of drafts.entries()) {
+    if (!world.trucks.some((truck) => truck.id === draft.truckId)) {
+      return failure({ code: "not_found", resource: "truck", id: draft.truckId });
+    }
+    let route: SiteRoute;
+    let serviceAtDistanceMm: number;
+    if (draft.edgeIds !== undefined) {
+      const key = JSON.stringify(draft.edgeIds);
+      const existing = routesByEdges.get(key);
+      if (existing !== undefined) {
+        route = existing;
+        serviceAtDistanceMm = existing.serviceAtDistanceMm;
+      } else {
+        const composition: RouteCompositionInput = {
+          id: `route-composed-${identity}-${compositions.length + 1}`,
+          name: routeCompositionName(world, draft.edgeIds),
+          edgeIds: draft.edgeIds,
+        };
+        let compiled: CompiledSiteRoute;
+        try {
+          compiled = compileRoute(world, composition);
+        } catch (error) {
+          return failure({
+            code: "validation_failed",
+            issues: [
+              {
+                path: ["movements", index, "edge_ids"],
+                message: error instanceof Error ? error.message : "Route compilation failed.",
+              },
+            ],
+          });
+        }
+        compositions.push(composition);
+        composedRoutes.push(compiled);
+        routesByEdges.set(key, compiled);
+        route = compiled;
+        serviceAtDistanceMm = compiled.serviceAtDistanceMm;
+      }
+    } else {
+      const issuedRoute = world.routes.find((candidate) => candidate.id === draft.issuedRouteId);
+      if (issuedRoute === undefined) {
+        return failure({
+          code: "not_found",
+          resource: "route",
+          id: draft.issuedRouteId ?? "missing-issued-route",
+        });
+      }
+      route = issuedRoute;
+      serviceAtDistanceMm = serviceDistanceForRoute(world, issuedRoute);
+    }
+    movements.push({
+      id: `movement-${identity}-${draft.truckId}`,
+      truckId: draft.truckId,
+      routeId: route.id,
+      scheduledArrivalSecond: draft.scheduledArrivalSecond,
+      serviceAtDistanceMm,
+      serviceDwellSeconds: serviceDwellSecondsForTruck(world, draft.truckId),
+    });
+  }
+  return success({ movements, routeCompositions: compositions, composedRoutes });
+}
+
+function affectedObjects(
+  world: SiteWorld,
+  movements: readonly TruckMovementPlan[],
+  composedRoutes: readonly CompiledSiteRoute[] = [],
+): string[] {
   const ids = new Set<string>([world.pourRequirement.zoneId]);
+  const routes = [...world.routes, ...composedRoutes];
   for (const movement of movements) {
     ids.add(movement.truckId);
     ids.add(movement.routeId);
-    const route = world.routes.find((candidate) => candidate.id === movement.routeId);
-    if (route !== undefined) ids.add(route.entryGateId);
+    const route = routes.find((candidate) => candidate.id === movement.routeId);
+    if (route !== undefined) {
+      ids.add(route.entryGateId);
+      ids.add(route.exitGateId);
+    }
   }
   return [...ids];
 }
@@ -405,12 +570,16 @@ function createProposalEngineCommand(
   metadata: MutationMetadata,
 ): RoomResult<Record<string, unknown>> {
   const identity = metadata.payloadHash.slice(0, 16);
-  const movements: TruckMovementPlan[] = [];
-  for (const movement of mapped.movements) {
-    const prepared = movementFromDecision(engine.world.snapshot, movement, identity);
-    if (!prepared.ok) return prepared;
-    movements.push(prepared.value);
-  }
+  const materialized = materializePlan(
+    engine.world.snapshot,
+    mapped.movements.map((movement) => ({
+      truckId: movement.truckId,
+      scheduledArrivalSecond: movement.scheduledArrivalSecond,
+      edgeIds: movement.edgeIds,
+    })),
+    identity,
+  );
+  if (!materialized.ok) return materialized;
   const uncertainties = uncertaintiesFromInput(engine.world.snapshot, body.uncertainties, identity);
   if (!uncertainties.ok) return uncertainties;
   return success({
@@ -423,27 +592,30 @@ function createProposalEngineCommand(
     plan: {
       id: `plan-${identity}`,
       title: mapped.title,
-      movements,
+      routeCompositions: materialized.value.routeCompositions,
+      movements: materialized.value.movements,
     },
     rationale: [mapped.reason, ...mapped.rationale],
-    affectedObjectIds: affectedObjects(engine.world.snapshot, movements),
+    affectedObjectIds: affectedObjects(
+      engine.world.snapshot,
+      materialized.value.movements,
+      materialized.value.composedRoutes,
+    ),
     uncertainties: uncertainties.value,
   });
 }
 
 function findMovement(
-  movements: readonly TruckMovementPlan[],
+  movements: readonly DraftMovement[],
   truckId: string,
-): TruckMovementPlan | undefined {
+): DraftMovement | undefined {
   return movements.find((movement) => movement.truckId === truckId);
 }
 
 function applyProposalChange(
-  world: SiteWorld,
-  movements: readonly TruckMovementPlan[],
+  movements: readonly DraftMovement[],
   change: ProposalChangeDecision,
-  identity: string,
-): RoomResult<readonly TruckMovementPlan[]> {
+): RoomResult<readonly DraftMovement[]> {
   const next = [...movements];
   switch (change.kind) {
     case "schedule_truck": {
@@ -453,9 +625,11 @@ function applyProposalChange(
           message: `${change.movement.truckId} is already scheduled.`,
         });
       }
-      const movement = movementFromDecision(world, change.movement, identity);
-      if (!movement.ok) return movement;
-      next.push(movement.value);
+      next.push({
+        truckId: change.movement.truckId,
+        scheduledArrivalSecond: change.movement.scheduledArrivalSecond,
+        edgeIds: change.movement.edgeIds,
+      });
       return success(next);
     }
     case "remove_truck": {
@@ -470,18 +644,14 @@ function applyProposalChange(
       if (current === undefined) {
         return failure({ code: "not_found", resource: "truck_movement", id: change.truckId });
       }
-      let replacement: TruckMovementPlan;
+      let replacement: DraftMovement;
       if (change.kind === "reschedule_truck") {
         replacement = { ...current, scheduledArrivalSecond: change.scheduledArrivalSecond };
       } else {
-        const route = world.routes.find((candidate) => candidate.id === change.routeId);
-        if (route === undefined) {
-          return failure({ code: "not_found", resource: "route", id: change.routeId });
-        }
         replacement = {
-          ...current,
-          routeId: route.id,
-          serviceAtDistanceMm: serviceDistanceForRoute(world, route),
+          truckId: current.truckId,
+          scheduledArrivalSecond: current.scheduledArrivalSecond,
+          edgeIds: change.edgeIds,
         };
       }
       return success(
@@ -512,20 +682,34 @@ function reviseProposalEngineCommand(
     });
   }
   const identity = metadata.payloadHash.slice(0, 16);
-  let movements: readonly TruckMovementPlan[] = active.proposal.plan.movements.map((movement) => ({
-    ...movement,
-    id: `movement-${identity}-${movement.truckId}`,
-  }));
+  const composedById = new Map(
+    active.proposal.plan.composedRoutes.map((route) => [route.id, route] as const),
+  );
+  let drafts: readonly DraftMovement[] = active.proposal.plan.movements.map((movement) => {
+    const composed = composedById.get(movement.routeId);
+    return {
+      truckId: movement.truckId,
+      scheduledArrivalSecond: movement.scheduledArrivalSecond,
+      ...(composed === undefined
+        ? { issuedRouteId: movement.routeId }
+        : { edgeIds: composed.edgeIds }),
+    };
+  });
   for (const change of mapped.changes) {
-    const applied = applyProposalChange(engine.world.snapshot, movements, change, identity);
+    const applied = applyProposalChange(drafts, change);
     if (!applied.ok) return applied;
-    movements = applied.value;
+    drafts = applied.value;
   }
+  const materialized = materializePlan(engine.world.snapshot, drafts, identity);
+  if (!materialized.ok) return materialized;
+  const movements = materialized.value.movements;
   const routeNames = [
     ...new Set(
       movements
         .map((movement) =>
-          engine.world.snapshot.routes.find((route) => route.id === movement.routeId),
+          [...engine.world.snapshot.routes, ...materialized.value.composedRoutes].find(
+            (route) => route.id === movement.routeId,
+          ),
         )
         .filter((route) => route !== undefined)
         .map((route) => route.name),
@@ -535,7 +719,11 @@ function reviseProposalEngineCommand(
     routeNames.length === 1
       ? `${routeNames[0]?.replace(/\s+loop$/iu, "") ?? "Recovered pour"} sequence`
       : "Revised concrete-pour sequence";
-  const affectedObjectIds = affectedObjects(engine.world.snapshot, movements);
+  const affectedObjectIds = affectedObjects(
+    engine.world.snapshot,
+    movements,
+    materialized.value.composedRoutes,
+  );
   const carriedUncertainties = active.proposal.uncertainties
     .filter((uncertainty) => affectedObjectIds.includes(uncertainty.targetId))
     .map((uncertainty, index) => ({
@@ -552,6 +740,7 @@ function reviseProposalEngineCommand(
     plan: {
       id: `plan-${identity}`,
       title,
+      routeCompositions: materialized.value.routeCompositions,
       movements,
     },
     rationale: [
@@ -594,6 +783,12 @@ function currentContext(engine: SiteRoomEngine, actorId = SYSTEM_ACTOR_ID): Room
 
 export class SiteRoom extends DurableObject<Env> {
   #tail: Promise<void> = Promise.resolve();
+  #cachedEngine:
+    | {
+        readonly stateJson: string;
+        readonly engine: SiteRoomEngine;
+      }
+    | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -648,6 +843,20 @@ export class SiteRoom extends DurableObject<Env> {
         this.ctx.storage.sql.exec(`
           ALTER TABLE site_room_metadata ADD COLUMN human_capability_hash TEXT;
           INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (2, datetime('now'));
+        `);
+      }
+      if (current < 3) {
+        this.ctx.storage.sql.exec(`
+          ALTER TABLE site_room_operations
+            ADD COLUMN state_changed INTEGER NOT NULL DEFAULT 0 CHECK (state_changed IN (0, 1));
+          UPDATE site_room_operations SET state_changed = 1;
+          INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (3, datetime('now'));
+        `);
+      }
+      if (current < 4) {
+        this.ctx.storage.sql.exec(`
+          ALTER TABLE site_room_metadata ADD COLUMN validated_state_digest TEXT;
+          INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (4, datetime('now'));
         `);
       }
     });
@@ -721,6 +930,21 @@ export class SiteRoom extends DurableObject<Env> {
     };
   }
 
+  private agentQuestionOnlyFailure(): SiteRoomRpcResponse {
+    return {
+      status: 403,
+      body: {
+        ok: false,
+        status: "rejected",
+        summary:
+          "Field questions must be asked through the bounded agent tool; superintendent authority may only answer them.",
+        error_code: "agent_tool_required",
+        retryable: false,
+        http_status: 403,
+      },
+    };
+  }
+
   private async capabilityDigest(capability: string | undefined): Promise<string | undefined> {
     const parsed = SiteHumanCapabilitySchema.safeParse(capability);
     return parsed.success ? sha256Hex(parsed.data) : undefined;
@@ -775,15 +999,36 @@ export class SiteRoom extends DurableObject<Env> {
     return digest !== undefined && stored !== null && this.sameDigest(stored, digest);
   }
 
-  private persistState(state: SiteRoomState, occurredAt: string): void {
+  private persistState(stateJson: string, occurredAt: string, stateDigest: string): void {
     this.ctx.storage.sql.exec(
       `INSERT INTO site_room_state (singleton, state_json, updated_at)
        VALUES (1, ?, ?)
        ON CONFLICT(singleton) DO UPDATE SET
          state_json = excluded.state_json,
          updated_at = excluded.updated_at`,
-      JSON.stringify(state),
+      stateJson,
       occurredAt,
+    );
+    this.ctx.storage.sql.exec(
+      "UPDATE site_room_metadata SET validated_state_digest = ? WHERE singleton = 1",
+      stateDigest,
+    );
+  }
+
+  private stateCheckpointDigest(stateJson: string): Promise<string> {
+    return sha256Hex({
+      kind: "shiftscape-site-room-state-checkpoint-v1",
+      stateJson,
+    });
+  }
+
+  private storedStateCheckpointDigest(): string | null {
+    return (
+      this.ctx.storage.sql
+        .exec<StoredRoomRow>(
+          "SELECT room_id, human_capability_hash, validated_state_digest FROM site_room_metadata WHERE singleton = 1",
+        )
+        .one().validated_state_digest ?? null
     );
   }
 
@@ -803,30 +1048,58 @@ export class SiteRoom extends DurableObject<Env> {
     payloadHash: string,
     response: SiteRoomRpcResponse,
     occurredAt: string,
+    stateChanged = false,
   ): void {
     this.ctx.storage.sql.exec(
       `INSERT INTO site_room_operations
-       (operation_id, route, payload_hash, response_status, response_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+       (operation_id, route, payload_hash, response_status, response_json, created_at, state_changed)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       operationId,
       route,
       payloadHash,
       response.status,
       JSON.stringify(response.body),
       occurredAt,
+      stateChanged ? 1 : 0,
+    );
+    if (!stateChanged) this.pruneTransientOperations();
+  }
+
+  private pruneTransientOperations(): void {
+    const transientCount = this.ctx.storage.sql
+      .exec<{ readonly count: number }>(
+        `SELECT COUNT(*) AS count
+         FROM site_room_operations
+         WHERE state_changed = 0`,
+      )
+      .one().count;
+    const excess = transientCount - MAX_TRANSIENT_SITE_ROOM_OPERATIONS;
+    if (excess <= 0) return;
+    this.ctx.storage.sql.exec(
+      `DELETE FROM site_room_operations
+       WHERE rowid IN (
+         SELECT rowid
+         FROM site_room_operations
+         WHERE state_changed = 0
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT ?
+       )`,
+      excess,
     );
   }
 
   private operationCount(scope: "all" | "agent" | "human" = "all"): number {
-    const where =
+    const routeFilter =
       scope === "human"
-        ? " WHERE route LIKE 'human_%'"
+        ? " AND route LIKE 'human_%'"
         : scope === "agent"
-          ? " WHERE route NOT LIKE 'human_%'"
+          ? " AND route NOT LIKE 'human_%'"
           : "";
     return this.ctx.storage.sql
       .exec<{ readonly count: number }>(
-        `SELECT COUNT(*) AS count FROM site_room_operations${where}`,
+        `SELECT COUNT(*) AS count
+         FROM site_room_operations
+         WHERE state_changed = 1${routeFilter}`,
       )
       .one().count;
   }
@@ -875,16 +1148,35 @@ export class SiteRoom extends DurableObject<Env> {
     if (row === undefined) {
       const occurredAt = new Date().toISOString();
       const engine = await this.createSeedEngine(occurredAt);
-      this.ctx.storage.transactionSync(() => this.persistState(engine.exportState(), occurredAt));
+      const stateJson = JSON.stringify(engine.exportState());
+      const stateDigest = await this.stateCheckpointDigest(stateJson);
+      this.ctx.storage.transactionSync(() => {
+        this.persistState(stateJson, occurredAt, stateDigest);
+      });
+      this.#cachedEngine = { stateJson, engine };
       return engine;
+    }
+    if (this.#cachedEngine?.stateJson === row.state_json) return this.#cachedEngine.engine;
+    const stateDigest = await this.stateCheckpointDigest(row.state_json);
+    const storedCheckpoint = this.storedStateCheckpointDigest();
+    if (storedCheckpoint === null || storedCheckpoint !== stateDigest) {
+      throw new SiteRoomIntegrityError(
+        storedCheckpoint === null
+          ? "Persisted Riverside room has no trusted state checkpoint."
+          : "Persisted Riverside room does not match its trusted state checkpoint.",
+      );
     }
     const hydrated = await SiteRoomEngine.hydrate(
       JSON.parse(row.state_json) as unknown,
       riversideRoomAuthorityPolicy,
+      { evidenceVerification: "digest" },
     );
     if (!hydrated.ok) {
-      throw new Error(`Persisted Riverside room failed hydration: ${hydrated.error.code}`);
+      throw new SiteRoomIntegrityError(
+        `Persisted Riverside room failed hydration: ${hydrated.error.code}`,
+      );
     }
+    this.#cachedEngine = { stateJson: row.state_json, engine: hydrated.value };
     return hydrated.value;
   }
 
@@ -995,12 +1287,24 @@ export class SiteRoom extends DurableObject<Env> {
       return this.capacityFailure(operationId);
     }
 
-    const engine = await this.loadEngine();
+    const loadedEngine = await this.loadEngine();
+    const detached = await SiteRoomEngine.hydrate(
+      loadedEngine.exportState(),
+      riversideRoomAuthorityPolicy,
+      { evidenceVerification: "digest" },
+    );
+    if (!detached.ok) {
+      throw new Error(`Riverside mutation snapshot failed hydration: ${detached.error.code}`);
+    }
+    // Mutations run on a detached engine so an exception before SQLite commit can
+    // never leak an uncommitted in-memory revision through the room cache.
+    const engine = detached.value;
     const beforeHead = wireObject(projectSiteContextHead(currentContext(engine)));
     const beforeState = JSON.stringify(engine.exportState());
     const occurredAt = new Date().toISOString();
     const result = await mutate(engine, parsed.data, { occurredAt, payloadHash });
     if (!result.ok) {
+      if (JSON.stringify(engine.exportState()) !== beforeState) this.#cachedEngine = undefined;
       const response = this.failureResponse(result.error, engine, operationId);
       this.ctx.storage.transactionSync(() => {
         this.insertOperation(operationId, invocation.route, payloadHash, response, occurredAt);
@@ -1009,6 +1313,7 @@ export class SiteRoom extends DurableObject<Env> {
     }
 
     if (siteRoomStateExceedsMutationCapacity(engine.stateStamp, invocation.route)) {
+      if (JSON.stringify(engine.exportState()) !== beforeState) this.#cachedEngine = undefined;
       const response = this.capacityFailure(operationId, beforeHead);
       this.ctx.storage.transactionSync(() => {
         this.insertOperation(operationId, invocation.route, payloadHash, response, occurredAt);
@@ -1018,9 +1323,13 @@ export class SiteRoom extends DurableObject<Env> {
 
     const state = engine.exportState();
     const stateChanged = JSON.stringify(state) !== beforeState;
+    let validatedEngine = engine;
     if (stateChanged) {
-      const validated = await SiteRoomEngine.hydrate(state, riversideRoomAuthorityPolicy);
+      const validated = await SiteRoomEngine.hydrate(state, riversideRoomAuthorityPolicy, {
+        evidenceVerification: "digest",
+      });
       if (!validated.ok) {
+        this.#cachedEngine = undefined;
         console.error(
           JSON.stringify({
             event: "invalid_site_state_transition_rejected",
@@ -1044,6 +1353,7 @@ export class SiteRoom extends DurableObject<Env> {
         });
         return response;
       }
+      validatedEngine = validated.value;
     }
 
     const projection = result.value;
@@ -1058,6 +1368,7 @@ export class SiteRoom extends DurableObject<Env> {
           ? {}
           : { proposalRevision: projection.proposalRevision }),
         ...(projection.rehearsalId === undefined ? {} : { rehearsalId: projection.rehearsalId }),
+        ...(projection.robustnessId === undefined ? {} : { robustnessId: projection.robustnessId }),
         ...(projection.reviewRequestId === undefined
           ? {}
           : { reviewRequestId: projection.reviewRequestId }),
@@ -1090,11 +1401,32 @@ export class SiteRoom extends DurableObject<Env> {
       body: responseBody,
     };
 
-    this.ctx.storage.transactionSync(() => {
-      if (stateChanged) this.persistState(state, occurredAt);
-      this.insertOperation(operationId, invocation.route, payloadHash, response, occurredAt);
-    });
-    if (stateChanged) this.broadcastChange(engine, operationId);
+    const stateJson = stateChanged ? JSON.stringify(state) : undefined;
+    const stateDigest =
+      stateJson === undefined ? undefined : await this.stateCheckpointDigest(stateJson);
+    try {
+      this.ctx.storage.transactionSync(() => {
+        if (stateJson !== undefined && stateDigest !== undefined) {
+          this.persistState(stateJson, occurredAt, stateDigest);
+        }
+        this.insertOperation(
+          operationId,
+          invocation.route,
+          payloadHash,
+          response,
+          occurredAt,
+          stateChanged,
+        );
+      });
+    } catch (error) {
+      if (stateChanged) this.#cachedEngine = undefined;
+      throw error;
+    }
+    if (stateChanged) {
+      if (stateJson === undefined) throw new Error("Committed site state omitted its cache key.");
+      this.#cachedEngine = { stateJson, engine: validatedEngine };
+      this.broadcastChange(validatedEngine, operationId);
+    }
     return response;
   }
 
@@ -1105,7 +1437,9 @@ export class SiteRoom extends DurableObject<Env> {
     const context = currentContext(engine, AGENT_ACTOR_ID);
     const head = projectSiteContextHead(context);
     const hasRequestedProjection =
-      (parsed.data.include?.length ?? 0) > 0 || (parsed.data.object_ids?.length ?? 0) > 0;
+      (parsed.data.include?.length ?? 0) > 0 ||
+      (parsed.data.object_ids?.length ?? 0) > 0 ||
+      parsed.data.page_context !== undefined;
     if (
       !hasRequestedProjection &&
       parsed.data.known_world_revision === head.world_revision &&
@@ -1129,8 +1463,20 @@ export class SiteRoom extends DurableObject<Env> {
           parsed.data.include ?? [],
           engine.exportState(),
           parsed.data.object_ids ?? [],
+          parsed.data.page_context,
         ),
       ),
+    };
+  }
+
+  private async inspectMovementGraph(input: unknown): Promise<SiteRoomRpcResponse> {
+    const parsed = InspectMovementGraphQuerySchema.safeParse(input);
+    if (!parsed.success) return this.schemaFailure(parsed.error);
+    const engine = await this.loadEngine();
+    const result = projectMovementGraph(currentContext(engine, AGENT_ACTOR_ID), parsed.data);
+    return {
+      status: result.ok ? 200 : result.status === "stale" ? 409 : 404,
+      body: wireObject(result),
     };
   }
 
@@ -1146,6 +1492,19 @@ export class SiteRoom extends DurableObject<Env> {
           currentContext(engine, HUMAN_ACTOR_ID),
           engine.exportState(),
         ),
+      }),
+    };
+  }
+
+  private async readAgentVisualContext(input: unknown): Promise<SiteRoomRpcResponse> {
+    const parsed = ReadSiteStateQuerySchema.safeParse(input);
+    if (!parsed.success) return this.schemaFailure(parsed.error);
+    const engine = await this.loadEngine();
+    return {
+      status: 200,
+      body: wireObject({
+        ok: true,
+        context: projectFullSiteContext(currentContext(engine, AGENT_ACTOR_ID)),
       }),
     };
   }
@@ -1188,12 +1547,22 @@ export class SiteRoom extends DurableObject<Env> {
         engine,
       );
     }
-    const briefing = [...engine.exportState().briefings]
+    const state = engine.exportState();
+    const briefing = [...state.briefings]
       .reverse()
       .find(
         (candidate) =>
           candidate.worldRevision === engine.world.revision &&
-          candidate.planRevision === engine.plan.revision,
+          candidate.planRevision === engine.plan.revision &&
+          state.approvals.some(
+            (approval) =>
+              approval.id === candidate.approvalId &&
+              approval.worldRevision === candidate.worldRevision &&
+              approval.planRevision === candidate.planRevision &&
+              approval.proposalId === candidate.proposalId &&
+              approval.proposalRecordDigest === candidate.proposalRecordDigest &&
+              approval.fingerprint === candidate.fingerprint,
+          ),
       );
     if (briefing === undefined) {
       return this.failureResponse({ code: "approval_required" }, engine);
@@ -1236,354 +1605,538 @@ export class SiteRoom extends DurableObject<Env> {
       try {
         webSocket.send(message);
       } catch {
-        webSocket.close(1011, "Unable to deliver the committed room update.");
+        try {
+          webSocket.close(1011, "Unable to deliver the committed room update.");
+        } catch {
+          // The runtime may already have detached the failed stream.
+        }
       }
     }
   }
 
+  private integrityFailure(error: unknown): SiteRoomRpcResponse | undefined {
+    if (!(error instanceof SiteRoomIntegrityError)) return undefined;
+    console.error(
+      JSON.stringify({
+        event: "persisted_site_room_integrity_failure",
+        message: error.message,
+      }),
+    );
+    return {
+      status: 500,
+      body: {
+        ok: false,
+        status: "error",
+        summary: "The room refused persisted evidence that failed deterministic verification.",
+        error_code: "internal_state_invalid",
+        retryable: false,
+        http_status: 500,
+      },
+    };
+  }
+
   async invoke(invocation: SiteRoomInvocation): Promise<SiteRoomRpcResponse> {
-    return this.enqueue(async () => {
-      const roomId = SiteRoomIdSchema.safeParse(invocation.roomId);
-      if (!roomId.success) return this.schemaFailure(roomId.error);
-      if (invocation.route === "human_claim") {
-        const body = HumanClaimBodySchema.safeParse(invocation.body);
-        if (!body.success) return this.schemaFailure(body.error);
-        this.migrateSchema();
-        this.bindRoomId(roomId.data);
-        return this.claimHumanCapability(invocation.humanCapability);
-      }
-      if (!this.roomProvisioned(roomId.data)) return this.roomNotProvisionedFailure();
-      const requiresHumanCapability =
-        invocation.route === "read_full_site_context" || invocation.route.startsWith("human_");
-      if (requiresHumanCapability && !(await this.hasHumanCapability(invocation.humanCapability))) {
-        return this.capabilityFailure();
-      }
-      switch (invocation.route) {
-        case "read_site_state":
-          return this.readCompactContext(invocation.body);
-        case "read_full_site_context":
-          return this.readFullContext(invocation.body);
-        case "focus_rehearsal_event":
-          return this.focusEvent(invocation.body);
-        case "read_shift_briefing":
-          return this.readBriefing(invocation.body);
-        case "create_pour_proposal":
-          return this.executeMutation(
-            invocation,
-            CreatePourProposalBodySchema,
-            async (engine, body, metadata) => {
-              const command = createProposalEngineCommand(
-                engine,
-                body,
-                mapCreateProposal(body),
-                metadata,
-              );
-              if (!command.ok) return command;
-              const created = await engine.createProposal(command.value);
-              if (!created.ok) return created;
-              return success({
-                status: "proposal_created",
-                summary: `Created non-destructive ghost proposal ${created.value.proposal.id} as P${created.value.proposal.plan.revision} on W${created.value.proposal.baseWorldRevision}.`,
-                proposalId: created.value.proposal.id,
-                proposalRevision: created.value.proposal.plan.revision,
-                affectedIds: created.value.proposal.affectedObjectIds,
-                nextAction: "Run the candidate rehearsal before requesting human review.",
-              });
-            },
-          );
-        case "revise_pour_proposal":
-          return this.executeMutation(
-            invocation,
-            RevisePourProposalBodySchema,
-            async (engine, body, metadata) => {
-              const command = reviseProposalEngineCommand(
-                engine,
-                body,
-                mapReviseProposal(body),
-                metadata,
-              );
-              if (!command.ok) return command;
-              const revised = await engine.reviseProposal(command.value);
-              if (!revised.ok) return revised;
-              return success({
-                status: "proposal_revised",
-                summary: `Rebuilt the ghost proposal from live W${revised.value.proposal.baseWorldRevision} as P${revised.value.proposal.plan.revision}.`,
-                proposalId: revised.value.proposal.id,
-                proposalRevision: revised.value.proposal.plan.revision,
-                affectedIds: revised.value.proposal.affectedObjectIds,
-                nextAction: "Run the recovered candidate rehearsal against the live constraints.",
-              });
-            },
-          );
-        case "run_pour_rehearsal":
-          return this.executeMutation(
-            invocation,
-            RunPourRehearsalBodySchema,
-            async (engine, body, metadata) => {
-              const mapped = mapRunRehearsal(body);
-              if (mapped.target === "candidate") {
-                if (
-                  mapped.proposalId === undefined ||
-                  mapped.expectedProposalRevision === undefined
-                ) {
-                  return failure({
-                    code: "invalid_operation",
-                    message: "Candidate rehearsal requires an exact proposal fingerprint.",
-                  });
+    const queued = this.enqueue(async () => {
+      try {
+        const roomId = SiteRoomIdSchema.safeParse(invocation.roomId);
+        if (!roomId.success) return this.schemaFailure(roomId.error);
+        if (invocation.route === "human_claim") {
+          const body = HumanClaimBodySchema.safeParse(invocation.body);
+          if (!body.success) return this.schemaFailure(body.error);
+          this.migrateSchema();
+          this.bindRoomId(roomId.data);
+          return this.claimHumanCapability(invocation.humanCapability);
+        }
+        if (this.schemaReady()) this.migrateSchema();
+        if (!this.roomProvisioned(roomId.data)) return this.roomNotProvisionedFailure();
+        if (invocation.route === "ask_field_question" && invocation.humanCapability !== undefined) {
+          return this.agentQuestionOnlyFailure();
+        }
+        const requiresHumanCapability =
+          invocation.route === "read_full_site_context" || invocation.route.startsWith("human_");
+        if (
+          requiresHumanCapability &&
+          !(await this.hasHumanCapability(invocation.humanCapability))
+        ) {
+          return this.capabilityFailure();
+        }
+        switch (invocation.route) {
+          case "read_site_state":
+            return this.readCompactContext(invocation.body);
+          case "read_full_site_context":
+            return this.readFullContext(invocation.body);
+          case "read_agent_visual_context":
+            return this.readAgentVisualContext(invocation.body);
+          case "inspect_movement_graph":
+            return this.inspectMovementGraph(invocation.body);
+          case "focus_rehearsal_event":
+            return this.focusEvent(invocation.body);
+          case "read_shift_briefing":
+            return this.readBriefing(invocation.body);
+          case "create_pour_proposal":
+            return this.executeMutation(
+              invocation,
+              CreatePourProposalBodySchema,
+              async (engine, body, metadata) => {
+                const command = createProposalEngineCommand(
+                  engine,
+                  body,
+                  mapCreateProposal(body),
+                  metadata,
+                );
+                if (!command.ok) return command;
+                const created = await engine.createProposal(command.value);
+                if (!created.ok) return created;
+                return success({
+                  status: "proposal_created",
+                  summary: `Created non-destructive ghost proposal ${created.value.proposal.id} as P${created.value.proposal.plan.revision} on W${created.value.proposal.baseWorldRevision}.`,
+                  proposalId: created.value.proposal.id,
+                  proposalRevision: created.value.proposal.plan.revision,
+                  affectedIds: created.value.proposal.affectedObjectIds,
+                  nextAction: "Run the candidate rehearsal before requesting human review.",
+                });
+              },
+            );
+          case "revise_pour_proposal":
+            return this.executeMutation(
+              invocation,
+              RevisePourProposalBodySchema,
+              async (engine, body, metadata) => {
+                const command = reviseProposalEngineCommand(
+                  engine,
+                  body,
+                  mapReviseProposal(body),
+                  metadata,
+                );
+                if (!command.ok) return command;
+                const revised = await engine.reviseProposal(command.value);
+                if (!revised.ok) return revised;
+                return success({
+                  status: "proposal_revised",
+                  summary: `Rebuilt the ghost proposal from live W${revised.value.proposal.baseWorldRevision} as P${revised.value.proposal.plan.revision}.`,
+                  proposalId: revised.value.proposal.id,
+                  proposalRevision: revised.value.proposal.plan.revision,
+                  affectedIds: revised.value.proposal.affectedObjectIds,
+                  nextAction: "Run the recovered candidate rehearsal against the live constraints.",
+                });
+              },
+            );
+          case "run_pour_rehearsal":
+            return this.executeMutation(
+              invocation,
+              RunPourRehearsalBodySchema,
+              async (engine, body, metadata) => {
+                const mapped = mapRunRehearsal(body);
+                if (mapped.target === "candidate") {
+                  if (
+                    mapped.proposalId === undefined ||
+                    mapped.expectedProposalRevision === undefined
+                  ) {
+                    return failure({
+                      code: "invalid_operation",
+                      message: "Candidate rehearsal requires an exact proposal fingerprint.",
+                    });
+                  }
+                  const exact = activeProposalExact(
+                    engine,
+                    mapped.proposalId,
+                    mapped.expectedProposalRevision,
+                  );
+                  if (!exact.ok) return exact;
                 }
+                const rehearsed = await engine.runRehearsal({
+                  actorId: AGENT_ACTOR_ID,
+                  expectedWorldRevision: mapped.expectedWorldRevision,
+                  expectedPlanRevision: mapped.expectedPlanRevision,
+                  occurredAt: metadata.occurredAt,
+                  target: mapped.target,
+                });
+                if (!rehearsed.ok) return rehearsed;
+                const metrics = rehearsed.value.report.metrics;
+                const baselineMetrics = currentContext(engine, AGENT_ACTOR_ID).baselineRehearsal
+                  ?.report.metrics;
+                const focusEvent =
+                  rehearsed.value.report.events.find((event) => event.severity === "critical") ??
+                  rehearsed.value.report.events[0];
+                return success({
+                  status: "rehearsal_ready",
+                  summary: `${mapped.target === "baseline" ? "Baseline" : "Candidate"} rehearsal recorded ${metrics.conflictCount} conflicts, ${metrics.blockageDurationSeconds}s protected-access blockage, and ${metrics.totalQueueSeconds}s queue time.`,
+                  rehearsalId: rehearsed.value.id,
+                  affectedIds: rehearsed.value.report.events.map((event) => event.id),
+                  nextAction:
+                    mapped.target === "candidate" && metrics.criticalConflictCount === 0
+                      ? "Request human review if the protected-access and delivery gates also pass."
+                      : "Inspect and focus the blocking events before revising the plan.",
+                  ...(focusEvent === undefined
+                    ? {}
+                    : { focus: { targetId: focusEvent.id, pointMm: focusEvent.focus } }),
+                  details: {
+                    metrics: {
+                      conflicts: metrics.conflictCount,
+                      critical_conflicts: metrics.criticalConflictCount,
+                      blocking_conflicts: metrics.blockingConflictCount,
+                      blockage_seconds: metrics.blockageDurationSeconds,
+                      reversing: metrics.reversingCount,
+                      queue_seconds: metrics.totalQueueSeconds,
+                      gate_queue_seconds: metrics.totalGateQueueSeconds,
+                      service_queue_seconds: metrics.totalServiceQueueSeconds,
+                      maximum_queue_length: metrics.maximumQueueLength,
+                      worker_proximity_events: metrics.workerVehicleProximityEvents,
+                      minimum_worker_clearance_mm: metrics.minimumWorkerVehicleClearanceMm,
+                      crane_violations: metrics.craneZoneViolations,
+                      vehicle_overlap_events: metrics.vehicleOverlapEvents,
+                      minimum_vehicle_clearance_mm: metrics.minimumVehicleClearanceMm,
+                      average_turnaround_seconds: metrics.averageTruckTurnaroundSeconds,
+                      pour_idle_seconds: metrics.pourIdleSeconds,
+                      first_unload_start_second: metrics.firstUnloadStartSecond,
+                      last_unload_complete_second: metrics.lastUnloadCompleteSecond,
+                      completed_trucks: metrics.completedTruckCount,
+                      delivered_cubic_yards: metrics.deliveredConcreteVolumeCubicYards,
+                    },
+                    ...(mapped.target !== "candidate" || baselineMetrics === undefined
+                      ? {}
+                      : {
+                          baseline_delta: {
+                            conflicts: metrics.conflictCount - baselineMetrics.conflictCount,
+                            critical_conflicts:
+                              metrics.criticalConflictCount - baselineMetrics.criticalConflictCount,
+                            blocking_conflicts:
+                              metrics.blockingConflictCount - baselineMetrics.blockingConflictCount,
+                            blockage_seconds:
+                              metrics.blockageDurationSeconds -
+                              baselineMetrics.blockageDurationSeconds,
+                            reversing: metrics.reversingCount - baselineMetrics.reversingCount,
+                            queue_seconds:
+                              metrics.totalQueueSeconds - baselineMetrics.totalQueueSeconds,
+                            service_queue_seconds:
+                              metrics.totalServiceQueueSeconds -
+                              baselineMetrics.totalServiceQueueSeconds,
+                            worker_proximity_events:
+                              metrics.workerVehicleProximityEvents -
+                              baselineMetrics.workerVehicleProximityEvents,
+                            crane_violations:
+                              metrics.craneZoneViolations - baselineMetrics.craneZoneViolations,
+                            vehicle_overlap_events:
+                              metrics.vehicleOverlapEvents - baselineMetrics.vehicleOverlapEvents,
+                            average_turnaround_seconds:
+                              metrics.averageTruckTurnaroundSeconds -
+                              baselineMetrics.averageTruckTurnaroundSeconds,
+                            pour_idle_seconds:
+                              metrics.pourIdleSeconds - baselineMetrics.pourIdleSeconds,
+                          },
+                        }),
+                  },
+                });
+              },
+            );
+          case "run_robustness_rehearsal":
+            return this.executeMutation(
+              invocation,
+              RunRobustnessRehearsalBodySchema,
+              async (engine, body, metadata) => {
+                const mapped = mapRunRobustness(body);
                 const exact = activeProposalExact(
                   engine,
                   mapped.proposalId,
                   mapped.expectedProposalRevision,
                 );
                 if (!exact.ok) return exact;
-              }
-              const rehearsed = await engine.runRehearsal({
-                actorId: AGENT_ACTOR_ID,
-                expectedWorldRevision: mapped.expectedWorldRevision,
-                expectedPlanRevision: mapped.expectedPlanRevision,
-                occurredAt: metadata.occurredAt,
-                target: mapped.target,
-              });
-              if (!rehearsed.ok) return rehearsed;
-              const metrics = rehearsed.value.report.metrics;
-              const baselineMetrics = currentContext(engine, AGENT_ACTOR_ID).baselineRehearsal
-                ?.report.metrics;
-              const focusEvent =
-                rehearsed.value.report.events.find((event) => event.severity === "critical") ??
-                rehearsed.value.report.events[0];
-              return success({
-                status: "rehearsal_ready",
-                summary: `${mapped.target === "baseline" ? "Baseline" : "Candidate"} rehearsal recorded ${metrics.conflictCount} conflicts, ${metrics.blockageDurationSeconds}s protected-access blockage, and ${metrics.totalQueueSeconds}s queue time.`,
-                rehearsalId: rehearsed.value.id,
-                affectedIds: rehearsed.value.report.events.map((event) => event.id),
-                nextAction:
-                  mapped.target === "candidate" && metrics.criticalConflictCount === 0
-                    ? "Request human review if the protected-access and delivery gates also pass."
-                    : "Inspect and focus the blocking events before revising the plan.",
-                ...(focusEvent === undefined
-                  ? {}
-                  : { focus: { targetId: focusEvent.id, pointMm: focusEvent.focus } }),
-                details: {
-                  metrics: {
-                    conflicts: metrics.conflictCount,
-                    critical_conflicts: metrics.criticalConflictCount,
-                    blocking_conflicts: metrics.blockingConflictCount,
-                    blockage_seconds: metrics.blockageDurationSeconds,
-                    reversing: metrics.reversingCount,
-                    queue_seconds: metrics.totalQueueSeconds,
-                    gate_queue_seconds: metrics.totalGateQueueSeconds,
-                    service_queue_seconds: metrics.totalServiceQueueSeconds,
-                    maximum_queue_length: metrics.maximumQueueLength,
-                    worker_proximity_events: metrics.workerVehicleProximityEvents,
-                    minimum_worker_clearance_mm: metrics.minimumWorkerVehicleClearanceMm,
-                    crane_violations: metrics.craneZoneViolations,
-                    vehicle_overlap_events: metrics.vehicleOverlapEvents,
-                    minimum_vehicle_clearance_mm: metrics.minimumVehicleClearanceMm,
-                    average_turnaround_seconds: metrics.averageTruckTurnaroundSeconds,
-                    pour_idle_seconds: metrics.pourIdleSeconds,
-                    first_unload_start_second: metrics.firstUnloadStartSecond,
-                    last_unload_complete_second: metrics.lastUnloadCompleteSecond,
-                    completed_trucks: metrics.completedTruckCount,
-                    delivered_cubic_yards: metrics.deliveredConcreteVolumeCubicYards,
-                  },
-                  ...(mapped.target !== "candidate" || baselineMetrics === undefined
+                const rehearsed = await engine.runRobustness({
+                  actorId: AGENT_ACTOR_ID,
+                  expectedWorldRevision: mapped.expectedWorldRevision,
+                  expectedPlanRevision: mapped.expectedPlanRevision,
+                  occurredAt: metadata.occurredAt,
+                  profile: mapped.profile,
+                });
+                if (!rehearsed.ok) return rehearsed;
+                const report = rehearsed.value.report;
+                const episodes = groupHazardEpisodes(report.worstCaseReport.events);
+                const focusEpisode =
+                  episodes.find((episode) => episode.severity === "critical") ?? episodes[0];
+                return success({
+                  status: "robustness_ready",
+                  summary: `${report.profile} recorded ${report.passedScenarioCount}/${report.scenarioCount} perturbed conditions passing; nominal ${report.nominalSummary.passed ? "passed" : "failed"}.`,
+                  proposalId: rehearsed.value.proposalId,
+                  proposalRevision: rehearsed.value.planRevision,
+                  robustnessId: rehearsed.value.id,
+                  affectedIds: [rehearsed.value.id, report.worstScenario.id],
+                  nextAction: report.robust
+                    ? "Request superintendent review after confirming the exact nominal candidate rehearsal is recorded."
+                    : "Inspect the worst condition and revise the candidate before requesting review.",
+                  ...(focusEpisode === undefined
                     ? {}
                     : {
-                        baseline_delta: {
-                          conflicts: metrics.conflictCount - baselineMetrics.conflictCount,
-                          critical_conflicts:
-                            metrics.criticalConflictCount - baselineMetrics.criticalConflictCount,
-                          blocking_conflicts:
-                            metrics.blockingConflictCount - baselineMetrics.blockingConflictCount,
-                          blockage_seconds:
-                            metrics.blockageDurationSeconds -
-                            baselineMetrics.blockageDurationSeconds,
-                          reversing: metrics.reversingCount - baselineMetrics.reversingCount,
-                          queue_seconds:
-                            metrics.totalQueueSeconds - baselineMetrics.totalQueueSeconds,
-                          service_queue_seconds:
-                            metrics.totalServiceQueueSeconds -
-                            baselineMetrics.totalServiceQueueSeconds,
-                          worker_proximity_events:
-                            metrics.workerVehicleProximityEvents -
-                            baselineMetrics.workerVehicleProximityEvents,
-                          crane_violations:
-                            metrics.craneZoneViolations - baselineMetrics.craneZoneViolations,
-                          vehicle_overlap_events:
-                            metrics.vehicleOverlapEvents - baselineMetrics.vehicleOverlapEvents,
-                          average_turnaround_seconds:
-                            metrics.averageTruckTurnaroundSeconds -
-                            baselineMetrics.averageTruckTurnaroundSeconds,
-                          pour_idle_seconds:
-                            metrics.pourIdleSeconds - baselineMetrics.pourIdleSeconds,
+                        focus: {
+                          targetId: focusEpisode.entityIds[0] ?? rehearsed.value.id,
+                          pointMm: focusEpisode.focus,
                         },
                       }),
-                },
-              });
-            },
-          );
-        case "request_plan_review":
-          return this.executeMutation(
-            invocation,
-            RequestPlanReviewBodySchema,
-            async (engine, body, metadata) => {
-              const mapped = mapRequestReview(body);
-              const exact = activeProposalExact(
-                engine,
-                mapped.proposalId,
-                mapped.expectedProposalRevision,
-              );
-              if (!exact.ok) return exact;
-              const candidate = currentContext(engine, AGENT_ACTOR_ID).candidateRehearsal;
-              if (candidate === undefined) {
-                return failure({ code: "rehearsal_required", reason: "missing" });
-              }
-              if (candidate.id !== mapped.rehearsalId) {
-                return failure({
-                  code: "not_found",
-                  resource: "current_rehearsal",
-                  id: mapped.rehearsalId,
+                  details: {
+                    robustness: projectCompactRobustnessEvidence(rehearsed.value),
+                  },
                 });
-              }
-              const requested = await engine.requestReview({
-                actorId: AGENT_ACTOR_ID,
-                expectedWorldRevision: mapped.expectedWorldRevision,
-                expectedPlanRevision: mapped.expectedPlanRevision,
-                occurredAt: metadata.occurredAt,
-                note: mapped.note,
-              });
-              if (!requested.ok) return requested;
-              return success({
-                status: "review_requested",
-                summary: `Requested superintendent review for exact W${requested.value.worldRevision}/P${requested.value.planRevision}.`,
-                proposalId: exact.value.proposal.id,
-                proposalRevision: exact.value.proposal.plan.revision,
-                rehearsalId: requested.value.rehearsalArtifactId,
-                reviewRequestId: requested.value.id,
-                nextAction: "The superintendent must review and approve this exact fingerprint.",
-              });
-            },
-          );
-        case "undo_agent_change":
-          return this.executeMutation(
-            invocation,
-            UndoAgentChangeBodySchema,
-            async (engine, body, metadata) => {
-              const mapped = mapUndoAgentChange(body);
-              const context = currentContext(engine, AGENT_ACTOR_ID);
-              if (context.activeProposal?.proposal.id !== mapped.proposalId) {
-                return failure({ code: "not_found", resource: "proposal", id: mapped.proposalId });
-              }
-              const undone = await engine.undoLatest({
-                actorId: AGENT_ACTOR_ID,
-                expectedWorldRevision: mapped.expectedWorldRevision,
-                expectedPlanRevision: mapped.expectedPlanRevision,
-                occurredAt: metadata.occurredAt,
-                targetActivityId: mapped.targetActivityId,
-                reason: mapped.reason,
-              });
-              if (!undone.ok) return undone;
-              return success({
-                status: "agent_change_undone",
-                summary: `Compensated ${undone.value.compensatedActivityId} exactly as P${undone.value.restoredAsRevision}.`,
-                affectedIds: [undone.value.compensatedActivityId],
-                nextAction: "Read the live state before making another proposal.",
-              });
-            },
-          );
-        case "human_locked_world_event":
-          return this.executeMutation(
-            invocation,
-            HumanLockedWorldEventBodySchema,
-            async (engine, body, metadata) => {
-              const mapped = await mapHumanWorldEvent(body, HUMAN_ACTOR_ID, metadata.occurredAt);
-              const changed = await engine.applyWorldEvent({
-                actorId: HUMAN_ACTOR_ID,
-                expectedWorldRevision: mapped.event.expectedWorldRevision,
-                expectedPlanRevision: mapped.expectedPlanRevision,
-                occurredAt: metadata.occurredAt,
-                eventId: mapped.event.id,
-                summary: mapped.event.summary,
-                changes: mapped.event.changes,
-              });
-              if (!changed.ok) return changed;
-              return success({
-                status: "world_changed",
-                summary: `${changed.value.reason} Live state is now W${changed.value.revision}; P${engine.plan.revision} must be rechecked.`,
-                ...(changed.value.sourceEvent === undefined
-                  ? {}
-                  : {
-                      affectedIds: changed.value.sourceEvent.changes.map(
-                        (change) => change.constraintId,
-                      ),
-                    }),
-                nextAction:
-                  "The agent must read W again and rebuild its proposal before rehearsal.",
-              });
-            },
-          );
-        case "human_approve_plan":
-          return this.executeMutation(
-            invocation,
-            HumanApprovePlanBodySchema,
-            async (engine, body, metadata) => {
-              const mapped = mapGrantApproval(body);
-              const approved = await engine.grantApproval({
-                actorId: HUMAN_ACTOR_ID,
-                expectedWorldRevision: mapped.expectedWorldRevision,
-                expectedPlanRevision: mapped.expectedPlanRevision,
-                occurredAt: metadata.occurredAt,
-                requestId: mapped.requestId,
-                note: mapped.note,
-              });
-              if (!approved.ok) return approved;
-              const briefing = await engine.generateBriefing({
-                actorId: HUMAN_ACTOR_ID,
-                expectedWorldRevision: mapped.expectedWorldRevision,
-                expectedPlanRevision: mapped.expectedPlanRevision,
-                occurredAt: metadata.occurredAt,
-              });
-              if (!briefing.ok) {
-                throw new Error(
-                  `Approved plan could not generate its briefing: ${briefing.error.code}`,
+              },
+            );
+          case "ask_field_question":
+            return this.executeMutation(
+              invocation,
+              AskFieldQuestionBodySchema,
+              async (engine, body, metadata) => {
+                const mapped = mapAskFieldQuestion(currentContext(engine, AGENT_ACTOR_ID), body);
+                if (!mapped.ok) return mapped;
+                const asked = await engine.askFieldQuestion({
+                  actorId: AGENT_ACTOR_ID,
+                  expectedWorldRevision: mapped.value.expectedWorldRevision,
+                  expectedPlanRevision: mapped.value.expectedPlanRevision,
+                  occurredAt: metadata.occurredAt,
+                  questionKind: mapped.value.questionKind,
+                  targetId: mapped.value.targetId,
+                  question: mapped.value.question,
+                });
+                if (!asked.ok) return asked;
+                return success({
+                  status: "field_question_asked",
+                  summary: `Asked the superintendent to confirm ${asked.value.targetName} at exact W${asked.value.worldRevision}/P${asked.value.planRevision}.`,
+                  affectedIds: [asked.value.id, asked.value.targetId],
+                  nextAction:
+                    "Wait for the superintendent's typed answer; the agent cannot answer or commit field truth.",
+                  focus: { targetId: asked.value.targetId, pointMm: asked.value.position },
+                  details: {
+                    field_question: {
+                      id: asked.value.id,
+                      kind: asked.value.kind,
+                      target_id: asked.value.targetId,
+                      target_name: asked.value.targetName,
+                      status: asked.value.status,
+                      allowed_answers: toSiteWireValue(asked.value.allowedAnswers),
+                    },
+                  },
+                });
+              },
+            );
+          case "request_plan_review":
+            return this.executeMutation(
+              invocation,
+              RequestPlanReviewBodySchema,
+              async (engine, body, metadata) => {
+                const mapped = mapRequestReview(body);
+                const exact = activeProposalExact(
+                  engine,
+                  mapped.proposalId,
+                  mapped.expectedProposalRevision,
                 );
-              }
-              return success({
-                status: "plan_approved",
-                summary: `Maya Chen approved exact W${approved.value.worldRevision}/P${approved.value.planRevision}; briefing ${briefing.value.id} is ready.`,
-                approvalId: approved.value.id,
-                briefingId: briefing.value.id,
-                rehearsalId: approved.value.rehearsalArtifactId,
-                nextAction: "Open the shift briefing or use exact undo if field conditions change.",
-              });
-            },
-          );
-        case "human_exact_undo":
-          return this.executeMutation(
-            invocation,
-            HumanExactUndoBodySchema,
-            async (engine, body, metadata) => {
-              const mapped = mapHumanUndo(body);
-              const undone = await engine.undoLatest({
-                actorId: HUMAN_ACTOR_ID,
-                expectedWorldRevision: mapped.expectedWorldRevision,
-                expectedPlanRevision: mapped.expectedPlanRevision,
-                occurredAt: metadata.occurredAt,
-                targetActivityId: mapped.targetActivityId,
-                reason: mapped.reason,
-              });
-              if (!undone.ok) return undone;
-              return success({
-                status: "change_undone",
-                summary: `Restored ${undone.value.kind} revision ${undone.value.restoredFromRevision} exactly as revision ${undone.value.restoredAsRevision}.`,
-                affectedIds: [undone.value.compensatedActivityId],
-                nextAction: "Read the live room because the revision changed during compensation.",
-              });
-            },
-          );
+                if (!exact.ok) return exact;
+                const candidate = currentContext(engine, AGENT_ACTOR_ID).candidateRehearsal;
+                if (candidate === undefined) {
+                  return failure({ code: "rehearsal_required", reason: "missing" });
+                }
+                if (candidate.id !== mapped.rehearsalId) {
+                  return failure({
+                    code: "not_found",
+                    resource: "current_rehearsal",
+                    id: mapped.rehearsalId,
+                  });
+                }
+                const requested = await engine.requestReview({
+                  actorId: AGENT_ACTOR_ID,
+                  expectedWorldRevision: mapped.expectedWorldRevision,
+                  expectedPlanRevision: mapped.expectedPlanRevision,
+                  occurredAt: metadata.occurredAt,
+                  note: mapped.note,
+                });
+                if (!requested.ok) return requested;
+                return success({
+                  status: "review_requested",
+                  summary: `Requested superintendent review for exact W${requested.value.worldRevision}/P${requested.value.planRevision}.`,
+                  proposalId: exact.value.proposal.id,
+                  proposalRevision: exact.value.proposal.plan.revision,
+                  rehearsalId: requested.value.rehearsalArtifactId,
+                  reviewRequestId: requested.value.id,
+                  nextAction: "The superintendent must review and approve this exact fingerprint.",
+                });
+              },
+            );
+          case "undo_agent_change":
+            return this.executeMutation(
+              invocation,
+              UndoAgentChangeBodySchema,
+              async (engine, body, metadata) => {
+                const mapped = mapUndoAgentChange(body);
+                const context = currentContext(engine, AGENT_ACTOR_ID);
+                if (context.activeProposal?.proposal.id !== mapped.proposalId) {
+                  return failure({
+                    code: "not_found",
+                    resource: "proposal",
+                    id: mapped.proposalId,
+                  });
+                }
+                const undone = await engine.undoLatest({
+                  actorId: AGENT_ACTOR_ID,
+                  expectedWorldRevision: mapped.expectedWorldRevision,
+                  expectedPlanRevision: mapped.expectedPlanRevision,
+                  occurredAt: metadata.occurredAt,
+                  targetActivityId: mapped.targetActivityId,
+                  reason: mapped.reason,
+                });
+                if (!undone.ok) return undone;
+                return success({
+                  status: "agent_change_undone",
+                  summary: `Compensated ${undone.value.compensatedActivityId} exactly as P${undone.value.restoredAsRevision}.`,
+                  affectedIds: [undone.value.compensatedActivityId],
+                  nextAction: "Read the live state before making another proposal.",
+                });
+              },
+            );
+          case "human_locked_world_event":
+            return this.executeMutation(
+              invocation,
+              HumanLockedWorldEventBodySchema,
+              async (engine, body, metadata) => {
+                const mapped = await mapHumanWorldEvent(body, HUMAN_ACTOR_ID, metadata.occurredAt);
+                const changed = await engine.applyWorldEvent({
+                  actorId: HUMAN_ACTOR_ID,
+                  expectedWorldRevision: mapped.event.expectedWorldRevision,
+                  expectedPlanRevision: mapped.expectedPlanRevision,
+                  occurredAt: metadata.occurredAt,
+                  eventId: mapped.event.id,
+                  summary: mapped.event.summary,
+                  changes: mapped.event.changes,
+                });
+                if (!changed.ok) return changed;
+                return success({
+                  status: "world_changed",
+                  summary: `${changed.value.reason} Live state is now W${changed.value.revision}; P${engine.plan.revision} must be rechecked.`,
+                  ...(changed.value.sourceEvent === undefined
+                    ? {}
+                    : {
+                        affectedIds: changed.value.sourceEvent.changes.map(
+                          (change) => change.constraintId,
+                        ),
+                      }),
+                  nextAction:
+                    "The agent must read W again and rebuild its proposal before rehearsal.",
+                });
+              },
+            );
+          case "human_answer_field_question":
+            return this.executeMutation(
+              invocation,
+              HumanAnswerFieldQuestionBodySchema,
+              async (engine, body, metadata) => {
+                const mapped = mapAnswerFieldQuestion(body);
+                const answered = await engine.answerFieldQuestion({
+                  actorId: HUMAN_ACTOR_ID,
+                  expectedWorldRevision: mapped.expectedWorldRevision,
+                  expectedPlanRevision: mapped.expectedPlanRevision,
+                  occurredAt: metadata.occurredAt,
+                  questionId: mapped.questionId,
+                  answer: mapped.answer,
+                });
+                if (!answered.ok) return answered;
+                const answer = answered.value.answer;
+                if (answer === undefined) {
+                  throw new Error("The committed field answer did not include its world evidence.");
+                }
+                return success({
+                  status: "field_truth_locked",
+                  summary: `Locked superintendent field truth for ${answered.value.targetName}; live state advanced to W${answer.worldRevision}.`,
+                  affectedIds: [
+                    answered.value.id,
+                    answered.value.targetId,
+                    `constraint-${answered.value.id}`,
+                  ],
+                  nextAction:
+                    "The agent must reread the new world, compose a fresh route, and rehearse again.",
+                  focus: { targetId: answered.value.targetId, pointMm: answered.value.position },
+                  details: {
+                    field_question: {
+                      id: answered.value.id,
+                      kind: answered.value.kind,
+                      target_id: answered.value.targetId,
+                      target_name: answered.value.targetName,
+                      status: answered.value.status,
+                      answer_world_revision: answer.worldRevision,
+                      world_event_id: answer.worldEventId,
+                    },
+                  },
+                });
+              },
+            );
+          case "human_approve_plan":
+            return this.executeMutation(
+              invocation,
+              HumanApprovePlanBodySchema,
+              async (engine, body, metadata) => {
+                const mapped = mapGrantApproval(body);
+                const approved = await engine.grantApproval({
+                  actorId: HUMAN_ACTOR_ID,
+                  expectedWorldRevision: mapped.expectedWorldRevision,
+                  expectedPlanRevision: mapped.expectedPlanRevision,
+                  occurredAt: metadata.occurredAt,
+                  requestId: mapped.requestId,
+                  note: mapped.note,
+                });
+                if (!approved.ok) return approved;
+                const briefing = await engine.generateBriefing({
+                  actorId: HUMAN_ACTOR_ID,
+                  expectedWorldRevision: mapped.expectedWorldRevision,
+                  expectedPlanRevision: mapped.expectedPlanRevision,
+                  occurredAt: metadata.occurredAt,
+                });
+                if (!briefing.ok) {
+                  throw new Error(
+                    `Approved plan could not generate its briefing: ${briefing.error.code}`,
+                  );
+                }
+                return success({
+                  status: "plan_approved",
+                  summary: `Maya Chen approved exact W${approved.value.worldRevision}/P${approved.value.planRevision}; briefing ${briefing.value.id} is ready.`,
+                  approvalId: approved.value.id,
+                  briefingId: briefing.value.id,
+                  rehearsalId: approved.value.rehearsalArtifactId,
+                  nextAction:
+                    "Open the shift briefing or use exact undo if field conditions change.",
+                });
+              },
+            );
+          case "human_exact_undo":
+            return this.executeMutation(
+              invocation,
+              HumanExactUndoBodySchema,
+              async (engine, body, metadata) => {
+                const mapped = mapHumanUndo(body);
+                const undone = await engine.undoLatest({
+                  actorId: HUMAN_ACTOR_ID,
+                  expectedWorldRevision: mapped.expectedWorldRevision,
+                  expectedPlanRevision: mapped.expectedPlanRevision,
+                  occurredAt: metadata.occurredAt,
+                  targetActivityId: mapped.targetActivityId,
+                  reason: mapped.reason,
+                });
+                if (!undone.ok) return undone;
+                return success({
+                  status: "change_undone",
+                  summary: `Restored ${undone.value.kind} revision ${undone.value.restoredFromRevision} exactly as revision ${undone.value.restoredAsRevision}.`,
+                  affectedIds: [undone.value.compensatedActivityId],
+                  nextAction:
+                    "Read the live room because the revision changed during compensation.",
+                });
+              },
+            );
+        }
+      } catch (error) {
+        const failure = this.integrityFailure(error);
+        if (failure !== undefined) return failure;
+        throw error;
       }
     });
+    try {
+      return await queued;
+    } catch (error) {
+      const failure = this.integrityFailure(error);
+      if (failure !== undefined) return failure;
+      throw error;
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -1604,27 +2157,49 @@ export class SiteRoom extends DurableObject<Env> {
     }
     const parsed = SiteRoomIdSchema.safeParse(roomId);
     if (!parsed.success) return new Response("Not found", { status: 404 });
-    const provisioned = await this.enqueue(async () => this.roomProvisioned(parsed.data));
-    if (!provisioned) {
-      return new Response("Open this workspace in Shiftscape before connecting to its stream.", {
-        status: 409,
-      });
-    }
-    const pair = new WebSocketPair();
-    const [client, server] = Object.values(pair);
-    if (client === undefined || server === undefined) {
-      return new Response("WebSocket initialization failed", { status: 500 });
-    }
-    server.serializeAttachment({ roomId: parsed.data });
-    this.ctx.acceptWebSocket(server);
-    return new Response(null, { status: 101, webSocket: client });
+    return this.enqueue(async () => {
+      if (!this.roomProvisioned(parsed.data)) {
+        return new Response("Open this workspace in Shiftscape before connecting to its stream.", {
+          status: 409,
+        });
+      }
+      const requestedRole: SiteStreamRole =
+        request.headers.get(SITE_STREAM_ROLE_HEADER) === "human" ? "human" : "agent";
+      const activeStreams = this.ctx.getWebSockets();
+      const activeAgentStreams = activeStreams.filter(
+        (webSocket) => siteRoomStreamRole(webSocket) === "agent",
+      ).length;
+      if (siteRoomStreamCapacityReached(activeStreams.length, requestedRole, activeAgentStreams)) {
+        return new Response("This workspace already has the maximum number of live views.", {
+          status: 429,
+          headers: { "Retry-After": "30" },
+        });
+      }
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      if (client === undefined || server === undefined) {
+        return new Response("WebSocket initialization failed", { status: 500 });
+      }
+      const attachment: SiteRoomStreamAttachment = { roomId: parsed.data, role: requestedRole };
+      server.serializeAttachment(attachment);
+      this.ctx.acceptWebSocket(server);
+      const responseHeaders = new Headers();
+      const requestedProtocol = request.headers.get("Sec-WebSocket-Protocol");
+      if (requestedRole === "human" && requestedProtocol !== null) {
+        responseHeaders.set("Sec-WebSocket-Protocol", requestedProtocol);
+      }
+      return new Response(null, { status: 101, webSocket: client, headers: responseHeaders });
+    });
   }
 
   webSocketMessage(webSocket: WebSocket): void {
     webSocket.close(1008, "The site-room stream is server-to-client only.");
   }
 
-  webSocketClose(webSocket: WebSocket, code: number, reason: string): void {
-    webSocket.close(code, reason);
+  webSocketClose(...reportedClose: [WebSocket, number, string]): void {
+    void reportedClose;
+    // The hibernation callback reports a socket that has already closed. In particular,
+    // peer disconnects can report reserved code 1006, which must never be sent in a close
+    // frame. Cleanup is owned by the runtime, so there is nothing to echo back here.
   }
 }

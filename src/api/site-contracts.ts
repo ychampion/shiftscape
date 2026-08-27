@@ -3,6 +3,8 @@ import type {
   PlanRevisionRecord,
   ProposalRecord,
   RehearsalArtifact,
+  RobustnessArtifact,
+  FieldQuestion,
   ReversibleRoomChange,
   ReviewRequest,
   RoomActivity,
@@ -45,6 +47,8 @@ export type SitePlanRevisionContract = SnakeCaseDeep<PlanRevisionRecord>;
 export type SiteProposalContract = SnakeCaseDeep<ProposalRecord>;
 export type SiteProposalFreshnessContract = SnakeCaseDeep<ProposalFreshness>;
 export type SiteRehearsalContract = SnakeCaseDeep<RehearsalArtifact>;
+export type SiteRobustnessContract = SnakeCaseDeep<RobustnessArtifact>;
+export type SiteFieldQuestionContract = SnakeCaseDeep<FieldQuestion>;
 export type SiteApprovalContract = SnakeCaseDeep<PlanApproval>;
 export type SiteReviewRequestContract = SnakeCaseDeep<ReviewRequest>;
 export type SiteReversibleChangeContract = SnakeCaseDeep<ReversibleRoomChange>;
@@ -70,6 +74,9 @@ export interface SiteFullContext extends SiteContextHead {
   readonly baseline_plan?: SitePlanRevisionContract;
   readonly baseline_rehearsal?: SiteRehearsalContract;
   readonly candidate_rehearsal?: SiteRehearsalContract;
+  readonly current_robustness?: SiteRobustnessContract;
+  readonly field_questions: readonly SiteFieldQuestionContract[];
+  readonly pending_field_question?: SiteFieldQuestionContract;
   readonly current_review_request?: SiteReviewRequestContract;
   readonly current_approval?: SiteApprovalContract;
   readonly latest_reversible_change?: SiteReversibleChangeContract;
@@ -104,10 +111,11 @@ export interface SiteApiClientOptions {
   readonly basePath?: string;
   readonly humanCapability?: string;
   readonly fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
-  readonly webSocket?: (url: string) => WebSocket;
+  readonly webSocket?: (url: string, protocols?: string | readonly string[]) => WebSocket;
 }
 
 export const HUMAN_SITE_CAPABILITY_HEADER = "X-Shiftscape-Human-Capability";
+export const HUMAN_SITE_STREAM_PROTOCOL_PREFIX = "shiftscape-human.";
 
 export interface SiteRoomChangedMessage {
   readonly type: "room_changed";
@@ -169,6 +177,25 @@ export interface HumanApprovePlanInput extends HumanSiteMutationInput {
 export interface HumanExactUndoInput extends HumanSiteMutationInput {
   readonly target_activity_id: string;
   readonly reason: string;
+}
+
+export type HumanFieldQuestionAnswer =
+  | {
+      readonly kind: "ground_condition";
+      readonly condition:
+        "paved" | "compacted" | "firm" | "gravel" | "soft" | "waterlogged" | "unstable";
+      readonly vehicle_access: "open" | "closed";
+      readonly note: string;
+    }
+  | {
+      readonly kind: "gate_availability";
+      readonly state: "open" | "closed";
+      readonly note: string;
+    };
+
+export interface HumanAnswerFieldQuestionInput extends HumanSiteMutationInput {
+  readonly question_id: string;
+  readonly answer: HumanFieldQuestionAnswer;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

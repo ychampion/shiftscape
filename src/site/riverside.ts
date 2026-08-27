@@ -1,9 +1,14 @@
 import {
   applyWorldEvent,
+  compileRoute,
+  deriveRequiredGateReleaseControl,
   distanceMm,
   type AppliedWorldEvent,
+  type CompiledSiteRoute,
+  type MovementGraph,
   type PlanProposal,
   type PointMm,
+  type RouteCompositionInput,
   type ShiftPlan,
   type SiteRoute,
   type SiteWorld,
@@ -29,6 +34,7 @@ const baselineRoute: SiteRoute = {
   id: "route-gate-a-baseline",
   name: "Gate A crossing route",
   entryGateId: "gate-a",
+  exitGateId: "gate-a",
   nominalSpeedMmPerSecond: 500,
   reverseSegmentIndexes: [4, 6],
   points: [
@@ -44,42 +50,285 @@ const baselineRoute: SiteRoute = {
   ],
 };
 
-const gateBRoute: SiteRoute = {
+export const riversideGateBRouteComposition: RouteCompositionInput = {
   id: "route-gate-b-north-loop",
   name: "Gate B north perimeter loop",
-  entryGateId: "gate-b",
-  nominalSpeedMmPerSecond: 500,
-  reverseSegmentIndexes: [],
-  points: [
-    p(105, 65),
-    p(105, 80),
-    p(45, 80),
-    p(42, 58),
-    p(56, 45),
-    p(42, 45),
-    p(45, 75),
-    p(105, 75),
-    p(105, 65),
+  edgeIds: [
+    "edge-b-enter-north",
+    "edge-b-north-west",
+    "edge-b-drop-south",
+    "edge-b-service-in",
+    "edge-b-service-out",
+    "edge-b-return-north",
+    "edge-b-return-east",
+    "edge-b-exit",
   ],
 };
 
-const recoveredRoute: SiteRoute = {
+export const riversideGateARouteComposition: RouteCompositionInput = {
   id: "route-gate-a-recovered-loop",
   name: "Gate A north-in, south-out loop",
-  entryGateId: "gate-a",
-  nominalSpeedMmPerSecond: 500,
-  reverseSegmentIndexes: [],
-  points: [
-    p(0, 15),
-    p(15, 15),
-    p(15, 70),
-    p(45, 70),
-    p(50, 52),
-    p(56, 45),
-    p(40, 42),
-    p(20, 42),
-    p(15, 15),
-    p(0, 15),
+  edgeIds: [
+    "edge-a-enter",
+    "edge-a-north",
+    "edge-a-upper-east",
+    "edge-a-drop",
+    "edge-a-service-in",
+    "edge-a-service-out",
+    "edge-a-west",
+    "edge-a-return-south",
+    "edge-a-exit",
+  ],
+};
+
+const movementGraph: MovementGraph = {
+  id: "movement-graph-riverside-v1",
+  maximumTurnAngleDegrees: 150,
+  nodes: [
+    { id: "node-gate-a", name: "Gate A", kind: "gate", point: p(0, 15), gateId: "gate-a" },
+    { id: "node-a-entry", name: "Gate A entry apron", kind: "junction", point: p(15, 15) },
+    { id: "node-a-north", name: "North-west turn", kind: "junction", point: p(15, 70) },
+    { id: "node-a-upper-east", name: "North staging turn", kind: "junction", point: p(45, 70) },
+    { id: "node-a-drop", name: "Pour approach", kind: "junction", point: p(50, 52) },
+    { id: "node-service", name: "Mixer discharge point", kind: "service", point: p(56, 45) },
+    { id: "node-a-service-out", name: "South staging turn", kind: "junction", point: p(40, 42) },
+    { id: "node-a-west", name: "West return", kind: "junction", point: p(20, 42) },
+    { id: "node-gate-b", name: "Gate B", kind: "gate", point: p(105, 65), gateId: "gate-b" },
+    { id: "node-b-north", name: "Gate B north turn", kind: "junction", point: p(105, 80) },
+    {
+      id: "node-b-north-west",
+      name: "North perimeter west turn",
+      kind: "junction",
+      point: p(45, 80),
+    },
+    { id: "node-b-drop", name: "North staging approach", kind: "junction", point: p(42, 58) },
+    { id: "node-b-service-out", name: "Gate B discharge exit", kind: "junction", point: p(42, 45) },
+    { id: "node-b-return-north", name: "Gate B return north", kind: "junction", point: p(45, 75) },
+    { id: "node-b-return-east", name: "Gate B return east", kind: "junction", point: p(105, 75) },
+  ],
+  edges: [
+    {
+      id: "edge-a-enter",
+      name: "Gate A entry",
+      fromNodeId: "node-gate-a",
+      toNodeId: "node-a-entry",
+      controlPoints: [],
+      widthMm: 7_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-a-north",
+      name: "Gate A north leg",
+      fromNodeId: "node-a-entry",
+      toNodeId: "node-a-north",
+      controlPoints: [],
+      widthMm: 7_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-a-upper-east",
+      name: "North staging east leg",
+      fromNodeId: "node-a-north",
+      toNodeId: "node-a-upper-east",
+      controlPoints: [],
+      widthMm: 7_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-a-drop",
+      name: "North staging descent",
+      fromNodeId: "node-a-upper-east",
+      toNodeId: "node-a-drop",
+      controlPoints: [],
+      widthMm: 7_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-a-service-in",
+      name: "Gate A discharge approach",
+      fromNodeId: "node-a-drop",
+      toNodeId: "node-service",
+      controlPoints: [],
+      widthMm: 7_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-a-service-out",
+      name: "Gate A discharge exit",
+      fromNodeId: "node-service",
+      toNodeId: "node-a-service-out",
+      controlPoints: [],
+      widthMm: 7_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-a-west",
+      name: "Gate A west return",
+      fromNodeId: "node-a-service-out",
+      toNodeId: "node-a-west",
+      controlPoints: [],
+      widthMm: 7_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-a-return-south",
+      name: "Gate A south return",
+      fromNodeId: "node-a-west",
+      toNodeId: "node-a-entry",
+      controlPoints: [],
+      widthMm: 7_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-a-exit",
+      name: "Gate A exit",
+      fromNodeId: "node-a-entry",
+      toNodeId: "node-gate-a",
+      controlPoints: [],
+      widthMm: 7_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-b-enter-north",
+      name: "Gate B north entry",
+      fromNodeId: "node-gate-b",
+      toNodeId: "node-b-north",
+      controlPoints: [],
+      widthMm: 6_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-b-north-west",
+      name: "North perimeter west leg",
+      fromNodeId: "node-b-north",
+      toNodeId: "node-b-north-west",
+      controlPoints: [],
+      widthMm: 6_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-b-drop-south",
+      name: "North perimeter descent",
+      fromNodeId: "node-b-north-west",
+      toNodeId: "node-b-drop",
+      controlPoints: [],
+      widthMm: 6_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-b-service-in",
+      name: "Gate B discharge approach",
+      fromNodeId: "node-b-drop",
+      toNodeId: "node-service",
+      controlPoints: [],
+      widthMm: 6_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-b-service-out",
+      name: "Gate B discharge exit",
+      fromNodeId: "node-service",
+      toNodeId: "node-b-service-out",
+      controlPoints: [],
+      widthMm: 6_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-b-return-north",
+      name: "Gate B west return",
+      fromNodeId: "node-b-service-out",
+      toNodeId: "node-b-return-north",
+      controlPoints: [],
+      widthMm: 6_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-b-return-east",
+      name: "Gate B east return",
+      fromNodeId: "node-b-return-north",
+      toNodeId: "node-b-return-east",
+      controlPoints: [],
+      widthMm: 6_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-b-exit",
+      name: "Gate B exit",
+      fromNodeId: "node-b-return-east",
+      toNodeId: "node-gate-b",
+      controlPoints: [],
+      widthMm: 6_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-b-crane-shortcut",
+      name: "Unsafe crane shortcut",
+      fromNodeId: "node-b-north-west",
+      toNodeId: "node-service",
+      controlPoints: [p(75, 60)],
+      widthMm: 6_000,
+      nominalSpeedMmPerSecond: 500,
+      traversal: "forward",
+    },
+    {
+      id: "edge-b-narrow-shortcut",
+      name: "Narrow staging shortcut",
+      fromNodeId: "node-b-drop",
+      toNodeId: "node-service",
+      controlPoints: [],
+      widthMm: 2_500,
+      nominalSpeedMmPerSecond: 350,
+      traversal: "forward",
+    },
+  ],
+  groundRegions: [
+    {
+      id: "ground-west-hardstanding",
+      name: "West site hardstanding",
+      polygon: {
+        id: "ground-west-hardstanding-polygon",
+        points: [p(0, 0), p(100, 0), p(100, 85), p(0, 85)],
+      },
+      condition: "compacted",
+      vehicleAccess: "open",
+    },
+    {
+      id: "ground-east-frontage",
+      name: "East paved frontage",
+      polygon: {
+        id: "ground-east-frontage-polygon",
+        points: [p(100, 0), p(112, 0), p(112, 85), p(100, 85)],
+      },
+      condition: "paved",
+      vehicleAccess: "open",
+    },
+    {
+      id: "ground-soft-utility-cut",
+      name: "Soft utility excavation ground",
+      polygon: {
+        id: "ground-soft-utility-cut-polygon",
+        points: [p(62, 21), p(76, 21), p(76, 35), p(62, 35)],
+      },
+      condition: "soft",
+      vehicleAccess: "closed",
+    },
   ],
 };
 
@@ -111,7 +360,8 @@ export function createRiversideWorld(): SiteWorld {
         entryHeadwaySeconds: 50,
       },
     ],
-    routes: [baselineRoute, gateBRoute, recoveredRoute],
+    routes: [baselineRoute],
+    movementGraph,
     zones: [
       {
         id: "zone-site",
@@ -287,16 +537,24 @@ export function createRiversideWorld(): SiteWorld {
 }
 
 function movementsFor(
-  route: SiteRoute,
+  route: SiteRoute | CompiledSiteRoute,
   arrivals: readonly number[],
-  serviceVertexIndex: number,
+  serviceVertexIndex?: number,
 ): ShiftPlan["movements"] {
+  const serviceAtDistanceMm =
+    "serviceAtDistanceMm" in route
+      ? route.serviceAtDistanceMm
+      : serviceVertexIndex === undefined
+        ? (() => {
+            throw new Error(`Issued route ${route.id} requires a service vertex index.`);
+          })()
+        : distanceToVertex(route, serviceVertexIndex);
   return arrivals.map((scheduledArrivalSecond, index) => ({
     id: `movement-${index + 1}-${route.id}`,
     truckId: `truck-0${index + 1}`,
     routeId: route.id,
     scheduledArrivalSecond,
-    serviceAtDistanceMm: distanceToVertex(route, serviceVertexIndex),
+    serviceAtDistanceMm,
     serviceDwellSeconds: 480,
   }));
 }
@@ -305,12 +563,24 @@ export const riversideBaselinePlan: ShiftPlan = {
   id: "plan-riverside-baseline-r4",
   title: "Issued pour sequence · revision 4",
   revision: 4,
+  composedRoutes: [],
   movements: movementsFor(
     baselineRoute,
     [1_800, 2_100, 2_400, 2_700, 3_000, 3_300, 3_600, 3_900],
     5,
   ),
 };
+
+const openingWorldForCompilation = createRiversideWorld();
+const candidateGateReleaseControl = deriveRequiredGateReleaseControl(openingWorldForCompilation);
+export const riversideGateBCompiledRoute = compileRoute(
+  openingWorldForCompilation,
+  riversideGateBRouteComposition,
+);
+export const riversideGateACompiledRoute = compileRoute(
+  openingWorldForCompilation,
+  riversideGateARouteComposition,
+);
 
 export const riversideGateBProposal: PlanProposal = {
   id: "proposal-gate-b-north-loop",
@@ -322,10 +592,11 @@ export const riversideGateBProposal: PlanProposal = {
     id: "plan-gate-b-north-loop",
     title: "Gate B north-perimeter sequence",
     revision: 5,
+    composedRoutes: [riversideGateBCompiledRoute],
+    gateReleaseControl: candidateGateReleaseControl,
     movements: movementsFor(
-      gateBRoute,
+      riversideGateBCompiledRoute,
       [1_800, 2_304, 2_808, 3_312, 3_816, 4_320, 4_824, 5_328],
-      4,
     ),
   },
   rationale: [
@@ -378,10 +649,11 @@ export const riversideRecoveredProposal: PlanProposal = {
     id: "plan-gate-a-recovered-loop",
     title: "Gate A protected-loop sequence",
     revision: 6,
+    composedRoutes: [riversideGateACompiledRoute],
+    gateReleaseControl: candidateGateReleaseControl,
     movements: movementsFor(
-      recoveredRoute,
+      riversideGateACompiledRoute,
       [1_800, 2_304, 2_808, 3_312, 3_816, 4_320, 4_824, 5_328],
-      5,
     ),
   },
   rationale: [

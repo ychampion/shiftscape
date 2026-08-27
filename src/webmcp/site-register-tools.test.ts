@@ -33,10 +33,13 @@ const successResult: SiteToolResult = {
 function createApi(result: SiteToolResult = successResult): SiteToolApi {
   return {
     readSiteState: vi.fn(async () => result),
+    inspectMovementGraph: vi.fn(async () => result),
     createPourProposal: vi.fn(async () => result),
     revisePourProposal: vi.fn(async () => result),
     runPourRehearsal: vi.fn(async () => result),
+    runRobustnessRehearsal: vi.fn(async () => result),
     focusRehearsalEvent: vi.fn(async () => result),
+    askFieldQuestion: vi.fn(async () => result),
     requestPlanReview: vi.fn(async () => result),
     readShiftBriefing: vi.fn(async () => result),
     undoAgentChange: vi.fn(async () => result),
@@ -45,6 +48,7 @@ function createApi(result: SiteToolResult = successResult): SiteToolApi {
 
 function createBridge(present?: (effect: SiteToolUiEffect) => Promise<void>): SiteToolUiBridge {
   return {
+    readPageContext: () => ({ timeline_second: 0, visible_layer: "baseline" }),
     presentToolActivity: vi.fn(async (effect) => {
       await present?.(effect);
     }),
@@ -89,13 +93,13 @@ function visitSchema(
 }
 
 describe("site WebMCP surface", () => {
-  it("registers exactly the eight spatial collaboration tools", async () => {
+  it("registers the complete spatial collaboration tool surface", async () => {
     const { modelContext, registrations } = createModelContext();
     const registration = registerSiteTools(createApi(), createBridge(), { modelContext });
     await registration.ready;
 
     expect(registrations.map(({ tool }) => tool.name)).toEqual(SITE_TOOL_NAMES);
-    expect(registrations).toHaveLength(8);
+    expect(registrations).toHaveLength(SITE_TOOL_NAMES.length);
     expect(registrations.map(({ tool }) => tool.name)).not.toEqual(
       expect.arrayContaining([
         "approve_plan",
@@ -156,7 +160,8 @@ describe("site WebMCP surface", () => {
     for (const forbiddenField of ["point_mm", "points", "polygon", "coordinates", "gate_state"]) {
       expect(planningSchemas).not.toContain(`"${forbiddenField}"`);
     }
-    expect(planningSchemas).toContain('"route_id"');
+    expect(planningSchemas).toContain('"edge_ids"');
+    expect(planningSchemas).not.toContain('"route_id"');
     expect(planningSchemas).toContain('"scheduled_arrival_second"');
     expect(planningSchemas).not.toContain('"service_dwell_seconds"');
     expect(planningSchemas).not.toContain('"set_service_dwell"');
@@ -172,6 +177,8 @@ describe("site WebMCP surface", () => {
       "create_pour_proposal",
       "revise_pour_proposal",
       "run_pour_rehearsal",
+      "run_robustness_rehearsal",
+      "ask_field_question",
       "request_plan_review",
       "undo_agent_change",
     ] as const;
@@ -188,7 +195,11 @@ describe("site WebMCP surface", () => {
   });
 
   it("marks reads accurately and treats camera focus as a view-state change", () => {
-    const readOnlyNames = new Set(["read_site_state", "read_shift_briefing"]);
+    const readOnlyNames = new Set([
+      "read_site_state",
+      "inspect_movement_graph",
+      "read_shift_briefing",
+    ]);
     for (const name of SITE_TOOL_NAMES) {
       expect(SITE_TOOL_METADATA[name].annotations).toEqual({
         readOnlyHint: readOnlyNames.has(name),
@@ -208,10 +219,13 @@ describe("site WebMCP surface", () => {
 
     const routes = [
       ["read_site_state", "readSiteState"],
+      ["inspect_movement_graph", "inspectMovementGraph"],
       ["create_pour_proposal", "createPourProposal"],
       ["revise_pour_proposal", "revisePourProposal"],
       ["run_pour_rehearsal", "runPourRehearsal"],
+      ["run_robustness_rehearsal", "runRobustnessRehearsal"],
       ["focus_rehearsal_event", "focusRehearsalEvent"],
+      ["ask_field_question", "askFieldQuestion"],
       ["request_plan_review", "requestPlanReview"],
       ["read_shift_briefing", "readShiftBriefing"],
       ["undo_agent_change", "undoAgentChange"],
@@ -223,9 +237,13 @@ describe("site WebMCP surface", () => {
       await expect(getTool(registrations, toolName).execute(input, { signal })).resolves.toBe(
         successResult,
       );
-      expect(api[methodName]).toHaveBeenLastCalledWith(input, {
-        signal: expect.any(AbortSignal),
-      });
+      expect(api[methodName]).toHaveBeenLastCalledWith(
+        {
+          ...input,
+          page_context: { timeline_second: 0, visible_layer: "baseline" },
+        },
+        { signal: expect.any(AbortSignal) },
+      );
     }
 
     const effects = vi.mocked(bridge.presentToolActivity).mock.calls.map(([effect]) => effect);
@@ -235,6 +253,77 @@ describe("site WebMCP surface", () => {
         effects.filter((effect) => effect.tool_name === name).map((effect) => effect.phase),
       ).toEqual(["started", "settled"]);
     }
+  });
+
+  it("returns the public top-level robustness projection unchanged", async () => {
+    const robustnessResult: SiteToolResult = {
+      ok: true,
+      status: "robustness_ready",
+      summary: "All bounded operational conditions passed.",
+      world_revision: 13,
+      plan_revision: 6,
+      robustness: {
+        robust: true,
+        passed_scenario_count: 10,
+        scenario_count: 10,
+      },
+    };
+    const { modelContext, registrations } = createModelContext();
+    const registration = registerSiteTools(createApi(robustnessResult), createBridge(), {
+      modelContext,
+    });
+    await registration.ready;
+
+    const result = await getTool(registrations, "run_robustness_rehearsal").execute(
+      {},
+      { signal: new AbortController().signal },
+    );
+
+    expect(result).toBe(robustnessResult);
+    expect(result).toMatchObject({
+      robustness: { robust: true, passed_scenario_count: 10, scenario_count: 10 },
+    });
+    expect(result).not.toHaveProperty("details");
+  });
+
+  it("injects the latest live page context after model argument validation", async () => {
+    const api = createApi();
+    let timelineSecond = 1_740;
+    const bridge: SiteToolUiBridge = {
+      readPageContext: () => ({
+        selection: { id: "ground-north-west", kind: "ground-region" },
+        selected_ground_region_id: "ground-north-west",
+        focused_conflict_id: "hazard-1",
+        timeline_second: timelineSecond,
+        visible_layer: "compare",
+      }),
+      presentToolActivity: vi.fn(async () => undefined),
+    };
+    const { modelContext, registrations } = createModelContext();
+    const registration = registerSiteTools(api, bridge, { modelContext });
+    await registration.ready;
+
+    await getTool(registrations, "read_site_state").execute(
+      {},
+      { signal: new AbortController().signal },
+    );
+    timelineSecond = 1_920;
+    await getTool(registrations, "inspect_movement_graph").execute(
+      { anchor: "selected_ground_region" },
+      { signal: new AbortController().signal },
+    );
+
+    expect(vi.mocked(api.readSiteState).mock.calls.at(-1)?.[0]).toMatchObject({
+      page_context: {
+        selected_ground_region_id: "ground-north-west",
+        timeline_second: 1_740,
+        visible_layer: "compare",
+      },
+    });
+    expect(vi.mocked(api.inspectMovementGraph).mock.calls.at(-1)?.[0]).toMatchObject({
+      anchor: "selected_ground_region",
+      page_context: { timeline_second: 1_920 },
+    });
   });
 
   it("supports documented callbacks and Chrome 151 callbacks that omit options", async () => {
@@ -285,6 +374,29 @@ describe("site WebMCP surface", () => {
 
     releaseSettled?.();
     await expect(pending).resolves.toBe(successResult);
+  });
+
+  it("emits a terminal activity when cancellation lands during started presentation", async () => {
+    const execution = new AbortController();
+    const api = createApi();
+    const bridge = createBridge(async (effect) => {
+      if (effect.phase === "started") execution.abort(new DOMException("Cancelled", "AbortError"));
+    });
+    const { modelContext, registrations } = createModelContext();
+    const registration = registerSiteTools(api, bridge, { modelContext });
+    await registration.ready;
+
+    await expect(
+      getTool(registrations, "read_site_state").execute({}, { signal: execution.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(
+      vi.mocked(bridge.presentToolActivity).mock.calls.map(([effect]) => effect.phase),
+    ).toEqual(["started", "settled"]);
+    expect(vi.mocked(bridge.presentToolActivity).mock.calls.at(-1)?.[0]).toMatchObject({
+      outcome: "error",
+      summary: "The tool request was cancelled before its result could be presented.",
+    });
+    expect(api.readSiteState).not.toHaveBeenCalled();
   });
 
   it("presents a rehearsal as the primary surface while retaining its event focus point", async () => {
@@ -391,6 +503,7 @@ describe("site WebMCP surface", () => {
 
   it("cancels registrations and in-flight API work on disposal", async () => {
     const api = createApi();
+    const bridge = createBridge();
     api.runPourRehearsal = vi.fn(
       (_input, { signal }) =>
         new Promise<SiteToolResult>((_resolve, reject) => {
@@ -398,7 +511,7 @@ describe("site WebMCP surface", () => {
         }),
     );
     const { modelContext, registrations } = createModelContext();
-    const registration = registerSiteTools(api, createBridge(), { modelContext });
+    const registration = registerSiteTools(api, bridge, { modelContext });
     await registration.ready;
     const pending = getTool(registrations, "run_pour_rehearsal").execute(
       {},
@@ -411,6 +524,11 @@ describe("site WebMCP surface", () => {
 
     await expect(pending).rejects.toBeDefined();
     expect(registrations.every(({ options }) => options?.signal?.aborted)).toBe(true);
+    expect(vi.mocked(bridge.presentToolActivity).mock.calls.at(-1)?.[0]).toMatchObject({
+      phase: "settled",
+      outcome: "error",
+      summary: "The tool request was cancelled before its result could be presented.",
+    });
   });
 
   it("is a harmless no-op without document.modelContext", async () => {

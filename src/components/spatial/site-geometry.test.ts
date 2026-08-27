@@ -19,11 +19,17 @@ function conflict(
   return {
     id,
     label: `Conflict ${id}`,
+    hazardKind: "worker_vehicle_proximity",
     position,
     severity,
     startMinute,
     endMinute: startMinute + 2,
     involvedObjectIds: [id],
+    rawEventIds: [`raw-${id}`],
+    peakEventId: `raw-${id}`,
+    eventCount: 1,
+    exposureSeconds: 121,
+    spanSeconds: 121,
     layer,
   };
 }
@@ -53,7 +59,7 @@ describe("spatial presentation geometry", () => {
     expect(minuteLabel(785)).toBe("1:05 PM");
   });
 
-  it("clusters repeated conflict episodes without dropping their exact event records", () => {
+  it("clusters semantic hazard episodes without dropping their raw-evidence references", () => {
     const conflicts = [
       conflict("baseline-1", [1, 1], "baseline", 330),
       conflict("baseline-2", [1.4, 1.2], "baseline", 331, "warning"),
@@ -66,6 +72,9 @@ describe("spatial presentation geometry", () => {
 
     expect(clusters).toHaveLength(2);
     expect(clusters.flatMap((cluster) => cluster.conflicts)).toHaveLength(4);
+    expect(
+      clusters.flatMap((cluster) => cluster.conflicts.flatMap((item) => item.rawEventIds)),
+    ).toEqual(expect.arrayContaining(["raw-baseline-1", "raw-baseline-2", "raw-baseline-3"]));
     expect(clusters.find((cluster) => cluster.primary.id === "baseline-2")).toMatchObject({
       activeCount: 2,
       criticalCount: 2,

@@ -1,6 +1,9 @@
 import type {
+  GroundCondition,
   PlanProposal,
+  PointMm,
   ProposalFreshness,
+  RobustnessReport,
   ShiftPlan,
   SimulationReport,
   SiteWorld,
@@ -65,6 +68,7 @@ export interface ProposalRecord {
   readonly worldDigest: string;
   readonly parentPlanDigest: string;
   readonly proposedPlanDigest: string;
+  readonly recordDigest: string;
   readonly restoration?: {
     readonly sourceProposalId: string;
     readonly compensatesActivityId: string;
@@ -85,13 +89,90 @@ export interface RehearsalArtifact {
   readonly resultDigest: string;
 }
 
+/**
+ * Immutable evidence that the exact candidate W/P survived the complete,
+ * server-owned operational-v1 condition matrix.
+ */
+export interface RobustnessArtifact {
+  readonly id: string;
+  readonly proposalId: string;
+  readonly occurredAt: string;
+  readonly createdBy: RoomActor & { readonly kind: "agent" };
+  readonly siteDigest: string;
+  readonly worldRevision: number;
+  readonly planRevision: number;
+  readonly worldDigest: string;
+  readonly planDigest: string;
+  readonly report: RobustnessReport;
+  readonly resultDigest: string;
+}
+
+export type FieldQuestionKind = "ground_condition" | "gate_availability";
+
+export type FieldQuestionAnswer =
+  | {
+      readonly kind: "ground_condition";
+      readonly condition: GroundCondition;
+      readonly vehicleAccess: "open" | "closed";
+      readonly note: string;
+    }
+  | {
+      readonly kind: "gate_availability";
+      readonly state: "open" | "closed";
+      readonly note: string;
+    };
+
+export type FieldQuestionAllowedAnswers =
+  | {
+      readonly kind: "ground_condition";
+      readonly conditions: readonly GroundCondition[];
+      readonly vehicleAccess: readonly ["open", "closed"];
+    }
+  | {
+      readonly kind: "gate_availability";
+      readonly states: readonly ["open", "closed"];
+    };
+
+export interface FieldQuestionAnswerRecord {
+  readonly value: FieldQuestionAnswer;
+  readonly answeredAt: string;
+  readonly answeredBy: RoomActor & { readonly kind: "human" };
+  readonly worldEventId: string;
+  readonly worldRevision: number;
+  readonly answerDigest: string;
+}
+
+/**
+ * Server-grounded request for field truth. Agents may create this record but
+ * only a human answer can turn it into a locked physical-world constraint.
+ */
+export interface FieldQuestion {
+  readonly id: string;
+  readonly kind: FieldQuestionKind;
+  readonly question: string;
+  readonly targetId: string;
+  readonly targetName: string;
+  readonly position: PointMm;
+  readonly allowedAnswers: FieldQuestionAllowedAnswers;
+  readonly askedAt: string;
+  readonly askedBy: RoomActor & { readonly kind: "agent" };
+  readonly worldRevision: number;
+  readonly planRevision: number;
+  readonly questionDigest: string;
+  readonly status: "pending" | "answered";
+  readonly answer?: FieldQuestionAnswerRecord;
+}
+
 export interface ReviewRequest {
   readonly id: string;
   readonly occurredAt: string;
   readonly requestedBy: RoomActor;
   readonly worldRevision: number;
   readonly planRevision: number;
+  readonly proposalId: string;
+  readonly proposalRecordDigest: string;
   readonly rehearsalArtifactId: string;
+  readonly robustnessArtifactId: string;
   readonly fingerprint: string;
   readonly note: string;
 }
@@ -103,15 +184,20 @@ export interface PlanApproval {
   readonly approvedBy: RoomActor & { readonly kind: "human" };
   readonly worldRevision: number;
   readonly planRevision: number;
+  readonly proposalId: string;
+  readonly proposalRecordDigest: string;
   readonly rehearsalArtifactId: string;
+  readonly robustnessArtifactId: string;
   readonly fingerprint: string;
   readonly note: string;
 }
 
 export type ActivityType =
   | "room_initialized"
+  | "field_question_asked"
   | "proposal_created"
   | "rehearsal_recorded"
+  | "robustness_recorded"
   | "world_changed"
   | "review_requested"
   | "plan_approved"
@@ -137,8 +223,12 @@ export interface RoomActivity {
   readonly planRevision: number;
   readonly proposalId?: string;
   readonly rehearsalArtifactId?: string;
+  readonly robustnessArtifactId?: string;
   readonly reviewRequestId?: string;
   readonly approvalId?: string;
+  readonly fieldQuestionId?: string;
+  /** Binds decision metadata, including notes and timestamps, to its exact activity row. */
+  readonly subjectDigest?: string;
   readonly reversibleChange?: ReversibleChange;
   readonly compensatesActivityId?: string;
 }
@@ -152,20 +242,25 @@ export interface ShiftBriefing {
   readonly planTitle: string;
   readonly worldRevision: number;
   readonly planRevision: number;
+  readonly proposalId: string;
+  readonly proposalRecordDigest: string;
   readonly approvalId: string;
   readonly rehearsalArtifactId: string;
+  readonly robustnessArtifactId: string;
   readonly fingerprint: string;
   readonly lines: readonly string[];
 }
 
 export interface SiteRoomState {
-  readonly version: 1;
+  readonly version: 2;
   readonly authorityPolicy: RoomAuthorityPolicy;
   readonly siteDigest: string;
   readonly worldHistory: readonly WorldRevisionRecord[];
   readonly planHistory: readonly PlanRevisionRecord[];
   readonly proposalHistory: readonly ProposalRecord[];
   readonly rehearsalHistory: readonly RehearsalArtifact[];
+  readonly robustnessHistory: readonly RobustnessArtifact[];
+  readonly fieldQuestions: readonly FieldQuestion[];
   readonly reviewRequests: readonly ReviewRequest[];
   readonly approvals: readonly PlanApproval[];
   readonly briefings: readonly ShiftBriefing[];
@@ -179,6 +274,8 @@ export interface SiteRoomStateStamp {
   readonly planHistoryLength: number;
   readonly proposalCount: number;
   readonly rehearsalCount: number;
+  readonly robustnessCount: number;
+  readonly fieldQuestionCount: number;
   readonly reviewRequestCount: number;
   readonly approvalCount: number;
   readonly briefingCount: number;
@@ -195,6 +292,9 @@ export interface RoomContext {
   readonly baselineRehearsal?: RehearsalArtifact;
   readonly candidateRehearsal?: RehearsalArtifact;
   readonly latestRehearsal?: RehearsalArtifact;
+  readonly currentRobustness?: RobustnessArtifact;
+  readonly fieldQuestions: readonly FieldQuestion[];
+  readonly pendingFieldQuestion?: FieldQuestion;
   readonly currentReviewRequest?: ReviewRequest;
   readonly currentApproval?: PlanApproval;
   readonly latestReversibleChange?: ReversibleRoomChange;
@@ -228,6 +328,10 @@ export type RoomFailure =
   | Readonly<{ code: "agent_proposal_required"; actorKind: ActorKind }>
   | Readonly<{ code: "human_approval_required"; actorKind: ActorKind }>
   | Readonly<{ code: "rehearsal_required"; reason: "missing" | "rejected" }>
+  | Readonly<{
+      code: "robustness_required";
+      reason: "missing" | "stale" | "rejected";
+    }>
   | Readonly<{ code: "review_request_stale"; requestId: string }>
   | Readonly<{ code: "approval_required" }>
   | Readonly<{ code: "already_approved"; approvalId: string }>

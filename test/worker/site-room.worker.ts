@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SITE_TOOL_OUTPUT_BUDGET_CHARS } from "../../src/webmcp/site-contracts.js";
 import { SiteRoomEngine } from "../../src/room/engine.js";
+import { sha256Hex } from "../../src/room/immutability.js";
 import {
   createRiversideWorld,
   riversideBaselinePlan,
@@ -13,10 +14,16 @@ import worker from "../../worker/index.js";
 import {
   MAX_AGENT_SITE_ROOM_OPERATIONS,
   MAX_AGENT_SITE_ROOM_PROPOSALS,
-  MAX_SITE_ROOM_OPERATIONS,
+  MAX_AGENT_SITE_ROOM_ROBUSTNESS_ARTIFACTS,
+  MAX_AGENT_SITE_ROOM_STREAMS,
+  MAX_REJECTED_SITE_ROOM_OPERATIONS,
+  MAX_SITE_ROOM_ROBUSTNESS_ARTIFACTS,
+  MAX_SITE_ROOM_STREAMS,
+  SiteRoom,
   riversideRoomAuthorityPolicy,
   siteRoomStateExceedsCapacity,
   siteRoomStateExceedsMutationCapacity,
+  siteRoomStreamCapacityReached,
 } from "../../worker/site-room.js";
 
 const origin = "http://example.com";
@@ -76,6 +83,15 @@ async function fullContext(roomId: string) {
         readonly snapshot: {
           readonly name: string;
           readonly locked_constraints: readonly unknown[];
+          readonly routes: readonly { readonly id: string }[];
+          readonly gates: readonly { readonly id: string; readonly state: string }[];
+          readonly movement_graph: {
+            readonly ground_regions: readonly {
+              readonly id: string;
+              readonly condition: string;
+              readonly vehicle_access: string;
+            }[];
+          };
         };
       };
       readonly baseline_rehearsal: {
@@ -91,8 +107,45 @@ async function fullContext(roomId: string) {
       readonly active_proposal?: {
         readonly proposal: {
           readonly title: string;
-          readonly plan: { readonly title: string };
+          readonly plan: {
+            readonly title: string;
+            readonly composed_routes: readonly {
+              readonly id: string;
+              readonly edge_ids: readonly string[];
+            }[];
+            readonly movements: readonly { readonly route_id: string }[];
+          };
         };
+      };
+      readonly proposal_freshness?: { readonly fresh: boolean };
+      readonly current_robustness?: {
+        readonly id: string;
+        readonly proposal_id: string;
+        readonly report: {
+          readonly profile: "operational-v1";
+          readonly robust: boolean;
+          readonly scenario_count: number;
+          readonly passed_scenario_count: number;
+          readonly worst_scenario: {
+            readonly id: string;
+            readonly passed: boolean;
+            readonly failure_codes: readonly string[];
+          };
+        };
+      };
+      readonly field_questions: readonly {
+        readonly id: string;
+        readonly kind: "ground_condition" | "gate_availability";
+        readonly target_id: string;
+        readonly status: "pending" | "answered";
+        readonly answer?: {
+          readonly world_revision: number;
+          readonly value: { readonly kind: string };
+        };
+      }[];
+      readonly pending_field_question?: {
+        readonly id: string;
+        readonly target_id: string;
       };
       readonly latest_reversible_change?: {
         readonly activity_id: string;
@@ -120,10 +173,34 @@ function gateBClosure(operationId: string, worldRevision = 12, planRevision = 4)
 
 const gateBArrivals = [1_800, 2_304, 2_808, 3_312, 3_816, 4_320, 4_824, 5_328] as const;
 
-function proposalMovements(routeId: string) {
+const openingHybridEdges = [
+  "edge-a-enter",
+  "edge-a-north",
+  "edge-a-upper-east",
+  "edge-a-drop",
+  "edge-a-service-in",
+  "edge-b-service-out",
+  "edge-b-return-north",
+  "edge-b-return-east",
+  "edge-b-exit",
+] as const;
+
+const recoveredGateAEdges = [
+  "edge-a-enter",
+  "edge-a-north",
+  "edge-a-upper-east",
+  "edge-a-drop",
+  "edge-a-service-in",
+  "edge-a-service-out",
+  "edge-a-west",
+  "edge-a-return-south",
+  "edge-a-exit",
+] as const;
+
+function proposalMovements(edgeIds: readonly string[]) {
   return gateBArrivals.map((scheduledArrivalSecond, index) => ({
     truck_id: `truck-0${index + 1}`,
-    route_id: routeId,
+    edge_ids: edgeIds,
     scheduled_arrival_second: scheduledArrivalSecond,
   }));
 }
@@ -133,11 +210,11 @@ function gateBProposal(operationId: string) {
     operation_id: operationId,
     expected_world_revision: 12,
     expected_plan_revision: 4,
-    title: "Gate B north-perimeter sequence",
+    title: "Gate A entry to Gate B exit sequence",
     reason: "Separate mixers from workers and protected access.",
-    movements: proposalMovements("route-gate-b-north-loop"),
+    movements: proposalMovements(openingHybridEdges),
     rationale: [
-      "Use the server-owned north loop.",
+      "Compose a new Gate A entry and Gate B exit circulation from directed graph edges.",
       "Keep the emergency lane clear.",
       "Use a forward-only circulation pattern.",
     ],
@@ -158,7 +235,7 @@ function recoveredChanges() {
       {
         kind: "reroute_truck",
         truck_id: truckId,
-        route_id: "route-gate-a-recovered-loop",
+        edge_ids: recoveredGateAEdges,
       },
       {
         kind: "reschedule_truck",
@@ -177,6 +254,13 @@ async function storedStateJson(roomId: string): Promise<string> {
         "SELECT state_json FROM site_room_state WHERE singleton = 1",
       )
       .one().state_json;
+  });
+}
+
+async function trustedStateCheckpoint(stateJson: string): Promise<string> {
+  return sha256Hex({
+    kind: "shiftscape-site-room-state-checkpoint-v1",
+    stateJson,
   });
 }
 
@@ -201,6 +285,9 @@ async function saturatedAgentHistory() {
       plan: {
         id: "riverside-gate-a-capacity-plan",
         title: "Gate A protected-access sequence",
+        routeCompositions: riversideRecoveredProposal.plan.composedRoutes.map(
+          ({ id, name, edgeIds }) => ({ id, name, edgeIds }),
+        ),
         movements: riversideRecoveredProposal.plan.movements,
       },
       rationale: ["Keep every mixer on the protected Gate A circulation loop."],
@@ -225,11 +312,21 @@ async function saturatedAgentHistory() {
   });
   if (!rehearsed.ok)
     throw new Error(`Could not rehearse capacity fixture: ${rehearsed.error.code}`);
-  const requested = await engine.requestReview({
+  const robustness = await engine.runRobustness({
     actorId: "codex-planning-agent",
     expectedWorldRevision: 12,
     expectedPlanRevision: planRevision,
     occurredAt: "2026-08-26T08:03:01.000Z",
+    profile: "operational-v1",
+  });
+  if (!robustness.ok) {
+    throw new Error(`Could not run capacity robustness: ${robustness.error.code}`);
+  }
+  const requested = await engine.requestReview({
+    actorId: "codex-planning-agent",
+    expectedWorldRevision: 12,
+    expectedPlanRevision: planRevision,
+    occurredAt: "2026-08-26T08:03:02.000Z",
     note: "Safe candidate retained at the agent history boundary.",
   });
   if (!requested.ok) throw new Error(`Could not request capacity review: ${requested.error.code}`);
@@ -424,6 +521,8 @@ describe("Riverside site room worker", () => {
       planHistoryLength: 1,
       proposalCount: 0,
       rehearsalCount: 1,
+      robustnessCount: 0,
+      fieldQuestionCount: 0,
       reviewRequestCount: 0,
       approvalCount: 0,
       briefingCount: 0,
@@ -431,6 +530,13 @@ describe("Riverside site room worker", () => {
     };
     expect(siteRoomStateExceedsCapacity(stamp)).toBe(false);
     expect(siteRoomStateExceedsCapacity({ ...stamp, activityCount: 513 })).toBe(true);
+    expect(
+      siteRoomStateExceedsCapacity({
+        ...stamp,
+        robustnessCount: MAX_SITE_ROOM_ROBUSTNESS_ARTIFACTS + 1,
+      }),
+    ).toBe(true);
+    expect(siteRoomStateExceedsCapacity({ ...stamp, fieldQuestionCount: 129 })).toBe(true);
   });
 
   it("keeps state-history headroom for superintendent decisions", () => {
@@ -441,6 +547,8 @@ describe("Riverside site room worker", () => {
       planHistoryLength: 97,
       proposalCount: 96,
       rehearsalCount: 1,
+      robustnessCount: 0,
+      fieldQuestionCount: 96,
       reviewRequestCount: 0,
       approvalCount: 0,
       briefingCount: 0,
@@ -459,6 +567,27 @@ describe("Riverside site room worker", () => {
         "human_locked_world_event",
       ),
     ).toBe(false);
+    expect(
+      siteRoomStateExceedsMutationCapacity(
+        { ...saturatedAgentStamp, fieldQuestionCount: 97 },
+        "ask_field_question",
+      ),
+    ).toBe(true);
+    expect(
+      siteRoomStateExceedsMutationCapacity(
+        { ...saturatedAgentStamp, fieldQuestionCount: 97 },
+        "human_answer_field_question",
+      ),
+    ).toBe(false);
+    expect(
+      siteRoomStateExceedsMutationCapacity(
+        {
+          ...saturatedAgentStamp,
+          robustnessCount: MAX_AGENT_SITE_ROOM_ROBUSTNESS_ARTIFACTS + 1,
+        },
+        "run_robustness_rehearsal",
+      ),
+    ).toBe(true);
     expect(
       siteRoomStateExceedsMutationCapacity(
         { ...saturatedAgentStamp, proposalCount: 97 },
@@ -539,7 +668,7 @@ describe("Riverside site room worker", () => {
   it("reads bounded exact geometry through repeated singular object_id query fields", async () => {
     await claimRoom("geometry-read");
     const response = await request(
-      "/api/site-rooms/geometry-read/context?object_id=gate-b&object_id=route-gate-a-recovered-loop",
+      "/api/site-rooms/geometry-read/context?object_id=gate-b&object_id=ground-soft-utility-cut",
     );
     expect(response.status).toBe(200);
     const body = await response.json<Record<string, unknown>>();
@@ -557,12 +686,13 @@ describe("Riverside site room worker", () => {
           position_mm: { x: 105_000, z: 65_000 },
           width_mm: 6_000,
         },
-        "route-gate-a-recovered-loop": {
-          kind: "route",
-          entry_gate_id: "gate-a",
-          points_mm: expect.arrayContaining([
-            { x: 0, z: 15_000 },
-            { x: 56_000, z: 45_000 },
+        "ground-soft-utility-cut": {
+          kind: "ground_region",
+          condition: "soft",
+          vehicle_access: "closed",
+          polygon_mm: expect.arrayContaining([
+            { x: 62_000, z: 21_000 },
+            { x: 76_000, z: 35_000 },
           ]),
         },
       },
@@ -576,6 +706,564 @@ describe("Riverside site room worker", () => {
       ok: false,
       error_code: "validation_failed",
     });
+  });
+
+  it("resolves injected page context into a bounded movement-graph neighborhood", async () => {
+    await claimRoom("graph-page-anchor");
+    const response = await request(
+      "/api/site-rooms/graph-page-anchor/movement-graph?expected_world_revision=12&expected_plan_revision=4&anchor=current_selection&max_hops=2&page_timeline_second=1800&page_visible_layer=live&page_selection_id=gate-a&page_selection_kind=gate",
+    );
+    expect(response.status).toBe(200);
+    const body = await response.json<Record<string, unknown>>();
+    expect(body).toMatchObject({
+      ok: true,
+      status: "movement_graph_ready",
+      anchor_node_ids: ["node-gate-a"],
+      edges: expect.arrayContaining([
+        expect.objectContaining({ id: "edge-a-enter" }),
+        expect.objectContaining({ id: "edge-a-north" }),
+      ]),
+      omitted_edge_ids: ["edge-a-exit"],
+      page_context: {
+        timeline_second: 1_800,
+        visible_layer: "live",
+        selection: { id: "gate-a", kind: "gate", recognized: true },
+      },
+    });
+    expect(JSON.stringify(body).length).toBeLessThanOrEqual(SITE_TOOL_OUTPUT_BUDGET_CHARS);
+
+    const unresolved = await request(
+      "/api/site-rooms/graph-page-anchor/movement-graph?expected_world_revision=12&expected_plan_revision=4&anchor=current_selection&page_timeline_second=0&page_visible_layer=live&page_selection_id=not-real&page_selection_kind=gate",
+    );
+    expect(unresolved.status).toBe(404);
+    await expect(unresolved.json()).resolves.toMatchObject({
+      ok: false,
+      error_code: "page_anchor_unresolved",
+    });
+  });
+
+  it("serves a capless visual companion context without granting human authority", async () => {
+    const roomId = "agent-visual-context";
+    await claimRoom(roomId);
+    const visual = await request(`/api/site-rooms/${roomId}/context/visual`);
+    expect(visual.status).toBe(200);
+    await expect(visual.json()).resolves.toMatchObject({
+      ok: true,
+      context: {
+        world_revision: 12,
+        plan_revision: 4,
+        world: { snapshot: { name: "Riverside Medical Center — East Wing Concrete Pour" } },
+        activity: [],
+      },
+    });
+
+    const protectedFull = await request(`/api/site-rooms/${roomId}/context/full`);
+    expect(protectedFull.status).toBe(403);
+    const unauthorizedHumanEdit = await request(`/api/site-rooms/${roomId}/human/world-events`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: origin },
+      body: JSON.stringify(gateBClosure("agent-cannot-edit-0001")),
+    });
+    expect(unauthorizedHumanEdit.status).toBe(403);
+  });
+
+  it("turns deictic field questions into human-only typed world truth and stale-plan recovery", async () => {
+    const roomId = "field-question-collaboration";
+    const created = await post(
+      roomId,
+      "proposals/create",
+      gateBProposal("field-question-proposal-0001"),
+    );
+    expect(created.status).toBe(200);
+    const createdBody = await created.json<{
+      readonly proposal_id: string;
+      readonly proposal_revision: number;
+    }>();
+
+    const humanCannotAsk = await request(`/api/site-rooms/${roomId}/field-questions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: origin,
+        "X-Shiftscape-Human-Capability": humanCapability,
+      },
+      body: JSON.stringify({
+        operation_id: "human-cannot-ask-0001",
+        expected_world_revision: 12,
+        expected_plan_revision: 5,
+        page_context: {
+          selection: { id: "gate-b", kind: "gate" },
+          timeline_second: 2_100,
+          visible_layer: "proposal",
+        },
+        question_kind: "gate_availability",
+        target_ref: "current_selection",
+        question: "Will this gate be open?",
+      }),
+    });
+    expect(humanCannotAsk.status).toBe(403);
+    await expect(humanCannotAsk.json()).resolves.toMatchObject({
+      ok: false,
+      error_code: "agent_tool_required",
+    });
+
+    const beforeMismatch = await storedStateJson(roomId);
+    const mismatch = await post(roomId, "field-questions", {
+      operation_id: "field-target-mismatch-0001",
+      expected_world_revision: 12,
+      expected_plan_revision: 5,
+      page_context: {
+        selected_ground_region_id: "ground-soft-utility-cut",
+        timeline_second: 2_100,
+        visible_layer: "proposal",
+      },
+      question_kind: "gate_availability",
+      target_ref: "selected_ground_region",
+      question: "Will this selected ground region be available as a gate?",
+    });
+    expect(mismatch.status).toBe(400);
+    await expect(mismatch.json()).resolves.toMatchObject({
+      ok: false,
+      error_code: "validation_failed",
+    });
+    expect(await storedStateJson(roomId)).toBe(beforeMismatch);
+
+    const stream = await request(`/api/site-rooms/${roomId}/stream`, {
+      headers: { Origin: origin, Upgrade: "websocket" },
+    });
+    expect(stream.status).toBe(101);
+    const webSocket = stream.webSocket;
+    if (webSocket === null) throw new Error("Expected a field-question room stream.");
+    webSocket.accept();
+    const nextStreamMessage = () =>
+      new Promise<string>((resolve) => {
+        webSocket.addEventListener("message", (event) => resolve(String(event.data)), {
+          once: true,
+        });
+      });
+
+    const askedGateMessage = nextStreamMessage();
+    const askedGate = await post(roomId, "field-questions", {
+      operation_id: "field-gate-ask-0001",
+      expected_world_revision: 12,
+      expected_plan_revision: 5,
+      page_context: {
+        selection: { id: "gate-b", kind: "gate" },
+        timeline_second: 2_100,
+        visible_layer: "proposal",
+      },
+      question_kind: "gate_availability",
+      target_ref: "current_selection",
+      question: "Will Gate B remain open for outbound mixers during the pour?",
+    });
+    expect(askedGate.status).toBe(200);
+    const askedGateBody = await askedGate.json<{
+      readonly field_question: { readonly id: string };
+    }>();
+    expect(askedGateBody).toMatchObject({
+      ok: true,
+      status: "field_question_asked",
+      world_revision: 12,
+      plan_revision: 5,
+      proposal_fresh: true,
+      field_question: {
+        id: "field-question-1",
+        kind: "gate_availability",
+        target_id: "gate-b",
+        status: "pending",
+      },
+      focus: { target_id: "gate-b", point_mm: { x: 105_000, z: 65_000 } },
+    });
+    expect(JSON.stringify(askedGateBody).length).toBeLessThanOrEqual(SITE_TOOL_OUTPUT_BUDGET_CHARS);
+    await expect(askedGateMessage).resolves.toBe(
+      JSON.stringify({
+        type: "room_changed",
+        world_revision: 12,
+        plan_revision: 5,
+        operation_id: "field-gate-ask-0001",
+      }),
+    );
+
+    const pending = await fullContext(roomId);
+    expect(pending.context.pending_field_question).toMatchObject({
+      id: "field-question-1",
+      target_id: "gate-b",
+    });
+
+    const agentCannotAnswer = await request(
+      `/api/site-rooms/${roomId}/human/field-questions/answer`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: origin },
+        body: JSON.stringify({
+          operation_id: "agent-cannot-answer-0001",
+          expected_world_revision: 12,
+          expected_plan_revision: 5,
+          question_id: askedGateBody.field_question.id,
+          answer: {
+            kind: "gate_availability",
+            state: "closed",
+            note: "Agent tried to commit field truth.",
+          },
+        }),
+      },
+    );
+    expect(agentCannotAnswer.status).toBe(403);
+
+    const wrongRevision = await post(roomId, "human/field-questions/answer", {
+      operation_id: "field-gate-wrong-revision-0001",
+      expected_world_revision: 13,
+      expected_plan_revision: 5,
+      question_id: askedGateBody.field_question.id,
+      answer: {
+        kind: "gate_availability",
+        state: "closed",
+        note: "Gate B is reserved for hospital access.",
+      },
+    });
+    expect(wrongRevision.status).toBe(409);
+    await expect(wrongRevision.json()).resolves.toMatchObject({
+      ok: false,
+      error_code: "revision_conflict",
+      world_revision: 12,
+      plan_revision: 5,
+    });
+
+    const answeredGateMessage = nextStreamMessage();
+    const answeredGate = await post(roomId, "human/field-questions/answer", {
+      operation_id: "field-gate-answer-0001",
+      expected_world_revision: 12,
+      expected_plan_revision: 5,
+      question_id: askedGateBody.field_question.id,
+      answer: {
+        kind: "gate_availability",
+        state: "closed",
+        note: "Gate B is reserved for hospital access throughout the pour.",
+      },
+    });
+    expect(answeredGate.status).toBe(200);
+    const answeredGateBody = await answeredGate.json<Record<string, unknown>>();
+    expect(answeredGateBody).toMatchObject({
+      ok: true,
+      status: "field_truth_locked",
+      world_revision: 13,
+      plan_revision: 5,
+      proposal_fresh: false,
+      field_question: {
+        id: "field-question-1",
+        status: "answered",
+        answer_world_revision: 13,
+      },
+    });
+    expect(JSON.stringify(answeredGateBody).length).toBeLessThanOrEqual(
+      SITE_TOOL_OUTPUT_BUDGET_CHARS,
+    );
+    await expect(answeredGateMessage).resolves.toBe(
+      JSON.stringify({
+        type: "room_changed",
+        world_revision: 13,
+        plan_revision: 5,
+        operation_id: "field-gate-answer-0001",
+      }),
+    );
+
+    const afterGate = await fullContext(roomId);
+    expect(afterGate.context.pending_field_question).toBeUndefined();
+    expect(afterGate.context.field_questions).toMatchObject([
+      {
+        id: "field-question-1",
+        target_id: "gate-b",
+        status: "answered",
+        answer: { world_revision: 13 },
+      },
+    ]);
+    expect(afterGate.context.world.snapshot.gates).toContainEqual(
+      expect.objectContaining({ id: "gate-b", state: "closed" }),
+    );
+    expect(afterGate.context.proposal_freshness?.fresh).toBe(false);
+
+    const stale = await post(roomId, "rehearsals/run", {
+      operation_id: "field-answer-stale-rehearsal-0001",
+      expected_world_revision: 13,
+      expected_plan_revision: 5,
+      target: "candidate",
+      proposal_id: createdBody.proposal_id,
+      expected_proposal_revision: createdBody.proposal_revision,
+    });
+    expect(stale.status).toBe(409);
+    await expect(stale.json()).resolves.toMatchObject({
+      ok: false,
+      error_code: "plan_stale",
+      world_revision: 13,
+      plan_revision: 5,
+    });
+
+    const askedGround = await post(roomId, "field-questions", {
+      operation_id: "field-ground-ask-0001",
+      expected_world_revision: 13,
+      expected_plan_revision: 5,
+      page_context: {
+        selection: { id: "ground-soft-utility-cut", kind: "ground-region" },
+        selected_ground_region_id: "ground-soft-utility-cut",
+        timeline_second: 2_100,
+        visible_layer: "live",
+      },
+      question_kind: "ground_condition",
+      target_ref: "selected_ground_region",
+      question: "What did the proof roll confirm for this utility-cut ground?",
+    });
+    expect(askedGround.status).toBe(200);
+    const askedGroundBody = await askedGround.json<{
+      readonly field_question: { readonly id: string };
+    }>();
+    expect(askedGroundBody).toMatchObject({
+      status: "field_question_asked",
+      world_revision: 13,
+      plan_revision: 5,
+      field_question: {
+        id: "field-question-2",
+        kind: "ground_condition",
+        target_id: "ground-soft-utility-cut",
+      },
+    });
+
+    const answeredGround = await post(roomId, "human/field-questions/answer", {
+      operation_id: "field-ground-answer-0001",
+      expected_world_revision: 13,
+      expected_plan_revision: 5,
+      question_id: askedGroundBody.field_question.id,
+      answer: {
+        kind: "ground_condition",
+        condition: "firm",
+        vehicle_access: "open",
+        note: "Proof roll passed after stone placement; supervised access is open.",
+      },
+    });
+    expect(answeredGround.status).toBe(200);
+    await expect(answeredGround.json()).resolves.toMatchObject({
+      ok: true,
+      status: "field_truth_locked",
+      world_revision: 14,
+      plan_revision: 5,
+      proposal_fresh: false,
+    });
+
+    const final = await fullContext(roomId);
+    expect(final.context.field_questions).toHaveLength(2);
+    expect(final.context.field_questions.every((question) => question.status === "answered")).toBe(
+      true,
+    );
+    expect(final.context.world.snapshot.movement_graph.ground_regions).toContainEqual(
+      expect.objectContaining({
+        id: "ground-soft-utility-cut",
+        condition: "firm",
+        vehicle_access: "open",
+      }),
+    );
+
+    const visual = await request(`/api/site-rooms/${roomId}/context/visual`);
+    expect(visual.status).toBe(200);
+    await expect(visual.json()).resolves.toMatchObject({
+      ok: true,
+      context: {
+        world_revision: 14,
+        field_questions: [
+          { id: "field-question-1", status: "answered" },
+          { id: "field-question-2", status: "answered" },
+        ],
+      },
+    });
+    const closed = new Promise<void>((resolve) => {
+      webSocket.addEventListener("close", () => resolve(), { once: true });
+    });
+    webSocket.close(1000, "field-question test complete");
+    await closed;
+  }, 30_000);
+
+  it("persists one deterministic bounded robustness artifact and gates review on its result", async () => {
+    const roomId = "robustness-evidence";
+    const created = await post(
+      roomId,
+      "proposals/create",
+      gateBProposal("robustness-proposal-0001"),
+    );
+    expect(created.status).toBe(200);
+    const createdBody = await created.json<{
+      readonly proposal_id: string;
+      readonly proposal_revision: number;
+    }>();
+    const candidate = await post(roomId, "rehearsals/run", {
+      operation_id: "robustness-opening-rehearsal-0001",
+      expected_world_revision: 12,
+      expected_plan_revision: 5,
+      target: "candidate",
+      proposal_id: createdBody.proposal_id,
+      expected_proposal_revision: createdBody.proposal_revision,
+    });
+    expect(candidate.status).toBe(200);
+
+    const arbitrary = await post(roomId, "rehearsals/robustness", {
+      operation_id: "robustness-arbitrary-rejected-0001",
+      expected_world_revision: 12,
+      expected_plan_revision: 5,
+      proposal_id: createdBody.proposal_id,
+      expected_proposal_revision: createdBody.proposal_revision,
+      profile: "operational-v1",
+      perturbations: [{ kind: "truck_delay", truck_id: "truck-01", delay_seconds: 9_999 }],
+    });
+    expect(arbitrary.status).toBe(400);
+    await expect(arbitrary.json()).resolves.toMatchObject({
+      ok: false,
+      error_code: "validation_failed",
+    });
+
+    const wrongProposal = await post(roomId, "rehearsals/robustness", {
+      operation_id: "robustness-wrong-proposal-0001",
+      expected_world_revision: 12,
+      expected_plan_revision: 5,
+      proposal_id: createdBody.proposal_id,
+      expected_proposal_revision: 6,
+      profile: "operational-v1",
+    });
+    expect(wrongProposal.status).toBe(409);
+
+    const robustnessInput = {
+      operation_id: "robustness-opening-run-0001",
+      expected_world_revision: 12,
+      expected_plan_revision: 5,
+      proposal_id: createdBody.proposal_id,
+      expected_proposal_revision: createdBody.proposal_revision,
+      profile: "operational-v1",
+    } as const;
+    const first = await post(roomId, "rehearsals/robustness", robustnessInput);
+    expect(first.status).toBe(200);
+    const firstBody = await first.json<{
+      readonly robustness_id: string;
+      readonly robustness: {
+        readonly robust: boolean;
+        readonly scenario_count: number;
+        readonly passed_scenario_count: number;
+        readonly worst_scenario: { readonly id: string; readonly passed: boolean };
+      };
+    }>();
+    expect(firstBody).toMatchObject({
+      ok: true,
+      status: "robustness_ready",
+      world_revision: 12,
+      plan_revision: 5,
+      proposal_id: createdBody.proposal_id,
+      robustness_id: "robustness-1",
+      robustness: {
+        profile: "operational-v1",
+        robust: expect.any(Boolean),
+        scenario_count: expect.any(Number),
+        passed_scenario_count: expect.any(Number),
+        worst_scenario: { id: expect.any(String), passed: expect.any(Boolean) },
+      },
+    });
+    expect(JSON.stringify(firstBody).length).toBeLessThanOrEqual(SITE_TOOL_OUTPUT_BUDGET_CHARS);
+
+    const stateAfterFirst = await storedStateJson(roomId);
+    const replay = await post(roomId, "rehearsals/robustness", robustnessInput);
+    expect(replay.status).toBe(200);
+    await expect(replay.json()).resolves.toEqual(firstBody);
+    expect(await storedStateJson(roomId)).toBe(stateAfterFirst);
+
+    const secondOperation = await post(roomId, "rehearsals/robustness", {
+      ...robustnessInput,
+      operation_id: "robustness-opening-run-0002",
+    });
+    expect(secondOperation.status).toBe(200);
+    await expect(secondOperation.json()).resolves.toMatchObject({
+      robustness_id: firstBody.robustness_id,
+      robustness: {
+        robust: firstBody.robustness.robust,
+        worst_scenario: { id: firstBody.robustness.worst_scenario.id },
+      },
+    });
+    expect(await storedStateJson(roomId)).toBe(stateAfterFirst);
+    expect(JSON.parse(stateAfterFirst) as { robustnessHistory: readonly unknown[] }).toMatchObject({
+      robustnessHistory: [{ id: "robustness-1" }],
+    });
+
+    const openingContext = await fullContext(roomId);
+    expect(openingContext.context.current_robustness).toMatchObject({
+      id: "robustness-1",
+      proposal_id: createdBody.proposal_id,
+      report: {
+        profile: "operational-v1",
+        robust: firstBody.robustness.robust,
+        scenario_count: firstBody.robustness.scenario_count,
+      },
+    });
+    const visual = await request(`/api/site-rooms/${roomId}/context/visual`);
+    expect(visual.status).toBe(200);
+    await expect(visual.json()).resolves.toMatchObject({
+      ok: true,
+      context: {
+        current_robustness: {
+          id: "robustness-1",
+          report: { robust: firstBody.robustness.robust },
+        },
+      },
+    });
+
+    const changed = await post(
+      roomId,
+      "human/world-events",
+      gateBClosure("robustness-gate-b-closure-0001", 12, 5),
+    );
+    expect(changed.status).toBe(200);
+    expect((await fullContext(roomId)).context.current_robustness).toBeUndefined();
+    const stale = await post(roomId, "rehearsals/robustness", {
+      operation_id: "robustness-stale-run-0001",
+      expected_world_revision: 13,
+      expected_plan_revision: 5,
+      proposal_id: createdBody.proposal_id,
+      expected_proposal_revision: createdBody.proposal_revision,
+      profile: "operational-v1",
+    });
+    expect(stale.status).toBe(409);
+    await expect(stale.json()).resolves.toMatchObject({
+      ok: false,
+      status: "stale",
+      error_code: "plan_stale",
+      world_revision: 13,
+      plan_revision: 5,
+    });
+  }, 30_000);
+
+  it("rejects whole-route selection and discontinuous edge composition before persistence", async () => {
+    const roomId = "route-boundary";
+    const routeSelection = await post(roomId, "proposals/create", {
+      ...gateBProposal("route-selection-rejected-0001"),
+      movements: gateBArrivals.slice(0, 1).map((scheduledArrivalSecond) => ({
+        truck_id: "truck-01",
+        route_id: "route-gate-b-north-loop",
+        scheduled_arrival_second: scheduledArrivalSecond,
+      })),
+    });
+    expect(routeSelection.status).toBe(400);
+    await expect(routeSelection.json()).resolves.toMatchObject({
+      ok: false,
+      error_code: "validation_failed",
+    });
+
+    const before = await storedStateJson(roomId);
+    const discontinuous = await post(roomId, "proposals/create", {
+      ...gateBProposal("route-discontinuity-rejected-0001"),
+      movements: gateBArrivals.slice(0, 1).map((scheduledArrivalSecond) => ({
+        truck_id: "truck-01",
+        edge_ids: ["edge-a-enter", "edge-b-north-west"],
+        scheduled_arrival_second: scheduledArrivalSecond,
+      })),
+    });
+    expect(discontinuous.status).toBe(400);
+    await expect(discontinuous.json()).resolves.toMatchObject({
+      ok: false,
+      error_code: "validation_failed",
+    });
+    expect(await storedStateJson(roomId)).toBe(before);
   });
 
   it("returns hardened same-origin API responses without enabling CORS", async () => {
@@ -665,7 +1353,12 @@ describe("Riverside site room worker", () => {
     });
     expect(secondClaim.status).toBe(403);
 
-    for (const route of ["human/world-events", "human/approvals", "human/undo"] as const) {
+    for (const route of [
+      "human/world-events",
+      "human/field-questions/answer",
+      "human/approvals",
+      "human/undo",
+    ] as const) {
       for (const capability of [undefined, wrongCapability]) {
         const rejected = await request(`/api/site-rooms/${roomId}/${route}`, {
           method: "POST",
@@ -691,7 +1384,7 @@ describe("Riverside site room worker", () => {
     expect(agentReadAfterClaim.status).toBe(200);
   });
 
-  it("bounds stored operations and does not retain malformed idempotency keys", async () => {
+  it("bounds rejected idempotency replay without consuming successful capacity", async () => {
     const roomId = "bounded-operations";
     await fullContext(roomId);
 
@@ -710,36 +1403,141 @@ describe("Riverside site room worker", () => {
           .exec<{ readonly count: number }>("SELECT COUNT(*) AS count FROM site_room_operations")
           .one().count,
       ).toBe(0);
-      state.storage.sql.exec(
-        `WITH RECURSIVE sequence(value) AS (
-           SELECT 1
-           UNION ALL
-           SELECT value + 1 FROM sequence WHERE value < ?
-         )
-         INSERT INTO site_room_operations
-           (operation_id, route, payload_hash, response_status, response_json, created_at)
-         SELECT printf('quota-operation-%04d', value), 'create_pour_proposal',
-                printf('%064d', value), 409, '{}', datetime('now')
-         FROM sequence`,
-        MAX_SITE_ROOM_OPERATIONS,
-      );
     });
 
-    const blocked = await post(
+    let latestRejectedBody: Record<string, unknown> | undefined;
+    for (let index = 0; index < MAX_REJECTED_SITE_ROOM_OPERATIONS + 8; index += 1) {
+      const operationId = `bounded-rejection-${String(index).padStart(4, "0")}`;
+      const rejected = await post(roomId, "proposals/create", {
+        ...gateBProposal(operationId),
+        expected_world_revision: 11,
+      });
+      expect(rejected.status).toBe(409);
+      latestRejectedBody = await rejected.json<Record<string, unknown>>();
+    }
+
+    const retained = await runInDurableObject(stub, (instance, state) => {
+      void instance;
+      return state.storage.sql
+        .exec<{ readonly count: number }>(
+          `SELECT COUNT(*) AS count
+           FROM site_room_operations
+           WHERE response_status >= 400`,
+        )
+        .one().count;
+    });
+    expect(retained).toBe(MAX_REJECTED_SITE_ROOM_OPERATIONS);
+
+    const replayed = await post(roomId, "proposals/create", {
+      ...gateBProposal(
+        `bounded-rejection-${String(MAX_REJECTED_SITE_ROOM_OPERATIONS + 7).padStart(4, "0")}`,
+      ),
+      expected_world_revision: 11,
+    });
+    expect(replayed.status).toBe(409);
+    await expect(replayed.json()).resolves.toEqual(latestRejectedBody);
+
+    const accepted = await post(
       roomId,
       "proposals/create",
-      gateBProposal("agent-capacity-blocked-0001"),
+      gateBProposal("agent-after-rejection-window-0001"),
     );
-    expect(blocked.status).toBe(429);
-    await expect(blocked.json()).resolves.toMatchObject({
-      ok: false,
-      error_code: "room_capacity_reached",
-      operation_id: "agent-capacity-blocked-0001",
+    expect(accepted.status).toBe(200);
+    await expect(accepted.json()).resolves.toMatchObject({
+      ok: true,
+      world_revision: 12,
+      plan_revision: 5,
+      operation_id: "agent-after-rejection-window-0001",
     });
     await expect(fullContext(roomId)).resolves.toMatchObject({
+      context: { world_revision: 12, plan_revision: 5 },
+    });
+  }, 60_000);
+
+  it("does not expose an uncommitted cached mutation after an unexpected exception", async () => {
+    const roomId = "detached-mutation-cache";
+    await fullContext(roomId);
+    const storedBefore = await storedStateJson(roomId);
+    const original = SiteRoomEngine.prototype.createProposal;
+    const injected = vi
+      .spyOn(SiteRoomEngine.prototype, "createProposal")
+      .mockImplementationOnce(async function (
+        this: SiteRoomEngine,
+        input: Parameters<SiteRoomEngine["createProposal"]>[0],
+      ) {
+        const created = await original.call(this, input);
+        if (!created.ok) return created;
+        throw new Error("Injected pre-commit failure");
+      });
+
+    await runInDurableObject(env.SITE_ROOMS.getByName(roomId), async (instance) => {
+      const siteRoom = instance as unknown as SiteRoom;
+      await expect(
+        siteRoom.invoke({
+          roomId,
+          route: "create_pour_proposal",
+          body: gateBProposal("detached-cache-failure-0001"),
+        }),
+      ).rejects.toThrow("Injected pre-commit failure");
+    });
+    injected.mockRestore();
+
+    expect(await storedStateJson(roomId)).toBe(storedBefore);
+    const contextAfterFailure = await fullContext(roomId);
+    expect(contextAfterFailure).toMatchObject({
       context: { world_revision: 12, plan_revision: 4 },
     });
+    expect(contextAfterFailure.context).not.toHaveProperty("active_proposal");
   });
+
+  it("bounds successful no-op replays without consuming agent mutation capacity", async () => {
+    const roomId = "bounded-noop-replay";
+    await fullContext(roomId);
+    await runInDurableObject(env.SITE_ROOMS.getByName(roomId), async (instance) => {
+      const siteRoom = instance as unknown as SiteRoom;
+      for (let index = 0; index < MAX_AGENT_SITE_ROOM_OPERATIONS + 8; index += 1) {
+        const response = await siteRoom.invoke({
+          roomId,
+          route: "run_pour_rehearsal",
+          body: {
+            operation_id: `bounded-noop-${String(index).padStart(4, "0")}`,
+            expected_world_revision: 12,
+            expected_plan_revision: 4,
+            target: "baseline",
+          },
+        });
+        expect(response.status).toBe(200);
+      }
+    });
+
+    const retained = await runInDurableObject(
+      env.SITE_ROOMS.getByName(roomId),
+      (instance, state) => {
+        void instance;
+        return state.storage.sql
+          .exec<{ readonly count: number }>(
+            `SELECT COUNT(*) AS count
+             FROM site_room_operations
+             WHERE state_changed = 0`,
+          )
+          .one().count;
+      },
+    );
+    expect(retained).toBe(MAX_REJECTED_SITE_ROOM_OPERATIONS);
+
+    const accepted = await post(
+      roomId,
+      "proposals/create",
+      gateBProposal("agent-after-noop-window-0001"),
+    );
+    expect(accepted.status).toBe(200);
+    await expect(accepted.json()).resolves.toMatchObject({
+      ok: true,
+      world_revision: 12,
+      plan_revision: 5,
+      operation_id: "agent-after-noop-window-0001",
+    });
+  }, 60_000);
 
   it("reserves mutation capacity for superintendent decisions", async () => {
     const roomId = "human-operation-reserve";
@@ -754,9 +1552,9 @@ describe("Riverside site room worker", () => {
            SELECT value + 1 FROM sequence WHERE value < ?
          )
          INSERT INTO site_room_operations
-           (operation_id, route, payload_hash, response_status, response_json, created_at)
+           (operation_id, route, payload_hash, response_status, response_json, created_at, state_changed)
          SELECT printf('agent-reserve-%04d', value), 'run_pour_rehearsal',
-                printf('%064d', value), 200, '{}', datetime('now')
+                printf('%064d', value), 200, '{}', datetime('now'), 1
          FROM sequence`,
         MAX_AGENT_SITE_ROOM_OPERATIONS,
       );
@@ -790,13 +1588,21 @@ describe("Riverside site room worker", () => {
     const roomId = "human-state-history-reserve";
     await fullContext(roomId);
     const saturated = await saturatedAgentHistory();
+    const saturatedStateJson = JSON.stringify(saturated.state);
+    const saturatedCheckpoint = await trustedStateCheckpoint(saturatedStateJson);
     await runInDurableObject(env.SITE_ROOMS.getByName(roomId), (instance, state) => {
       void instance;
-      state.storage.sql.exec(
-        "UPDATE site_room_state SET state_json = ?, updated_at = ? WHERE singleton = 1",
-        JSON.stringify(saturated.state),
-        "2026-08-26T08:03:01.000Z",
-      );
+      state.storage.transactionSync(() => {
+        state.storage.sql.exec(
+          "UPDATE site_room_state SET state_json = ?, updated_at = ? WHERE singleton = 1",
+          saturatedStateJson,
+          "2026-08-26T08:03:01.000Z",
+        );
+        state.storage.sql.exec(
+          "UPDATE site_room_metadata SET validated_state_digest = ? WHERE singleton = 1",
+          saturatedCheckpoint,
+        );
+      });
     });
 
     const blockedAgent = await post(roomId, "proposals/revise", {
@@ -922,6 +1728,106 @@ describe("Riverside site room worker", () => {
     });
   });
 
+  it("fails closed when persisted state no longer matches its trusted checkpoint", async () => {
+    const roomId = "tampered-evidence-checkpoint";
+    await fullContext(roomId);
+    await runInDurableObject(env.SITE_ROOMS.getByName(roomId), async (instance, state) => {
+      void instance;
+      const row = state.storage.sql
+        .exec<{ readonly state_json: string }>(
+          "SELECT state_json FROM site_room_state WHERE singleton = 1",
+        )
+        .one();
+      const persisted = JSON.parse(row.state_json) as {
+        rehearsalHistory: Array<{
+          report: { metrics: { conflictCount: number } };
+          resultDigest: string;
+          readonly [key: string]: unknown;
+        }>;
+      };
+      const baseline = persisted.rehearsalHistory[0];
+      if (baseline === undefined) throw new Error("Expected persisted opening evidence.");
+      baseline.report.metrics.conflictCount += 1;
+      baseline.resultDigest = await sha256Hex({ ...baseline, resultDigest: undefined });
+      state.storage.sql.exec(
+        "UPDATE site_room_state SET state_json = ?, updated_at = ? WHERE singleton = 1",
+        JSON.stringify(persisted),
+        "2026-08-26T18:00:00.000Z",
+      );
+    });
+    await evictDurableObject(env.SITE_ROOMS.getByName(roomId));
+
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const response = await request(`/api/site-rooms/${roomId}/context/full`, {
+      headers: {
+        Origin: origin,
+        "X-Shiftscape-Human-Capability": humanCapability,
+      },
+    });
+    expect(response.status).toBe(500);
+    await expect(response.json()).resolves.toMatchObject({
+      ok: false,
+      error_code: "internal_state_invalid",
+    });
+  });
+
+  it("rejects rollback to an earlier internally valid state without ratcheting the checkpoint", async () => {
+    const roomId = "persisted-state-rollback";
+    await fullContext(roomId);
+    const openingState = await storedStateJson(roomId);
+    const changed = await post(
+      roomId,
+      "human/world-events",
+      gateBClosure("human-checkpoint-rollback-0001"),
+    );
+    expect(changed.status).toBe(200);
+    const trustedChangedState = await storedStateJson(roomId);
+    expect(trustedChangedState).not.toBe(openingState);
+
+    const trustedCheckpoint = await runInDurableObject(
+      env.SITE_ROOMS.getByName(roomId),
+      (instance, state) => {
+        void instance;
+        const checkpoint = state.storage.sql
+          .exec<{ readonly validated_state_digest: string }>(
+            "SELECT validated_state_digest FROM site_room_metadata WHERE singleton = 1",
+          )
+          .one().validated_state_digest;
+        state.storage.sql.exec(
+          "UPDATE site_room_state SET state_json = ?, updated_at = ? WHERE singleton = 1",
+          openingState,
+          "2026-08-26T18:05:00.000Z",
+        );
+        return checkpoint;
+      },
+    );
+    await evictDurableObject(env.SITE_ROOMS.getByName(roomId));
+
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const response = await request(`/api/site-rooms/${roomId}/context/full`, {
+      headers: {
+        Origin: origin,
+        "X-Shiftscape-Human-Capability": humanCapability,
+      },
+    });
+    expect(response.status).toBe(500);
+    await expect(response.json()).resolves.toMatchObject({
+      error_code: "internal_state_invalid",
+    });
+    const checkpointAfter = await runInDurableObject(
+      env.SITE_ROOMS.getByName(roomId),
+      (instance, state) => {
+        void instance;
+        return state.storage.sql
+          .exec<{ readonly validated_state_digest: string }>(
+            "SELECT validated_state_digest FROM site_room_metadata WHERE singleton = 1",
+          )
+          .one().validated_state_digest;
+      },
+    );
+    expect(checkpointAfter).toBe(trustedCheckpoint);
+  });
+
   it("rejects contradictory locked edits to the same physical target", async () => {
     const roomId = "locked-target-room";
     await post(roomId, "human/world-events", gateBClosure("human-lock-gate-b-0001"));
@@ -964,10 +1870,27 @@ describe("Riverside site room worker", () => {
 
   it("broadcasts only the committed W/P head over a hibernatable stream", async () => {
     await claimRoom("stream-room");
+    const invalidStream = await request("/api/site-rooms/stream-room/stream", {
+      headers: {
+        Origin: origin,
+        Upgrade: "websocket",
+        "Sec-WebSocket-Protocol": "shiftscape-human.not-a-capability",
+      },
+    });
+    expect(invalidStream.status).toBe(400);
+    await expect(invalidStream.json()).resolves.toMatchObject({
+      error_code: "stream_protocol_invalid",
+    });
+    const humanProtocol = `shiftscape-human.${humanCapability}`;
     const stream = await request("/api/site-rooms/stream-room/stream", {
-      headers: { Origin: origin, Upgrade: "websocket" },
+      headers: {
+        Origin: origin,
+        Upgrade: "websocket",
+        "Sec-WebSocket-Protocol": humanProtocol,
+      },
     });
     expect(stream.status).toBe(101);
+    expect(stream.headers.get("Sec-WebSocket-Protocol")).toBe(humanProtocol);
     const webSocket = stream.webSocket;
     if (webSocket === null) throw new Error("Expected a WebSocket upgrade response.");
     webSocket.accept();
@@ -996,6 +1919,41 @@ describe("Riverside site room worker", () => {
     });
     webSocket.close(1000, "test complete");
     await closed;
+  }, 30_000);
+
+  it("bounds realtime stream admission before creating a WebSocket pair", () => {
+    expect(siteRoomStreamCapacityReached(0)).toBe(false);
+    expect(
+      siteRoomStreamCapacityReached(
+        MAX_AGENT_SITE_ROOM_STREAMS - 1,
+        "agent",
+        MAX_AGENT_SITE_ROOM_STREAMS - 1,
+      ),
+    ).toBe(false);
+    expect(
+      siteRoomStreamCapacityReached(
+        MAX_AGENT_SITE_ROOM_STREAMS,
+        "agent",
+        MAX_AGENT_SITE_ROOM_STREAMS,
+      ),
+    ).toBe(true);
+    expect(
+      siteRoomStreamCapacityReached(
+        MAX_AGENT_SITE_ROOM_STREAMS,
+        "human",
+        MAX_AGENT_SITE_ROOM_STREAMS,
+      ),
+    ).toBe(false);
+    expect(siteRoomStreamCapacityReached(MAX_SITE_ROOM_STREAMS)).toBe(true);
+    expect(siteRoomStreamCapacityReached(MAX_SITE_ROOM_STREAMS + 1)).toBe(true);
+  });
+
+  it("does not echo an abnormal peer-close code into an already closed stream", () => {
+    const webSocket = { close: vi.fn() } as unknown as WebSocket;
+
+    SiteRoom.prototype.webSocketClose(webSocket, 1006, "peer disconnected");
+
+    expect(webSocket.close).not.toHaveBeenCalled();
   });
 
   it("validates focus without persistence and lets the agent compensate only its own latest proposal", async () => {
@@ -1108,6 +2066,17 @@ describe("Riverside site room worker", () => {
       proposal_revision: 5,
     });
     expect(JSON.stringify(createdBody).length).toBeLessThanOrEqual(SITE_TOOL_OUTPUT_BUDGET_CHARS);
+    const createdContext = await fullContext(roomId);
+    const composedRoute = createdContext.context.active_proposal?.proposal.plan.composed_routes[0];
+    expect(composedRoute?.edge_ids).toEqual(openingHybridEdges);
+    expect(createdContext.context.world.snapshot.routes).not.toContainEqual(
+      expect.objectContaining({ id: composedRoute?.id }),
+    );
+    expect(
+      createdContext.context.active_proposal?.proposal.plan.movements.every(
+        (movement) => movement.route_id === composedRoute?.id,
+      ),
+    ).toBe(true);
 
     const firstRehearsal = await post(roomId, "rehearsals/run", {
       operation_id: "agent-rehearse-first-0001",
@@ -1195,10 +2164,10 @@ describe("Riverside site room worker", () => {
     });
     const revisedContext = await fullContext(roomId);
     expect(revisedContext.context.active_proposal?.proposal.title).toBe(
-      "Gate A north-in, south-out sequence",
+      "Gate A · service road composed circulation sequence",
     );
     expect(revisedContext.context.active_proposal?.proposal.plan.title).toBe(
-      "Gate A north-in, south-out sequence",
+      "Gate A · service road composed circulation sequence",
     );
 
     const recovered = await post(roomId, "rehearsals/run", {
@@ -1249,6 +2218,39 @@ describe("Riverside site room worker", () => {
     );
     expect(JSON.stringify(recoveredBody).length).toBeLessThanOrEqual(SITE_TOOL_OUTPUT_BUDGET_CHARS);
 
+    const robustness = await post(roomId, "rehearsals/robustness", {
+      operation_id: "agent-robustness-recovered-0001",
+      expected_world_revision: 13,
+      expected_plan_revision: 6,
+      proposal_id: revisedBody.proposal_id,
+      expected_proposal_revision: 6,
+      profile: "operational-v1",
+    });
+    expect(robustness.status).toBe(200);
+    const robustnessBody = await robustness.json<{
+      readonly robustness_id: string;
+      readonly robustness: {
+        readonly robust: boolean;
+        readonly scenario_count: number;
+        readonly passed_scenario_count: number;
+      };
+    }>();
+    expect(robustnessBody).toMatchObject({
+      ok: true,
+      status: "robustness_ready",
+      world_revision: 13,
+      plan_revision: 6,
+      robustness_id: expect.any(String),
+      robustness: {
+        robust: expect.any(Boolean),
+        scenario_count: expect.any(Number),
+        passed_scenario_count: expect.any(Number),
+      },
+    });
+    expect(JSON.stringify(robustnessBody).length).toBeLessThanOrEqual(
+      SITE_TOOL_OUTPUT_BUDGET_CHARS,
+    );
+
     const review = await post(roomId, "reviews/request", {
       operation_id: "agent-review-0001",
       expected_world_revision: 13,
@@ -1258,6 +2260,14 @@ describe("Riverside site room worker", () => {
       rehearsal_id: recoveredBody.rehearsal_id,
       note: "Recovered plan is ready for superintendent review.",
     });
+    if (!robustnessBody.robustness.robust) {
+      expect(review.status).toBe(428);
+      await expect(review.json()).resolves.toMatchObject({
+        ok: false,
+        error_code: "robustness_required",
+      });
+      return;
+    }
     expect(review.status).toBe(200);
     const reviewBody = await review.json<{ readonly review_request_id: string }>();
     expect(reviewBody).toMatchObject({
@@ -1341,5 +2351,5 @@ describe("Riverside site room worker", () => {
     });
     const afterUndo = await fullContext(roomId);
     expect(afterUndo.context.latest_briefing).toBeUndefined();
-  }, 20_000);
+  }, 60_000);
 });

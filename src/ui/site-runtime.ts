@@ -3,6 +3,8 @@ import type {
   PlanRevisionRecord,
   ProposalRecord,
   RehearsalArtifact,
+  RobustnessArtifact,
+  FieldQuestion,
   ReversibleRoomChange,
   ReviewRequest,
   RoomActivity,
@@ -14,6 +16,8 @@ import {
   PlanRevisionRecordSchema,
   ProposalRecordSchema,
   RehearsalArtifactSchema,
+  RobustnessArtifactSchema,
+  FieldQuestionSchema,
   ReviewRequestSchema,
   RoomActivitySchema,
   ShiftBriefingSchema,
@@ -29,6 +33,11 @@ const humanCapabilityStoragePrefix = "shiftscape.human-capability.";
 export interface SiteRoomSession {
   readonly roomId: string;
   readonly humanCapability: string;
+}
+
+export interface AgentCompanionSession {
+  readonly roomId: string;
+  readonly role: "agent";
 }
 
 export interface SiteWorkspaceContext {
@@ -47,6 +56,9 @@ export interface SiteWorkspaceContext {
   readonly latestRehearsal?: RehearsalArtifact;
   readonly baselineRehearsal?: RehearsalArtifact;
   readonly candidateRehearsal?: RehearsalArtifact;
+  readonly currentRobustness?: RobustnessArtifact;
+  readonly fieldQuestions: readonly FieldQuestion[];
+  readonly pendingFieldQuestion?: FieldQuestion;
   readonly currentReviewRequest?: ReviewRequest;
   readonly currentApproval?: PlanApproval;
   readonly latestReversibleChange?: ReversibleRoomChange;
@@ -102,6 +114,27 @@ export function resolveSiteRoomSession(
   const roomId = resolveSiteRoom(location, storage);
   if (!roomId) return undefined;
   return { roomId, humanCapability: resolveHumanCapability(storage, roomId) };
+}
+
+export function isAgentCompanionLocation(location: Location): boolean {
+  return new URL(location.href).pathname === "/companion";
+}
+
+/** Resolve an agent-only room bearer without reading or writing human-capability storage. */
+export function resolveAgentCompanionSession(
+  location: Location,
+): AgentCompanionSession | undefined {
+  if (!isAgentCompanionLocation(location)) return undefined;
+  const roomId = new URL(location.href).searchParams.get("room");
+  return isValidSiteRoomId(roomId) ? { roomId, role: "agent" } : undefined;
+}
+
+/** Builds a minimal agent bearer URL. Human authority remains localStorage/header-only. */
+export function createAgentCompanionUrl(location: Location, roomId: string): string {
+  if (!isValidSiteRoomId(roomId)) throw new TypeError("Cannot share an invalid site room handle.");
+  const url = new URL("/companion", location.origin);
+  url.searchParams.set("room", roomId);
+  return url.toString();
 }
 
 export function persistSiteRoomSession(
@@ -251,6 +284,23 @@ export function decodeSiteWorkspaceContext(wire: SiteFullContext): SiteWorkspace
       parseOptional(
         wire.candidate_rehearsal,
         (value) => RehearsalArtifactSchema.parse(value) as RehearsalArtifact,
+      ),
+    ),
+    ...optionalField(
+      "currentRobustness",
+      parseOptional(
+        wire.current_robustness,
+        (value) => RobustnessArtifactSchema.parse(value) as RobustnessArtifact,
+      ),
+    ),
+    fieldQuestions: wire.field_questions.map(
+      (question) => FieldQuestionSchema.parse(fromSiteWireValue(question)) as FieldQuestion,
+    ),
+    ...optionalField(
+      "pendingFieldQuestion",
+      parseOptional(
+        wire.pending_field_question,
+        (value) => FieldQuestionSchema.parse(value) as FieldQuestion,
       ),
     ),
     ...optionalField(

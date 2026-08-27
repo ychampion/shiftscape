@@ -5,6 +5,7 @@ import type { RoomAuthorityPolicy, RoomResult } from "./room/contracts";
 import { SiteRoomEngine } from "./room/engine";
 import { createRiversideWorld, riversideBaselinePlan, riversideGateBProposal } from "./site";
 import { projectCompactSiteState, projectFullSiteContext } from "../worker/site-domain-adapter";
+import { SITE_TOOL_NAMES } from "./webmcp/site-index";
 import { App } from "./App";
 
 vi.mock("./components/spatial/SpatialWorkspace", () => ({
@@ -66,6 +67,11 @@ async function createEngineWithProposal(): Promise<SiteRoomEngine> {
       plan: {
         id: riversideGateBProposal.plan.id,
         title: riversideGateBProposal.plan.title,
+        routeCompositions: riversideGateBProposal.plan.composedRoutes.map((route) => ({
+          id: route.id,
+          name: route.name,
+          edgeIds: route.edgeIds,
+        })),
         movements: riversideGateBProposal.plan.movements,
       },
       rationale: riversideGateBProposal.rationale,
@@ -108,7 +114,9 @@ function roomFetch(
         plan_revision: engine.plan.revision,
       });
     }
-    if (url.pathname.endsWith("/context/full")) return json(fullContext(engine));
+    if (url.pathname.endsWith("/context/full") || url.pathname.endsWith("/context/visual")) {
+      return json(fullContext(engine));
+    }
     if (url.pathname.endsWith("/context")) {
       const context = unwrap(engine.getContext("codex-planning-agent"));
       return json(projectCompactSiteState(context, ["world"], engine.exportState()));
@@ -130,17 +138,23 @@ function roomFetch(
 
 class QuietWebSocket extends EventTarget {
   static latest: QuietWebSocket | undefined;
+  static instances: QuietWebSocket[] = [];
   readonly url: string;
-  readonly readyState = 1;
+  readyState = 1;
+  closeCalls = 0;
 
   constructor(url: string | URL) {
     super();
     this.url = String(url);
     QuietWebSocket.latest = this;
+    QuietWebSocket.instances.push(this);
     queueMicrotask(() => this.dispatchEvent(new Event("open")));
   }
 
   close() {
+    this.closeCalls += 1;
+    if (this.readyState >= 2) return;
+    this.readyState = 3;
     this.dispatchEvent(new CloseEvent("close", { code: 1000 }));
   }
 }
@@ -187,6 +201,9 @@ function installModelContext(modelContext?: TestModelContext): void {
 }
 
 beforeEach(() => {
+  QuietWebSocket.latest = undefined;
+  QuietWebSocket.instances = [];
+  window.localStorage.clear();
   window.history.replaceState(null, "", "/?room=riverside-app-test");
   vi.stubGlobal("WebSocket", QuietWebSocket);
   Object.defineProperty(navigator, "clipboard", {
@@ -224,7 +241,31 @@ describe("Riverside product integration", () => {
     expect(screen.queryByText(/Cedar Point|warehouse|Dock 3/i)).not.toBeInTheDocument();
   }, 15_000);
 
-  it("observes the browser's eight tools and resolves a call only after its page effect is visible", async () => {
+  it("opens a bounded agent companion without provisioning or loading human authority", async () => {
+    const engine = await createEngine();
+    const fetch = roomFetch(engine);
+    vi.stubGlobal("fetch", fetch);
+    installModelContext(undefined);
+    window.history.replaceState(null, "", "/companion?room=riverside-app-test");
+
+    render(<App />);
+
+    expect(await screen.findByText("Agent companion")).toBeVisible();
+    expect(screen.getByText(/no human approval authority/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Site reality" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Approval" })).not.toBeInTheDocument();
+    expect(Object.keys(window.localStorage).some((key) => key.includes("human-capability"))).toBe(
+      false,
+    );
+    const requestedPaths = fetch.mock.calls.map(
+      ([input]) => new URL(String(input), "http://local").pathname,
+    );
+    expect(requestedPaths.some((path) => path.endsWith("/context/visual"))).toBe(true);
+    expect(requestedPaths.some((path) => path.endsWith("/context/full"))).toBe(false);
+    expect(requestedPaths.some((path) => path.endsWith("/human/claim"))).toBe(false);
+  }, 15_000);
+
+  it("observes the browser's exact tool surface and resolves a call only after its page effect is visible", async () => {
     const engine = await createEngine();
     vi.stubGlobal("fetch", roomFetch(engine));
     const modelContext = new TestModelContext();
@@ -235,8 +276,10 @@ describe("Riverside product integration", () => {
     await screen.findByRole("heading", { name: "Opening rehearsal exposes the movement risk" });
     const webMcpSummary = await screen.findByLabelText("WebMCP: Ready. Open connection details");
     fireEvent.click(webMcpSummary);
-    await waitFor(() => expect(screen.getByText("8 tools registered")).toBeVisible());
-    expect([...modelContext.registrations]).toHaveLength(8);
+    await waitFor(() =>
+      expect(screen.getByText(`${SITE_TOOL_NAMES.length} tools registered`)).toBeVisible(),
+    );
+    expect([...modelContext.registrations]).toHaveLength(SITE_TOOL_NAMES.length);
 
     const readTool = modelContext.registrations.get("read_site_state");
     expect(readTool).toBeDefined();
@@ -245,7 +288,7 @@ describe("Riverside product integration", () => {
     });
 
     expect(screen.getAllByText(/is at W12\/P4/)[0]).toBeVisible();
-    expect(screen.getByText("8 tools registered")).toBeVisible();
+    expect(screen.getByText(`${SITE_TOOL_NAMES.length} tools registered`)).toBeVisible();
 
     unwrap(
       await engine.applyWorldEvent({
@@ -279,6 +322,227 @@ describe("Riverside product integration", () => {
     expect(await screen.findByText("No current tool effect")).toBeVisible();
     expect(screen.getAllByText("W13")[0]).toBeVisible();
   }, 15_000);
+
+  it("flushes a remote revision received while a stale tool call is settling", async () => {
+    const engine = await createEngineWithProposal();
+    const baseFetch = roomFetch(engine);
+    let releaseStale: (() => void) | undefined;
+    let markStaleStarted: (() => void) | undefined;
+    const staleStarted = new Promise<void>((resolve) => {
+      markStaleStarted = resolve;
+    });
+    const staleGate = new Promise<void>((resolve) => {
+      releaseStale = resolve;
+    });
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/proposals/revise")) {
+        markStaleStarted?.();
+        await staleGate;
+        return json(
+          {
+            ok: false,
+            status: "stale",
+            summary: "The live site changed while this proposal was open.",
+            error_code: "plan_stale",
+            retryable: true,
+            http_status: 409,
+            world_revision: 13,
+            plan_revision: 5,
+          },
+          409,
+        );
+      }
+      return baseFetch(input, init);
+    });
+    vi.stubGlobal("fetch", fetch);
+    const modelContext = new TestModelContext();
+    installModelContext(modelContext);
+    render(<App />);
+
+    await screen.findByRole("heading", { name: "The agent proposal is a non-destructive ghost" });
+    const revise = modelContext.registrations.get("revise_pour_proposal");
+    if (!revise) throw new Error("Expected revise_pour_proposal.");
+    const pending = revise.execute(
+      {
+        operation_id: "app-stale-revise-0001",
+        expected_world_revision: 12,
+        expected_plan_revision: 5,
+        proposal_id: riversideGateBProposal.id,
+        expected_proposal_revision: 5,
+        reason: "Retain the current edge sequence.",
+        changes: [],
+      },
+      { signal: new AbortController().signal },
+    );
+    await staleStarted;
+    unwrap(
+      await engine.applyWorldEvent({
+        actorId: "superintendent-maya-chen",
+        expectedWorldRevision: 12,
+        expectedPlanRevision: 5,
+        occurredAt: "2026-08-26T17:45:00.000Z",
+        eventId: "event-stale-overlap-gate-b",
+        summary: "Keep Gate B closed while the agent call is active.",
+        changes: [
+          {
+            kind: "set_gate_state",
+            constraintId: "constraint-stale-overlap-gate-b",
+            gateId: "gate-b",
+            state: "closed",
+          },
+        ],
+      }),
+    );
+    QuietWebSocket.latest?.dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({
+          type: "room_changed",
+          world_revision: 13,
+          plan_revision: 5,
+          operation_id: "remote-overlap-change",
+        }),
+      }),
+    );
+    releaseStale?.();
+    await act(async () => {
+      await pending;
+    });
+    expect(screen.getAllByText("W13")[0]).toBeVisible();
+
+    unwrap(
+      await engine.applyWorldEvent({
+        actorId: "superintendent-maya-chen",
+        expectedWorldRevision: 13,
+        expectedPlanRevision: 5,
+        occurredAt: "2026-08-26T17:46:00.000Z",
+        eventId: "event-after-stale-sidewalk",
+        summary: "Keep the public sidewalk open.",
+        changes: [
+          {
+            kind: "lock_zone_access",
+            constraintId: "constraint-after-stale-sidewalk",
+            zoneId: "zone-public-sidewalk",
+            access: "open",
+            prohibitedFor: "vehicles",
+          },
+        ],
+      }),
+    );
+    QuietWebSocket.latest?.dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({
+          type: "room_changed",
+          world_revision: 14,
+          plan_revision: 5,
+          operation_id: "remote-after-stale",
+        }),
+      }),
+    );
+    await waitFor(() => expect(screen.getAllByText("W14")[0]).toBeVisible());
+  }, 20_000);
+
+  it("clears an activity cancelled during presentation so later room changes still refresh", async () => {
+    const engine = await createEngine();
+    vi.stubGlobal("fetch", roomFetch(engine));
+    const modelContext = new TestModelContext();
+    installModelContext(modelContext);
+    render(<App />);
+    await screen.findByRole("heading", { name: "Opening rehearsal exposes the movement risk" });
+
+    const read = modelContext.registrations.get("read_site_state");
+    if (!read) throw new Error("Expected read_site_state.");
+    const cancellation = new AbortController();
+    const pending = read.execute({}, { signal: cancellation.signal });
+    cancellation.abort(new DOMException("Cancelled during page presentation", "AbortError"));
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+
+    unwrap(
+      await engine.applyWorldEvent({
+        actorId: "superintendent-maya-chen",
+        expectedWorldRevision: 12,
+        expectedPlanRevision: 4,
+        occurredAt: "2026-08-26T17:47:00.000Z",
+        eventId: "event-after-cancel-gate-b",
+        summary: "Remote Gate B closure after cancelled tool.",
+        changes: [
+          {
+            kind: "set_gate_state",
+            constraintId: "constraint-after-cancel-gate-b",
+            gateId: "gate-b",
+            state: "closed",
+          },
+        ],
+      }),
+    );
+    QuietWebSocket.latest?.dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({
+          type: "room_changed",
+          world_revision: 13,
+          plan_revision: 4,
+          operation_id: "remote-after-cancel",
+        }),
+      }),
+    );
+    await waitFor(() => expect(screen.getAllByText("W13")[0]).toBeVisible());
+  }, 15_000);
+
+  it("refreshes the room head when a disconnected live view reconnects", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const engine = await createEngine();
+    vi.stubGlobal("fetch", roomFetch(engine));
+    installModelContext(undefined);
+    render(<App />);
+    await screen.findByRole("heading", { name: "Opening rehearsal exposes the movement risk" });
+    await waitFor(() => expect(QuietWebSocket.instances.length).toBeGreaterThan(0));
+
+    QuietWebSocket.latest?.close();
+    unwrap(
+      await engine.applyWorldEvent({
+        actorId: "superintendent-maya-chen",
+        expectedWorldRevision: 12,
+        expectedPlanRevision: 4,
+        occurredAt: "2026-08-26T17:48:00.000Z",
+        eventId: "event-during-disconnect-gate-b",
+        summary: "Gate B closed while this view was disconnected.",
+        changes: [
+          {
+            kind: "set_gate_state",
+            constraintId: "constraint-during-disconnect-gate-b",
+            gateId: "gate-b",
+            state: "closed",
+          },
+        ],
+      }),
+    );
+
+    await waitFor(() => expect(QuietWebSocket.instances.length).toBeGreaterThan(1), {
+      timeout: 3_000,
+    });
+    await waitFor(() => expect(screen.getAllByText("W13")[0]).toBeVisible());
+  }, 15_000);
+
+  it("keeps exactly one live subscription when online races a stale close", async () => {
+    const engine = await createEngine();
+    vi.stubGlobal("fetch", roomFetch(engine));
+    installModelContext(undefined);
+    render(<App />);
+    await screen.findByRole("heading", { name: "Opening rehearsal exposes the movement risk" });
+    await waitFor(() => expect(QuietWebSocket.instances).toHaveLength(1));
+
+    const original = QuietWebSocket.instances[0];
+    if (original === undefined) throw new Error("Expected the opening realtime subscription.");
+    await act(() => window.dispatchEvent(new Event("online")));
+    expect(QuietWebSocket.instances).toHaveLength(2);
+    expect(original.closeCalls).toBe(1);
+
+    vi.useFakeTimers();
+    original.dispatchEvent(new CloseEvent("close", { code: 1006 }));
+    await act(async () => vi.advanceTimersByTimeAsync(31_000));
+    expect(QuietWebSocket.instances).toHaveLength(2);
+    vi.useRealTimers();
+  });
 
   it("turns a human Gate B decision into locked site reality and centrally pins stale rejection", async () => {
     const engine = await createEngineWithProposal();

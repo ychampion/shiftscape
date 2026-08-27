@@ -59,9 +59,72 @@ export interface SiteGate {
 export interface SiteRoute extends PolylineMm {
   readonly name: string;
   readonly entryGateId: string;
+  readonly exitGateId: string;
   readonly nominalSpeedMmPerSecond: Millimetres;
   /** Segment indexes whose traversal requires a reversing manoeuvre. */
   readonly reverseSegmentIndexes: readonly number[];
+}
+
+export type MovementGraphNodeKind = "gate" | "junction" | "service";
+
+/** A canonical, server-owned point in the site movement graph. */
+export interface MovementGraphNode {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: MovementGraphNodeKind;
+  readonly point: PointMm;
+  /** Required only for gate nodes and resolved against SiteWorld.gates. */
+  readonly gateId?: string;
+}
+
+/** A directed, server-owned corridor between two canonical graph nodes. */
+export interface MovementGraphEdge {
+  readonly id: string;
+  readonly name: string;
+  readonly fromNodeId: string;
+  readonly toNodeId: string;
+  /** Intermediate geometry; endpoints always come from the referenced nodes. */
+  readonly controlPoints: readonly PointMm[];
+  readonly widthMm: Millimetres;
+  readonly nominalSpeedMmPerSecond: Millimetres;
+  readonly traversal: "forward" | "reverse";
+}
+
+export type GroundCondition =
+  "paved" | "compacted" | "firm" | "gravel" | "soft" | "waterlogged" | "unstable";
+
+/** A bounded server-owned ground classification used during route compilation. */
+export interface GroundRegion {
+  readonly id: string;
+  readonly name: string;
+  readonly polygon: PolygonMm;
+  readonly condition: GroundCondition;
+  readonly vehicleAccess: "open" | "closed";
+}
+
+export interface MovementGraph {
+  readonly id: string;
+  readonly nodes: readonly MovementGraphNode[];
+  readonly edges: readonly MovementGraphEdge[];
+  readonly groundRegions: readonly GroundRegion[];
+  /** Maximum change in heading accepted at any internal route vertex. */
+  readonly maximumTurnAngleDegrees: number;
+}
+
+/**
+ * A candidate route compiled from the canonical graph. Geometry and movement
+ * metadata are derived by the server; agent-facing inputs contain no points.
+ */
+export interface CompiledSiteRoute extends SiteRoute {
+  readonly edgeIds: readonly string[];
+  readonly serviceAtDistanceMm: Millimetres;
+}
+
+/** The complete, coordinate-free input accepted by the pure route compiler. */
+export interface RouteCompositionInput {
+  readonly id: string;
+  readonly name: string;
+  readonly edgeIds: readonly string[];
 }
 
 export interface SiteBarrier {
@@ -157,8 +220,22 @@ export interface NoTruckAreaConstraint {
   readonly locked: true;
 }
 
+export interface GroundConditionConstraint {
+  readonly id: string;
+  readonly kind: "ground_condition";
+  readonly sourceEventId: string;
+  readonly groundRegionId: string;
+  readonly requiredCondition: GroundCondition;
+  readonly requiredVehicleAccess: "open" | "closed";
+  readonly locked: true;
+}
+
 export type LockedConstraint =
-  GateStateConstraint | ZoneAccessConstraint | BarrierPositionConstraint | NoTruckAreaConstraint;
+  | GateStateConstraint
+  | ZoneAccessConstraint
+  | BarrierPositionConstraint
+  | NoTruckAreaConstraint
+  | GroundConditionConstraint;
 
 export interface SiteSimulationSettings {
   readonly timeStepSeconds: 1;
@@ -175,7 +252,9 @@ export interface SiteWorld {
   readonly planRevision: PlanRevision;
   readonly bounds: PolygonMm;
   readonly gates: readonly SiteGate[];
+  /** Issued/baseline routes only; candidate routes belong to ShiftPlan. */
   readonly routes: readonly SiteRoute[];
+  readonly movementGraph: MovementGraph;
   readonly zones: readonly SiteZone[];
   readonly barriers: readonly SiteBarrier[];
   readonly crane: CraneEnvelope;
@@ -200,10 +279,27 @@ export interface TruckMovementPlan {
   readonly serviceDwellSeconds: Seconds;
 }
 
+/**
+ * A server-issued operational rule that holds each mixer at its entry gate
+ * until its derived pump slot can be reached without waiting on the live route.
+ * A mixer that misses that slot waits only until its server-owned trajectory
+ * clears the preceding on-site movements. The plan stores no caller-tunable
+ * timing; the simulator derives release seconds from the world pump rate,
+ * route travel, gate state, and geometric clearances.
+ */
+export interface PumpMeteredGateReleaseControl {
+  readonly kind: "pump_metered";
+  readonly holdAt: "entry_gate";
+}
+
 export interface ShiftPlan {
   readonly id: string;
   readonly title: string;
   readonly revision: PlanRevision;
+  /** Server-compiled candidate routes used only by this immutable plan. */
+  readonly composedRoutes: readonly CompiledSiteRoute[];
+  /** Omitted on issued legacy plans; server-created candidates receive it. */
+  readonly gateReleaseControl?: PumpMeteredGateReleaseControl;
   readonly movements: readonly TruckMovementPlan[];
 }
 
@@ -254,6 +350,13 @@ export type WorldChange =
       readonly text: string;
       readonly position: PointMm;
       readonly area: PolygonMm;
+    }
+  | {
+      readonly kind: "set_ground_condition";
+      readonly constraintId: string;
+      readonly groundRegionId: string;
+      readonly condition: GroundCondition;
+      readonly vehicleAccess: "open" | "closed";
     };
 
 export interface WorldEvent {
@@ -306,6 +409,8 @@ export interface TruckRunSummary {
   readonly serviceStartSecond: Seconds | null;
   readonly serviceEndSecond: Seconds | null;
   readonly completedSecond: Seconds | null;
+  readonly entryGateQueueSeconds: Seconds;
+  readonly exitGateQueueSeconds: Seconds;
   readonly gateQueueSeconds: Seconds;
   readonly serviceQueueSeconds: Seconds;
   readonly queueSeconds: Seconds;

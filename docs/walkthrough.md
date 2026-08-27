@@ -1,232 +1,227 @@
 # Product walkthrough
 
-This walkthrough follows the real Shiftscape product from the opening Riverside rehearsal
-through a human-approved shift briefing. It uses the same controls, WebMCP tools, Durable
-Object room, revision checks, and deterministic simulation exercised by the browser tests.
+This walkthrough follows the real Shiftscape product from an unsafe opening operation to a
+human-approved shift briefing. It uses the normal workspace, normal tools, and one live
+Durable Object room. There is no demo mode or hidden scenario sequencer.
 
 Shiftscape is a planning and rehearsal aid. It does not dispatch mixers or crews, control
 equipment, or actuate the site.
 
-## 1. Open the live Riverside room
+## Open the Riverside operation
 
-The product opens at Riverside Medical Center's east wing with the authoritative room at
-W12/P4. The isometric workspace shows:
+The room opens at W12/P4 with an issued Gate A plan. The isometric workspace shows the
+hospital mass, east-wing pour, two gates, public sidewalk, emergency access, staging and
+ground regions, barriers, crane radius, crew paths, eight mixers, and their exact one-second
+rehearsal state.
 
-- Gate A and Gate B;
-- the issued Gate A mixer route;
-- eight concrete trucks and their arrival windows;
-- the capacity-one pour position;
-- the staging and pour zones;
-- the occupied 22 m hospital mass beside the east-wing workface;
-- the public sidewalk and hospital emergency-access lane;
-- the water-main and public-protection barriers;
-- the crane exclusion radius; and
-- active formwork and pump crew paths, rebar deck, and route-derived pump position.
+The opening result is intentionally unsafe:
 
-The opening baseline is already recorded by the room. Its calculated result is intentionally
-unsafe:
+| Opening evidence                   | Calculated value |
+| ---------------------------------- | ---------------: |
+| Hazard episodes                    |              233 |
+| Critical episodes                  |              230 |
+| Raw conflict intervals             |              264 |
+| Protected-access blockage          |            583 s |
+| Reversing movements                |               16 |
+| Gate + pump queue                  |          5,712 s |
+| Worker–vehicle proximity intervals |              172 |
+| Crane-zone violation intervals     |               15 |
+| Physical vehicle overlaps          |               16 |
+| Average / maximum turnaround       |  1,567 / 2,281 s |
+| Concrete delivered                 |      80 / 80 yd³ |
 
-| Opening metric                  |      Result |
-| ------------------------------- | ----------: |
-| Conflicts                       |         264 |
-| Critical / blocking             |   235 / 235 |
-| Protected-access blockage       |       583 s |
-| Reversing                       |          16 |
-| Pump-service queue              |     5,712 s |
-| Worker–vehicle proximity events |         172 |
-| Crane-zone violations           |          15 |
-| Physical vehicle overlaps       |          16 |
-| Average truck turnaround        |     1,567 s |
-| Concrete delivered              | 80 / 80 yd³ |
+The volume completes, but the movement does not pass the spatial gate. Select **Rehearse** to
+watch the calculated route, queues, conflicts, crews, and affected objects on the synchronized
+timeline.
 
-The volume completes, but the movement plan does not pass the spatial review gate.
+## Open the same room with an agent
 
-Use **Play baseline rehearsal** to animate the issued plan. The timeline, truck positions,
-worker paths, queues, conflict heat, and affected-object highlights come from the persisted
-simulation report.
+Use **Open with agent** in the WebMCP control. Shiftscape opens a signed `/companion` link. In
+a separate browser context, the companion sees the same site and registers the same 11 tools,
+but it has no superintendent capability, site-reality tab, approval tab, or human undo.
 
-## 2. Connect a browser agent
+The opening prompt is available in the normal page:
 
-In a WebMCP-capable browser, the header reports eight registered tools. The full human
-workspace remains usable when WebMCP is unavailable and states that limitation explicitly.
+> Read the exact live Riverside Medical Center east-wing pour state and the page context I am
+> looking at. Inspect the opening hazard rehearsal, then inspect the server-owned movement
+> graph from the entry gates and service point. Compose a continuous route from edge IDs
+> rather than selecting a complete route answer, schedule the pour, and run the
+> non-destructive ghost rehearsal. Preserve emergency access and public sidewalk access. If
+> safe planning depends on missing site truth at the selected object or ground region, ask
+> the superintendent a field question instead of guessing. Do not change physical reality
+> or approve anything.
 
-Copy the exact opening prompt from the WebMCP control:
+## Inspect, focus, and compose
 
-> Read the exact live Riverside Medical Center east-wing pour state. Inspect the opening
-> baseline rehearsal, focus its highest-risk spatial conflict, then create a non-destructive
-> ghost proposal that preserves emergency access and public sidewalk access. Do not change
-> the physical world or approve anything.
+The agent begins with `read_site_state`, then uses `focus_rehearsal_event` to move the shared
+camera and timeline to a critical emergency-access episode.
 
-The expected tool sequence begins with `read_site_state`. A narrow exact read can request
-the route, gate, and protected zones by `object_ids` so the agent receives their real
-millimetre geometry rather than inferring it from labels.
-
-## 3. Focus the opening conflict
-
-The agent calls `focus_rehearsal_event` with exact W12/P4, the opening rehearsal ID, and one
-event ID. The product moves the shared timeline and camera to the event, then highlights its
-route and affected objects.
-
-This tool changes view state only. It does not change W, P, the rehearsal artifact, or the
-human decision state.
-
-## 4. Create the Gate B ghost plan
-
-The agent calls `create_pour_proposal` against W12/P4. It selects existing mixers, the
-server-owned Gate B north-loop route, and arrival offsets:
+Next it calls `inspect_movement_graph`. The graph read returns a bounded directed neighborhood,
+not a set of complete routes. From those edges, the agent composes this runtime path:
 
 ```text
-T+30:00  Mixer 01
-T+38:24  Mixer 02
-T+46:48  Mixer 03
-T+55:12  Mixer 04
-T+63:36  Mixer 05
-T+72:00  Mixer 06
-T+80:24  Mixer 07
-T+88:48  Mixer 08
+Gate A entry
+  → north-west turn
+  → north staging turn
+  → pour approach
+  → mixer discharge
+  → Gate B discharge exit
+  → north frontage return
+  → Gate B exit
 ```
 
-The room creates a non-destructive proposal as P5. It derives each service point and the
-480-second unload from the 10 yd³ truck capacity and 75 yd³/h pump. The agent cannot submit
-pump dwell or route geometry.
+The corresponding nine edge IDs were never stored together as a whole route. The Worker
+compiles a 242,052 mm forward-only path and derives its 127,902 mm service position.
 
-The scene displays this candidate as a ghost route with proposed-truck intent and an
-uncertainty marker at Gate B. The issued baseline remains available for comparison.
+`create_pour_proposal` schedules eight mixers at 504-second intervals and creates a P5 ghost.
+The scene shows the cyan route and mixer intent while the issued baseline remains available
+for comparison.
 
-## 5. Rehearse and compare P5
+## Rehearse the non-destructive P5
 
-The agent runs `run_pour_rehearsal` for the exact candidate proposal. The calculated P5
-result is:
+`run_pour_rehearsal` calculates:
 
-| Gate B metric                   |      Result |
-| ------------------------------- | ----------: |
-| Conflicts                       |           7 |
-| Critical / blocking             |       0 / 0 |
-| Protected-access blockage       |         0 s |
-| Reversing                       |           0 |
-| Gate + pump queue               |         0 s |
-| Worker–vehicle proximity events |           0 |
-| Crane-zone violations           |           0 |
-| Physical vehicle overlaps       |           0 |
-| Minimum vehicle clearance       |    1,508 mm |
-| Average truck turnaround        |       942 s |
-| Last unload complete            |    T+100:41 |
-| Concrete delivered              | 80 / 80 yd³ |
+| Runtime P5 evidence                 | Calculated value |
+| ----------------------------------- | ---------------: |
+| Hazard / critical episodes          |            7 / 0 |
+| Protected-access blockage           |              0 s |
+| Reversing                           |                0 |
+| Queue                               |              0 s |
+| Worker proximity / crane / overlaps |        0 / 0 / 0 |
+| Minimum vehicle clearance           |         2,195 mm |
+| Average / maximum turnaround        |      965 / 965 s |
+| Last unload complete                |         T+101:04 |
+| Concrete delivered                  |      80 / 80 yd³ |
 
-The seven remaining events are non-blocking warnings with positive clearance. The candidate
-passes the room's current review gate, but it is not approved and has not changed physical
-reality.
+The candidate is a real improvement, but it depends on Gate B for egress.
 
-## 6. Let the superintendent change the world
+## Ask for field truth instead of guessing
 
-Use the real field controls, not an agent tool. The superintendent can:
+Select **Gate B · east frontage** in the site. The page context now contains that recognized
+selection. The agent calls `ask_field_question` with `target_ref: "selected_object"`:
 
-- keep Gate B closed;
-- lock the Riverside Avenue sidewalk open to the public;
-- preview, move, and lock the surveyed water-main barrier; or
-- place a no-truck field note on a selected 6 m × 6 m ground area.
+> Is Gate B physically available for mixer egress during tomorrow's pour?
 
-For the canonical path, choose **Keep closed** at Gate B. The Worker creates a typed human
-world event, appends its locked constraint, and advances the room from W12 to W13. Plan P5
-remains unchanged and is now stale.
+The tool records and focuses the question but cannot answer it. W and P remain W12/P5. The
+normal site-reality panel shows the exact location and typed human choices.
 
-The page immediately centers the rejection:
+The superintendent selects **Gate closed**, records the observation, and chooses **Lock answer
+into site**. The server creates one locked gate-state constraint and W13. P5 remains intact but
+is now stale.
+
+## See the stale rejection
+
+Retrying the old W12/P5 rehearsal produces a visible rejection:
 
 > The site changed. This plan cannot run.
 
-It shows the proposal's source W12, the live W13, the human change, and the required recovery.
-No rehearsal, review, approval, briefing, or decision is silently created.
+The page shows source W12, live W13, and the exact human lock. The rejected request appends no
+plan, rehearsal, review, approval, or decision. The recovery prompt instructs the agent to
+reread both the world and movement graph rather than weaken the constraint.
 
-## 7. Observe stale-plan rejection
+## Recover from the live graph
 
-If the agent retries the old candidate call with W12/P5, `run_pour_rehearsal` returns a stale
-conflict. The room proves non-mutation: W, P, activity length, rehearsal history, and decision
-state remain unchanged.
+The agent reads W13/P5 and the current locked constraints, inspects the graph again, and calls
+`revise_pour_proposal` with a Gate A return composition:
 
-The agent must not retry blindly or weaken the human constraint. The product now supplies the
-recovery prompt:
+```text
+edge-a-enter
+edge-a-north
+edge-a-upper-east
+edge-a-drop
+edge-a-service-in
+edge-a-service-out
+edge-a-west
+edge-a-return-south
+edge-a-exit
+```
 
-> The Riverside site changed. Re-read the exact live world and explain why the prior
-> proposal is stale. Revise the proposal around every locked human constraint, run the
-> candidate rehearsal, focus any remaining conflict, and request human review only if the
-> calculated result is ready. Do not weaken constraints or approve anything.
+The server creates P6 from W13. It does not rewrite P5.
 
-## 8. Read W13 and recover through Gate A
+The nominal P6 rehearsal produces:
 
-The agent calls `read_site_state` with its known W12/P5 and asks for the current constraints,
-proposal, routes, and affected objects. It receives W13/P5 plus the locked Gate B state.
+| Recovery P6 evidence                |   Calculated value |
+| ----------------------------------- | -----------------: |
+| Hazard / critical episodes          |              0 / 0 |
+| Protected-access blockage           |                0 s |
+| Reversing                           |                  0 |
+| Gate / service queue                |            0 / 0 s |
+| Worker proximity / crane / overlaps |          0 / 0 / 0 |
+| Average / maximum turnaround        |        894 / 894 s |
+| First / last unload                 | T+34:16 / T+101:04 |
+| Concrete delivered                  |        80 / 80 yd³ |
 
-The agent then calls `revise_pour_proposal` at W13/P5, rerouting all eight movements to the
-server-owned Gate A north-in, south-out loop. The room creates a new proposal identity as P6
-based on W13. It does not alter or erase the stale P5 record.
+The compare view shows the unsafe orange baseline and the recovered cyan route together.
 
-## 9. Rehearse the recovered P6
+## Rehearse realistic operational variation
 
-The recovered rehearsal produces:
+The agent calls `run_robustness_rehearsal` with the only supported profile,
+`operational-v1`. The server runs eight late-mixer and two Gate A closure conditions. The
+agent cannot choose easier perturbations.
 
-| Gate A recovery metric          |      Result |
-| ------------------------------- | ----------: |
-| Conflicts                       |           0 |
-| Critical / blocking             |       0 / 0 |
-| Protected-access blockage       |         0 s |
-| Reversing                       |           0 |
-| Gate + pump queue               |         0 s |
-| Worker–vehicle proximity events |           0 |
-| Crane-zone violations           |           0 |
-| Physical vehicle overlaps       |           0 |
-| Average truck turnaround        |       894 s |
-| First unload starts             |     T+34:16 |
-| Last unload completes           |    T+101:04 |
-| Concrete delivered              | 80 / 80 yd³ |
+P6 passes 10/10. The worst condition closes Gate A from T+29:00 to T+38:59. Pump-metered
+release keeps all trucks outside the live route:
 
-The compare view shows the baseline and recovered plan spatially and numerically. The
-recovered route respects the locked Gate B reality without dropping a load or changing the
-pump model.
+- 4,320 seconds combined controlled gate hold;
+- 0 seconds live-route service queue;
+- 0 hazard episodes or raw conflict intervals;
+- 0 worker proximity, crane violation, or overlap events;
+- average / maximum turnaround 1,434 / 1,434 seconds; and
+- 80/80 yd³ complete at T+110:04.
 
-## 10. Request human review
+The product keeps the recovered compare overlay visible and reports this worst condition in
+the decision rail.
 
-The agent calls `request_plan_review` with exact W13/P6, the current proposal revision, and
-the recovered rehearsal ID. The server reruns the freshness and passing gates and creates a
-fingerprint-bound review request.
+## Leave the decision to the superintendent
 
-The product shows **Exact candidate ready**. Approval remains disabled until this request
-exists, and the WebMCP surface still has no approval tool.
+`request_plan_review` rechecks the current proposal, nominal rehearsal, and robustness
+artifact, then creates a fingerprint-bound review request. The WebMCP surface still has no
+approval tool.
 
-## 11. Approve and read the briefing
+The superintendent opens **Approval**, reviews the calculated checklist, and selects
+**Approve rehearsed plan**. The human route recomputes the evidence gate, records approval,
+and creates the briefing in one serialized mutation.
 
-The superintendent selects **Approve rehearsed plan**. The human route recomputes the review
-fingerprint and passing rehearsal gate, records the approval, and generates the briefing in
-the same serialized mutation.
+The briefing includes:
 
-The briefing contains:
+- eight mixer arrivals and the compiled circulation name;
+- the locked Gate B control;
+- stop-work triggers;
+- nominal and 10/10 robustness evidence;
+- Maya Chen as the fictional human approver; and
+- exact W13/P6 digest prefixes.
 
-- the eight-mixer arrival sequence;
-- the selected route;
-- human-locked site controls;
-- stop-work and clearance reminders;
-- queue, turnaround, and delivery results;
-- the human approver; and
-- the exact W/P and digest fingerprint.
+After approval, `read_shift_briefing` may read that current handoff. A stale or unapproved
+briefing remains unavailable.
 
-After approval, the agent may call `read_shift_briefing` for exact W13/P6. A stale or
-unapproved briefing request is rejected.
+## Exact undo remains exact
 
-## 12. Preserve exact undo
+**Exact undo** appends a compensation revision. It restores the prior canonical snapshot,
+links the activity it compensates, advances the relevant revision, and leaves P5, P6, field
+truth, evidence, review, approval, and audit records in history.
 
-The product keeps **Exact undo** available for the latest eligible room change. Undo appends
-a new compensation revision that restores a prior canonical snapshot and links the activity
-it compensates. It does not delete P5, P6, the human edit, the review, or the approval from
-history.
+Agent `undo_agent_change` is narrower. It can compensate only the named latest eligible agent
+proposal change and cannot cross a later human edit or approval.
 
-Agent `undo_agent_change` is narrower: it can compensate only the named latest eligible
-agent proposal change and cannot cross a human field edit or approval.
+## The same opening room supports another real constraint
 
-## What to inspect in the product
+The browser suite starts a second W12/P4 room and selects **West site hardstanding**. The
+movement-graph read resolves `selected_ground_region` from page context. The agent asks whether
+mixers may travel over “this selected ground.”
 
-- The live site remains the primary surface throughout the workflow.
-- Tool calls show running and settled effects in the shared page before returning.
-- Dense tool schemas, digests, and activity records stay in the expandable inspector.
-- The accessible site index exposes meaningful spatial objects without relying on the canvas.
-- WebMCP-unavailable browsers retain all human controls and show a truthful support message.
-- Human field notes remain rendered as untrusted text while their structured polygons affect
-  the simulation.
+The superintendent records overnight rain, **soft** condition, and **no truck access**. The
+answer creates one locked `ground_condition` constraint at W13. This proves the collaboration
+is not a single Gate B branch or a hidden complete-route script.
+
+## Measured path and evidence
+
+The stateful Chromium suite measures the opening-room-to-approved-briefing path and writes:
+
+```text
+test-results/product-states/golden-path-duration.json
+```
+
+Screenshot capture time is reported separately from interaction time. The release gate keeps
+the product interaction path under 150 seconds on the local verification environment. The
+suite also captures every central state, the second ground constraint, the agent companion,
+responsive layouts, and the truthful unsupported-browser state.

@@ -70,15 +70,20 @@ const secondOffset = {
 const movement = {
   type: "object",
   additionalProperties: false,
-  required: ["truck_id", "route_id", "scheduled_arrival_second"],
+  required: ["truck_id", "edge_ids", "scheduled_arrival_second"],
   properties: {
     truck_id: {
       ...identifier,
       description: "Existing truck ID from read_site_state.",
     },
-    route_id: {
-      ...identifier,
-      description: "Server-owned route ID from read_site_state.",
+    edge_ids: {
+      type: "array",
+      minItems: 2,
+      maxItems: 32,
+      uniqueItems: true,
+      items: identifier,
+      description:
+        "Ordered directed edge IDs from inspect_movement_graph. Geometry is compiled server-side.",
     },
     scheduled_arrival_second: {
       ...secondOffset,
@@ -136,11 +141,11 @@ const planChange = {
     {
       type: "object",
       additionalProperties: false,
-      required: ["kind", "truck_id", "route_id"],
+      required: ["kind", "truck_id", "edge_ids"],
       properties: {
         kind: { const: "reroute_truck" },
         truck_id: identifier,
-        route_id: identifier,
+        edge_ids: movement.properties.edge_ids,
       },
     },
     {
@@ -187,6 +192,35 @@ export const SITE_TOOL_INPUT_SCHEMAS = {
       },
     },
   },
+  inspect_movement_graph: {
+    ...topLevel,
+    required: ["expected_world_revision", "expected_plan_revision", "anchor"],
+    properties: {
+      ...exactRevisionProperties,
+      anchor: {
+        type: "string",
+        enum: [
+          "entry_gates",
+          "service",
+          "current_selection",
+          "selected_ground_region",
+          "focused_conflict",
+        ],
+        description:
+          "Start from a server-owned landmark or the live page context injected by Shiftscape.",
+      },
+      node_id: {
+        ...identifier,
+        description: "Optional exact graph node returned by an earlier bounded inspection.",
+      },
+      max_hops: {
+        type: "integer",
+        minimum: 1,
+        maximum: 3,
+        description: "Bounded directed neighborhood depth; defaults to 2.",
+      },
+    },
+  },
   create_pour_proposal: {
     ...topLevel,
     required: [...mutationRequired, "title", "reason", "movements", "rationale", "uncertainties"],
@@ -198,7 +232,7 @@ export const SITE_TOOL_INPUT_SCHEMAS = {
         type: "array",
         minItems: 1,
         maxItems: 24,
-        description: "Truck timings over existing server-owned routes.",
+        description: "Truck timings over routes composed from server-owned directed edge IDs.",
         items: movement,
       },
       rationale: {
@@ -260,6 +294,23 @@ export const SITE_TOOL_INPUT_SCHEMAS = {
       },
     },
   },
+  ask_field_question: {
+    ...topLevel,
+    required: [...mutationRequired, "question_kind", "target_ref", "question"],
+    properties: {
+      ...mutationProperties,
+      question_kind: {
+        type: "string",
+        enum: ["ground_condition", "gate_availability"],
+      },
+      target_ref: {
+        type: "string",
+        enum: ["current_selection", "selected_ground_region", "focused_conflict"],
+        description: "Deictic reference resolved from the live page context by the server.",
+      },
+      question: { type: "string", minLength: 1, maxLength: 240 },
+    },
+  },
   run_pour_rehearsal: {
     ...topLevel,
     required: [...mutationRequired, "target"],
@@ -268,6 +319,19 @@ export const SITE_TOOL_INPUT_SCHEMAS = {
       ...planTargetProperties,
     },
     allOf: [candidateCondition],
+  },
+  run_robustness_rehearsal: {
+    ...topLevel,
+    required: [...mutationRequired, "proposal_id", "expected_proposal_revision", "profile"],
+    properties: {
+      ...mutationProperties,
+      ...proposalProperties,
+      profile: {
+        type: "string",
+        enum: ["operational-v1"],
+        description: "Server-owned bounded delay-and-closure matrix.",
+      },
+    },
   },
   request_plan_review: {
     ...topLevel,

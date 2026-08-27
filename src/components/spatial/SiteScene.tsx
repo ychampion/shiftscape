@@ -56,6 +56,8 @@ const COLORS = {
   constraint: "#743b86",
   crew: "#344fc2",
   emergency: "#50775f",
+  groundClosed: "#b85a3a",
+  groundOpen: "#8e9a76",
   live: "#1b6a5b",
   proposal: "#31a9c0",
   sidewalk: "#dad4c6",
@@ -97,6 +99,7 @@ function objectPosition(
   const positioned = [
     ...model.gates.map((item) => ({ id: item.id, point: item.position })),
     ...model.zones.map((item) => ({ id: item.id, point: item.center })),
+    ...model.groundRegions.map((item) => ({ id: item.id, point: item.center })),
     ...model.barriers.map((item) => ({ id: item.id, point: item.position })),
     ...model.crews.map((item) => ({ id: item.id, point: item.position })),
     ...model.conflicts.map((item) => ({ id: item.id, point: item.position })),
@@ -264,6 +267,69 @@ function SiteBoundaryLayer({ model, onSelectObject }: SceneLayerProps) {
         <meshStandardMaterial color={COLORS.soil} roughness={0.96} />
       </mesh>
       <Line points={outline} color="#4a554e" lineWidth={2.2} />
+    </group>
+  );
+}
+
+function groundRegionColor(
+  condition: SpatialSiteModel["groundRegions"][number]["condition"],
+  vehicleAccess: SpatialSiteModel["groundRegions"][number]["vehicleAccess"],
+): string {
+  if (vehicleAccess === "closed" || ["soft", "waterlogged", "unstable"].includes(condition)) {
+    return COLORS.groundClosed;
+  }
+  if (condition === "paved") return "#89918d";
+  if (condition === "gravel") return "#9b907c";
+  return COLORS.groundOpen;
+}
+
+function GroundRegionLayer({ model, selectedObjectId, onSelectObject }: SceneLayerProps) {
+  return (
+    <group>
+      {model.groundRegions.map((region) => {
+        const selected = selectedObjectId === region.id;
+        const color = groundRegionColor(region.condition, region.vehicleAccess);
+        const restricted = region.vehicleAccess === "closed";
+        const outline = [
+          ...region.polygon.map((point) => toVector3(point, 0.055)),
+          toVector3(region.polygon[0] ?? region.center, 0.055),
+        ];
+        return (
+          <group
+            key={region.id}
+            onClick={(event) =>
+              selectObject(event, onSelectObject, region.id, "ground-region", region.label)
+            }
+          >
+            <PolygonSurface
+              points={region.polygon}
+              color={color}
+              y={0.04}
+              opacity={selected ? 0.42 : restricted ? 0.3 : 0.12}
+              selected={selected}
+            />
+            <Line
+              points={outline}
+              color={selected ? "#fff4a5" : color}
+              lineWidth={selected ? 3 : restricted ? 2 : 0.8}
+              dashed={!selected}
+              dashSize={restricted ? 0.42 : 0.7}
+              gapSize={restricted ? 0.22 : 0.46}
+            />
+            {selected || restricted || region.locked ? (
+              <Html center position={toVector3(region.center, 0.72)} zIndexRange={[3, 1]}>
+                <div
+                  className={`site-scene-label site-scene-label--persistent${selected ? " is-selected" : ""}${region.locked ? " site-scene-label--locked" : ""}`}
+                  title={region.label}
+                >
+                  {region.label} · {region.condition} · trucks {region.vehicleAccess}
+                  {region.locked ? " · locked" : ""}
+                </div>
+              </Html>
+            ) : null}
+          </group>
+        );
+      })}
     </group>
   );
 }
@@ -676,6 +742,7 @@ function constraintCanvasLabel(
   const targetLabel =
     model.gates.find((item) => item.id === constraint.targetId)?.label ??
     model.zones.find((item) => item.id === constraint.targetId)?.label ??
+    model.groundRegions.find((item) => item.id === constraint.targetId)?.label ??
     model.barriers.find((item) => item.id === constraint.targetId)?.label;
   const conciseTarget = targetLabel?.split(" · ")[0];
   if (constraint.kind === "gate-closed") return `${conciseTarget ?? "Gate"} · locked closed`;
@@ -684,6 +751,9 @@ function constraintCanvasLabel(
   }
   if (constraint.kind === "barrier-locked") {
     return `${conciseTarget ?? "Barrier"} · position locked`;
+  }
+  if (constraint.kind === "ground-condition") {
+    return `${conciseTarget ?? "Ground condition"} · truck access locked`;
   }
   return `${conciseTarget ?? "No-truck area"} · locked`;
 }
@@ -1190,7 +1260,7 @@ function ConflictMarker({
               <>
                 <span>
                   {resolved
-                    ? `${cluster.conflicts.length} baseline conflict${cluster.conflicts.length === 1 ? "" : "s"} resolved`
+                    ? `${cluster.conflicts.length} baseline hazard episode${cluster.conflicts.length === 1 ? "" : "s"} resolved`
                     : `${cluster.activeCount} active · ${cluster.criticalCount} critical`}
                 </span>
                 {conflict.label}
@@ -1206,7 +1276,7 @@ function ConflictMarker({
         <Html center position={[0, 1.05, 0]} zIndexRange={[3, 1]}>
           <div
             className={`site-conflict-count${resolved ? " is-resolved" : ""}`}
-            title={`${cluster.conflicts.length} calculated conflict episodes`}
+            title={`${cluster.conflicts.length} calculated hazard episodes`}
           >
             {cluster.conflicts.length}
           </div>
@@ -1436,6 +1506,7 @@ function SceneContents(props: SiteSceneProps) {
       />
 
       <SiteBoundaryLayer {...props} />
+      <GroundRegionLayer {...props} />
       <NotePlacementSurface
         boundary={props.model.boundary}
         enabled={Boolean(props.notePlacementEnabled)}

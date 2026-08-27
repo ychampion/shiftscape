@@ -44,6 +44,14 @@ function collectItems(model: SpatialSiteModel, viewMode: SiteViewMode): SiteInde
     ...model.zones.map((zone) =>
       item(zone.id, "staging-zone", zone.label, `${zone.kind.replaceAll("-", " ")} zone`),
     ),
+    ...model.groundRegions.map((region) =>
+      item(
+        region.id,
+        "ground-region",
+        region.label,
+        `${region.condition} ground, truck access ${region.vehicleAccess}${region.locked ? ", locked by the superintendent" : ""}`,
+      ),
+    ),
     ...[...routesById.values()].map((route) =>
       item(
         route.id,
@@ -78,7 +86,7 @@ function collectItems(model: SpatialSiteModel, viewMode: SiteViewMode): SiteInde
           conflict.id,
           "conflict",
           conflict.label,
-          `${conflict.severity}, minute ${conflict.startMinute} to ${conflict.endMinute}${conflict.resolvedInProposal ? ", resolved in proposal" : ""}`,
+          `${conflict.severity} ${conflict.hazardKind.replaceAll("_", " ")} episode, minute ${conflict.startMinute} to ${conflict.endMinute}, ${conflict.eventCount} raw evidence interval${conflict.eventCount === 1 ? "" : "s"}, ${conflict.exposureSeconds} seconds exposure${conflict.resolvedInProposal ? ", resolved in proposal" : ""}`,
         ),
       ),
     ...model.constraints.map((constraint) =>
@@ -130,9 +138,16 @@ export function AccessibleSiteIndex({
               data-site-kind={siteItem.kind}
               className={selectedObjectId === siteItem.id ? "is-selected" : undefined}
               aria-pressed={selectedObjectId === siteItem.id}
-              onClick={() => {
-                onSelectObject?.(siteItem);
+              onClick={(event) => {
+                onSelectObject?.({
+                  id: siteItem.id,
+                  kind: siteItem.kind,
+                  label: siteItem.label,
+                });
                 onFocusObject(siteItem.id);
+                const details = event.currentTarget.closest("details");
+                details?.removeAttribute("open");
+                details?.querySelector<HTMLElement>("summary")?.focus();
               }}
             >
               <span>

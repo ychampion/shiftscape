@@ -118,8 +118,9 @@ function conflictPriority(
 }
 
 /**
- * Collapse repeated temporal episodes into spatial heat cells for the canvas.
- * Every source event remains on the cluster and in the accessible DOM index.
+ * Collapse semantic hazard episodes into spatial heat cells for the canvas.
+ * Every source episode remains on the cluster and in the accessible DOM index;
+ * its raw evidence interval IDs remain attached for forensic inspection.
  */
 export function clusterVisibleConflicts(
   conflicts: readonly SiteConflict[],
