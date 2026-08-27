@@ -147,7 +147,7 @@ function CameraDirector({
   request?: SiteFocusRequest | undefined;
   reducedMotion: boolean;
 }) {
-  const { camera, size } = useThree();
+  const { camera, invalidate, size } = useThree();
   const operationPoints = useMemo(() => operationOverviewPoints(model), [model]);
   const operationCenter = useMemo(() => pointCloudCenter(operationPoints), [operationPoints]);
   const appliedSignature = useRef<string | undefined>(undefined);
@@ -202,6 +202,7 @@ function CameraDirector({
       camera.lookAt(target);
       camera.updateProjectionMatrix();
       motion.current = null;
+      invalidate();
       return;
     }
 
@@ -214,7 +215,7 @@ function CameraDirector({
       toZoom,
       target,
     };
-  }, [camera, model, operationCenter, operationPoints, reducedMotion, request, size]);
+  }, [camera, invalidate, model, operationCenter, operationPoints, reducedMotion, request, size]);
 
   useFrame((_, delta) => {
     const current = motion.current;
@@ -1540,6 +1541,7 @@ export function SiteScene(props: SiteSceneProps) {
     <Canvas
       className="site-workspace__canvas"
       orthographic
+      frameloop={props.reducedMotion ? "demand" : "always"}
       shadows="basic"
       dpr={SITE_CANVAS_DPR}
       camera={SITE_CANVAS_CAMERA}

@@ -1,6 +1,26 @@
 /* global process */
 
 import { spawn } from "node:child_process";
+import { createServer } from "node:net";
+
+async function availableLoopbackPort() {
+  const server = createServer();
+  const port = await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        reject(new Error("Could not allocate an isolated Playwright port."));
+        return;
+      }
+      resolve(address.port);
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()));
+  });
+  return port;
+}
 
 const forwarded = process.argv.slice(2);
 const args = forwarded[0] === "--" ? forwarded.slice(1) : forwarded;
@@ -18,9 +38,13 @@ const commandArguments = useVirtualDisplay
       ...args,
     ]
   : ["test", ...args];
+const e2ePort = process.env.SHIFTSCAPE_E2E_PORT ?? String(await availableLoopbackPort());
 
 const exitCode = await new Promise((resolve, reject) => {
-  const child = spawn(executable, commandArguments, { stdio: "inherit" });
+  const child = spawn(executable, commandArguments, {
+    stdio: "inherit",
+    env: { ...process.env, SHIFTSCAPE_E2E_PORT: e2ePort },
+  });
   child.once("error", reject);
   child.once("exit", (code, signal) => {
     if (signal) {

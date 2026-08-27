@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { access, mkdir, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -42,7 +43,29 @@ const EXPECTED_TOOLS = [
   "undo_agent_change",
 ];
 
-const baseUrl = process.env.SHIFTSCAPE_WEBMCP_URL ?? "http://127.0.0.1:4173";
+async function availableLoopbackPort() {
+  const server = createServer();
+  const port = await new Promise((resolvePromise, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        reject(new Error("Could not allocate an isolated native WebMCP port."));
+        return;
+      }
+      resolvePromise(address.port);
+    });
+  });
+  await new Promise((resolvePromise, reject) => {
+    server.close((error) => (error ? reject(error) : resolvePromise()));
+  });
+  return port;
+}
+
+const localServerPort = process.env.SHIFTSCAPE_WEBMCP_URL
+  ? undefined
+  : await availableLoopbackPort();
+const baseUrl = process.env.SHIFTSCAPE_WEBMCP_URL ?? `http://127.0.0.1:${String(localServerPort)}`;
 const expectedChromeMajor = Number(process.env.SHIFTSCAPE_EXPECTED_CHROME_MAJOR ?? "151");
 const maximumGoldenPathInteractionMilliseconds = Number(
   process.env.SHIFTSCAPE_WEBMCP_MAX_INTERACTION_MS ?? "150000",
@@ -145,6 +168,7 @@ async function startServerIfNeeded() {
     await waitForServer();
     return;
   }
+  assert(localServerPort !== undefined);
 
   devServer = spawn(
     process.execPath,
@@ -153,7 +177,7 @@ async function startServerIfNeeded() {
       "--host",
       "127.0.0.1",
       "--port",
-      "4173",
+      String(localServerPort),
       "--strictPort",
     ],
     {

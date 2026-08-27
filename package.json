@@ -24,8 +24,10 @@
     "test:webmcp:chrome": "node scripts/verify-site-webmcp-chrome.mjs",
     "eval:tools": "node scripts/export-webmcp-tools.mjs",
     "cf:typegen": "wrangler types",
-    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm typecheck:e2e && pnpm test && pnpm test:worker && pnpm test:e2e -- --list && pnpm build && wrangler deploy --dry-run",
-    "deploy": "pnpm build && wrangler deploy"
+    "cf:types:check": "wrangler types --check",
+    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm typecheck:e2e && pnpm test && pnpm test:worker && pnpm test:e2e -- --list && pnpm build && pnpm cf:types:check && wrangler deploy --dry-run",
+    "verify:release": "pnpm check && pnpm test:e2e && pnpm test:webmcp:chrome",
+    "deploy": "pnpm verify:release && wrangler deploy --strict"
   },
   "dependencies": {
     "@react-three/drei": "10.7.8",

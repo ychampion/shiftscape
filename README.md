@@ -196,6 +196,17 @@ Export the exact tool metadata used by the page:
 pnpm eval:tools
 ```
 
+## Deployment
+
+Cloudflare Workers, Static Assets, and the `SiteRoom` Durable Object are the canonical
+production topology. The deployed Cloudflare URL is also the URL to open in ChatGPT's in-app
+browser or a WebMCP-enabled Chrome session; maintaining a second application copy would split
+the room authority and is not part of the release design.
+
+Deployment is owner-controlled and has not been performed. Read
+[docs/deployment.md](docs/deployment.md), complete its account and security gates, and run
+`pnpm verify:release` before any external release.
+
 ## Current boundaries
 
 - Riverside and every person, organization, and site condition in this repository are

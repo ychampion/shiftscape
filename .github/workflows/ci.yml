@@ -42,3 +42,6 @@ jobs:
 
       - name: Verify browser flows against the Worker room
         run: pnpm test:e2e
+
+      - name: Verify browser-native WebMCP registration and execution
+        run: pnpm test:webmcp:chrome

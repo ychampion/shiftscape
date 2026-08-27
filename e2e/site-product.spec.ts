@@ -404,7 +404,7 @@ test("rehearses Riverside, rejects a stale proposal, recovers, and leaves approv
   const tools = await waitForExactTools(page);
   for (const tool of tools) {
     expect(tool.description.length).toBeGreaterThan(40);
-    expect(tool.origin).toBe("http://127.0.0.1:4173");
+    expect(tool.origin).toBe(new URL(page.url()).origin);
     const schema =
       typeof tool.inputSchema === "string" ? JSON.parse(tool.inputSchema) : tool.inputSchema;
     expect(schema).toMatchObject({
