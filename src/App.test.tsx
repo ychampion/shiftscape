@@ -319,7 +319,9 @@ describe("Riverside product integration", () => {
       }),
     );
 
-    expect(await screen.findByText("No current tool effect")).toBeVisible();
+    await waitFor(() =>
+      expect(screen.queryByLabelText("Latest WebMCP page effect")).not.toBeInTheDocument(),
+    );
     expect(screen.getAllByText("W13")[0]).toBeVisible();
   }, 15_000);
 

@@ -928,3 +928,171 @@
     forced-color-adjust: none;
   }
 }
+
+/* Embedded calm-workspace presentation ------------------------------------ */
+
+.ss-site-stage__canvas .site-workspace {
+  border: 0;
+  border-radius: inherit;
+  background: #0b1517;
+  box-shadow: none;
+}
+
+.ss-site-stage__canvas .site-workspace__canvas-frame {
+  min-height: 100%;
+  background:
+    radial-gradient(circle at 50% 42%, rgb(224 233 228 / 78%), transparent 55%),
+    linear-gradient(145deg, #cad4cf, #aebcb6);
+}
+
+.ss-site-stage__canvas .site-workspace__header {
+  display: none;
+}
+
+.ss-site-stage__canvas .site-workspace__scene-meta {
+  top: 0.75rem;
+  right: 0.75rem;
+  padding: 0.38rem 0.55rem;
+  border-color: rgb(19 51 45 / 22%);
+  border-radius: 0.4rem;
+  background: rgb(245 249 245 / 86%);
+  box-shadow: 0 0.4rem 1.2rem rgb(6 25 20 / 9%);
+}
+
+.ss-site-stage__canvas .site-workspace__scene-meta strong {
+  font-size: 0.68rem;
+  letter-spacing: 0.01em;
+}
+
+.ss-site-stage__canvas .site-workspace__control-deck--compact {
+  top: auto;
+  right: auto;
+  bottom: 0.75rem;
+  left: 0.75rem;
+  width: auto;
+  max-width: calc(100% - 14rem);
+  padding: 0.25rem;
+  border-color: rgb(147 174 169 / 30%);
+  border-radius: 0.5rem;
+  background: rgb(7 16 17 / 90%);
+  box-shadow: 0 0.65rem 1.5rem rgb(0 0 0 / 22%);
+}
+
+.ss-site-stage__canvas .site-workspace__control-deck--compact .site-workspace__mode-row {
+  display: block;
+}
+
+.ss-site-stage__canvas .site-workspace__control-deck--compact .site-workspace__segmented-control {
+  display: flex;
+  border: 0;
+  gap: 0.15rem;
+}
+
+.ss-site-stage__canvas
+  .site-workspace__control-deck--compact
+  .site-workspace__segmented-control
+  button {
+  min-width: 5rem;
+  min-height: 2.15rem;
+  padding: 0.35rem 0.65rem;
+  border: 0;
+  border-radius: 0.35rem;
+  color: #a0afac;
+  font-size: 0.67rem;
+}
+
+.ss-site-stage__canvas
+  .site-workspace__control-deck--compact
+  .site-workspace__segmented-control
+  button.is-active {
+  background: rgb(78 224 171 / 13%);
+  color: #4ee0ab;
+}
+
+.ss-site-stage__canvas .site-workspace__control-deck--compact .site-workspace__focus-control {
+  display: none;
+}
+
+.ss-site-stage__canvas .site-workspace__legend {
+  right: 0.75rem;
+  bottom: 0.75rem;
+  left: auto;
+  max-width: 13rem;
+  justify-content: flex-end;
+  gap: 0.28rem 0.55rem;
+  padding: 0.38rem 0.5rem;
+  border-color: rgb(147 174 169 / 30%);
+  border-radius: 0.45rem;
+  background: rgb(7 16 17 / 88%);
+  box-shadow: 0 0.65rem 1.5rem rgb(0 0 0 / 20%);
+}
+
+.ss-site-stage__canvas .site-workspace__legend span {
+  color: #b3bfbc;
+  font-size: 0.58rem;
+  font-weight: 650;
+}
+
+.ss-site-stage__canvas .site-workspace__legend span:nth-child(1),
+.ss-site-stage__canvas .site-workspace__legend span:nth-child(4) {
+  display: none;
+}
+
+.ss-site-stage__canvas .site-workspace--embedded .site-object-index {
+  right: 0.75rem;
+  bottom: 3.65rem;
+  width: min(17rem, calc(100% - 1.5rem));
+  max-height: calc(100% - 5rem);
+  border-color: rgb(147 174 169 / 30%);
+  border-radius: 0.45rem;
+  background: rgb(7 16 17 / 90%);
+  box-shadow: 0 0.65rem 1.5rem rgb(0 0 0 / 20%);
+}
+
+.ss-site-stage__canvas .site-workspace--embedded .site-object-index:not([open]) {
+  width: 8.5rem;
+}
+
+.ss-site-stage__canvas .site-workspace--embedded .site-object-index:not([open]) > summary small {
+  display: none;
+}
+
+.ss-site-stage__canvas .site-workspace--embedded .site-object-index > summary {
+  min-height: 2.2rem;
+  padding: 0.35rem 0.55rem;
+  font-size: 0.65rem;
+}
+
+@media (max-width: 47.999rem) {
+  .ss-site-stage__canvas .site-workspace__control-deck--compact {
+    right: 0.5rem;
+    bottom: 0.5rem;
+    left: 0.5rem;
+    max-width: none;
+  }
+
+  .ss-site-stage__canvas
+    .site-workspace__control-deck--compact
+    .site-workspace__segmented-control
+    button {
+    min-width: 0;
+    flex: 1 1 0;
+    padding-inline: 0.35rem;
+  }
+
+  .ss-site-stage__canvas .site-workspace__legend {
+    display: none;
+  }
+
+  .ss-site-stage__canvas .site-workspace--embedded .site-object-index {
+    right: 0.5rem;
+    bottom: 3.4rem;
+    left: 0.5rem;
+    width: auto;
+  }
+
+  .ss-site-stage__canvas .site-workspace__scene-meta {
+    top: 0.5rem;
+    right: 0.5rem;
+  }
+}

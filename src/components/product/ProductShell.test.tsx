@@ -255,6 +255,31 @@ function createFixture() {
 }
 
 describe("ProductShell", () => {
+  it("keeps the latest WebMCP page effect visible without opening the planning panel", () => {
+    const { props } = createFixture();
+    const activitySummary = "The Riverside live site is at W12/P4.";
+
+    render(
+      <ProductShell
+        {...props}
+        decision={{
+          ...props.decision,
+          signals: [
+            ...props.decision.signals,
+            {
+              id: "agent-activity",
+              label: "Current WebMCP effect",
+              value: activitySummary,
+              tone: "positive",
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(screen.getAllByText(activitySummary)[0]).toBeVisible();
+  });
+
   it("keeps the live spatial product central and exposes truthful WebMCP controls", () => {
     const { handlers, props } = createFixture();
     render(<ProductShell {...props} />);
@@ -356,9 +381,6 @@ describe("ProductShell", () => {
     expect(screen.getByLabelText("Baseline: 34 min")).toHaveTextContent("34min");
     expect(screen.getByLabelText("Revised plan: 22 min")).toHaveTextContent("22min");
     expect(screen.getByText("12 min faster")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Re-ground/ })).toHaveAttribute(
-      "href",
-      "#replan-control",
-    );
+    expect(screen.queryByRole("link", { name: /Re-ground/ })).not.toBeInTheDocument();
   });
 });

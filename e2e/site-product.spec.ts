@@ -739,7 +739,9 @@ test("rehearses Riverside, rejects a stale proposal, recovers, and leaves approv
   const collaborator = await page.context().newPage();
   await collaborator.emulateMedia({ reducedMotion: "reduce" });
   await openProduct(collaborator, room);
-  await collaborator.getByRole("button", { name: "Approval", exact: true }).click();
+  if (!(await collaborator.getByRole("button", { name: "Exact undo" }).isVisible())) {
+    await collaborator.getByRole("button", { name: "Approval", exact: true }).click();
+  }
   await expect(collaborator.getByRole("button", { name: "Exact undo" })).toBeEnabled();
   await collaborator.getByRole("button", { name: "Exact undo" }).click();
   await expect(briefingDialog).not.toBeVisible();
@@ -762,7 +764,7 @@ test("rehearses Riverside, rejects a stale proposal, recovers, and leaves approv
     ),
   ).toBe(true);
   await expect(page.getByText("The site changed. This plan cannot run.")).toBeVisible();
-  await expect(page.getByText("No current tool effect")).toBeVisible();
+  await expect(page.locator(".ss-stale-proposal__revision")).toContainText("Live world");
   await expect(page.locator(".ss-stale-proposal__change")).toContainText("Live site is W13");
   await expect(page.locator(".ss-stale-proposal__change")).not.toContainText("P5 is now stale");
   await screenshot(page, "11-exact-undo-restored");

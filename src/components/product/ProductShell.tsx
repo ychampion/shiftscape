@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { ApprovalPanel, ConstraintEditor } from "./DecisionControls";
-import { BriefingDrawer, GuideStrip, InspectorDrawer, ProductLiveRegion } from "./ProductDrawers";
+import { BriefingDrawer, InspectorDrawer, ProductLiveRegion } from "./ProductDrawers";
 import { SiteHeader } from "./SiteHeader";
 import {
   DecisionRail,
@@ -18,6 +18,61 @@ type ContextRailView = "decision" | "constraints" | "approval";
 interface ContextRailSelection {
   readonly phase: string;
   readonly view: ContextRailView;
+  readonly open: boolean;
+}
+
+function RailIcon({ name }: { readonly name: "decision" | "site" | "approval" | "tools" }) {
+  if (name === "site") {
+    return (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="m3 6.5 6-3 6 3 6-3v14l-6 3-6-3-6 3zM9 3.5v14M15 6.5v14" />
+      </svg>
+    );
+  }
+
+  if (name === "approval") {
+    return (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M6 3.5h12a2 2 0 0 1 2 2v15H4v-15a2 2 0 0 1 2-2Z" />
+        <path d="m8 12 2.5 2.5L16 9" />
+      </svg>
+    );
+  }
+
+  if (name === "tools") {
+    return (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M4 18.5V10m6 8.5v-13m6 13v-7m4 7H2" />
+        <path d="M2.5 6.5 8 9l5-5 8 4" />
+      </svg>
+    );
+  }
+
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M4 5.5h16v13H4z" />
+      <path d="M8 14.5 11 11l2.5 2 3.5-4" />
+    </svg>
+  );
+}
+
+function DecisionSpotlight({
+  model,
+  onOpen,
+}: {
+  readonly model: ProductShellProps["decision"];
+  readonly onOpen: () => void;
+}) {
+  return (
+    <article className="ss-decision-spotlight" data-tone={model.outcomeTone}>
+      <span className="ss-kicker">Live decision</span>
+      <h2>{model.outcomeLabel}</h2>
+      <p>{model.outcomeSummary}</p>
+      <button type="button" className="ss-decision-spotlight__open" onClick={onOpen}>
+        View decision evidence <span aria-hidden="true">→</span>
+      </button>
+    </article>
+  );
 }
 
 function preferredRailView({
@@ -53,7 +108,6 @@ export function ProductShell({
   exactUndo,
   briefingDrawer,
   inspectorDrawer,
-  guide,
   liveMessage,
   canvas,
   staleProposal,
@@ -63,6 +117,15 @@ export function ProductShell({
   const agentCompanion = workspaceRole === "agent";
   const shellClassName = className ? `ss-product-shell ${className}` : "ss-product-shell";
   const hasStaleProposal = staleProposal !== undefined;
+  const agentActivity = decision.signals.find(
+    (signal) => signal.id === "agent-activity" && signal.value !== "No current tool effect",
+  );
+  const contextNeedsAttention =
+    constraints.spatialNote.isPlacing ||
+    constraints.fieldQuestion !== undefined ||
+    approval.state === "ready" ||
+    approval.state === "approving" ||
+    approval.state === "approved";
   const railPhase = `${header.revisions.worldRevision}:${header.revisions.planRevision}:${hasStaleProposal}:${constraints.spatialNote.isPlacing}:${constraints.fieldQuestion?.id ?? "none"}:${approval.state}`;
   const preferredView = preferredRailView({
     stale: hasStaleProposal,
@@ -73,13 +136,27 @@ export function ProductShell({
   const [railSelection, setRailSelection] = useState<ContextRailSelection>(() => ({
     phase: railPhase,
     view: preferredView,
+    open: constraints.fieldQuestion !== undefined || (contextNeedsAttention && !hasStaleProposal),
   }));
   const railView = railSelection.phase === railPhase ? railSelection.view : preferredView;
+  const railOpen =
+    railSelection.phase === railPhase
+      ? railSelection.open
+      : constraints.fieldQuestion !== undefined || (contextNeedsAttention && !hasStaleProposal);
   const railRef = useRef<HTMLElement>(null);
   const setRailView = (view: ContextRailView) => {
     setRailSelection({
       phase: railPhase,
       view,
+      open: true,
+    });
+  };
+
+  const closeRail = () => {
+    setRailSelection({
+      phase: railPhase,
+      view: railView,
+      open: false,
     });
   };
 
@@ -89,29 +166,6 @@ export function ProductShell({
     if (typeof rail.scrollTo === "function") rail.scrollTo({ top: 0, behavior: "auto" });
     else rail.scrollTop = 0;
   }, [railPhase, railView]);
-
-  const navigateGuide = (controlId: string) => {
-    const constraintControlIds = [
-      constraints.gateB.id,
-      constraints.publicSidewalk.id,
-      constraints.barrier.id,
-      constraints.spatialNote.id,
-    ];
-
-    if (constraintControlIds.includes(controlId)) {
-      setRailView("constraints");
-    } else if (controlId === "ss-approval-title") {
-      setRailView("approval");
-    } else {
-      setRailView("decision");
-    }
-
-    window.requestAnimationFrame(() => {
-      const target = document.getElementById(controlId);
-      target?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-      if (target instanceof HTMLButtonElement || target instanceof HTMLInputElement) target.focus();
-    });
-  };
 
   return (
     <div className={shellClassName}>
@@ -124,67 +178,135 @@ export function ProductShell({
         webMcpActions={webMcpActions}
         {...(onResetWorkspace ? { onResetWorkspace } : {})}
       />
+      <nav className="ss-workspace-nav" aria-label="Workspace sections">
+        <a
+          className="ss-workspace-nav__mark"
+          href="#site-workspace"
+          aria-label="Shiftscape site workspace"
+        >
+          <img src="/shiftscape-mark.svg" alt="" width="22" height="29" />
+        </a>
+        <div className="ss-context-rail__tabs" role="group" aria-label="Planning control view">
+          <button
+            type="button"
+            id="ss-context-tab-decision"
+            aria-controls="ss-context-panel-decision"
+            aria-pressed={railOpen && railView === "decision"}
+            onClick={() => setRailView("decision")}
+            title="Decision"
+          >
+            <RailIcon name="decision" />
+            <span className="ss-visually-hidden">Decision</span>
+          </button>
+          {agentCompanion ? null : (
+            <>
+              <button
+                type="button"
+                id="ss-context-tab-constraints"
+                aria-controls="ss-context-panel-constraints"
+                aria-pressed={railOpen && railView === "constraints"}
+                onClick={() => setRailView("constraints")}
+                title="Site reality"
+              >
+                <RailIcon name="site" />
+                <span className="ss-visually-hidden">Site reality</span>
+              </button>
+              <button
+                type="button"
+                id="ss-context-tab-approval"
+                aria-controls="ss-context-panel-approval"
+                aria-pressed={railOpen && railView === "approval"}
+                onClick={() => setRailView("approval")}
+                title="Approval"
+              >
+                <RailIcon name="approval" />
+                <span className="ss-visually-hidden">Approval</span>
+              </button>
+            </>
+          )}
+        </div>
+        <button
+          type="button"
+          className="ss-workspace-nav__tool"
+          onClick={webMcpActions.onOpenInspector}
+          aria-label="Open tool inspector"
+          title="Tool activity"
+        >
+          <RailIcon name="tools" />
+        </button>
+      </nav>
       {agentCompanion ? (
         <div className="ss-companion-banner" role="status">
           <span className="ss-status-dot" aria-hidden="true" />
           <strong>Agent companion</strong>
           <span>Bounded WebMCP access · shared live site · no human approval authority</span>
         </div>
-      ) : (
-        <GuideStrip model={guide} onNavigate={navigateGuide} />
-      )}
+      ) : null}
 
-      <main className="ss-product-grid" id="site-workspace">
+      <main
+        className="ss-product-grid"
+        id="site-workspace"
+        data-panel-open={railOpen}
+        data-panel-view={railView}
+        data-stale={hasStaleProposal}
+      >
         <section
           className="ss-site-stage__canvas"
           id="spatial-workspace"
           aria-label="Live spatial construction site"
         >
           {canvas}
+          {agentActivity ? (
+            <div
+              className="ss-agent-activity"
+              data-tone={agentActivity.tone}
+              aria-label="Latest WebMCP page effect"
+            >
+              <span className="ss-status-dot" aria-hidden="true" />
+              <span>Agent</span>
+              <strong title={agentActivity.value}>{agentActivity.value}</strong>
+            </div>
+          ) : null}
           {staleProposal ? <StaleProposalNotice model={staleProposal} /> : null}
+          {!staleProposal && !railOpen ? (
+            <DecisionSpotlight model={decision} onOpen={() => setRailView("decision")} />
+          ) : null}
         </section>
 
-        <aside ref={railRef} className="ss-context-rail" aria-label="Current planning controls">
-          {agentCompanion ? null : (
-            <div className="ss-context-rail__tabs" role="group" aria-label="Planning control view">
+        <aside
+          ref={railRef}
+          className="ss-context-rail"
+          aria-label="Current planning controls"
+          data-open={railOpen}
+        >
+          {railOpen ? (
+            <div className="ss-context-rail__heading">
+              <span>
+                {railView === "decision"
+                  ? "Decision evidence"
+                  : railView === "constraints"
+                    ? "Site reality"
+                    : "Human review"}
+              </span>
               <button
                 type="button"
-                id="ss-context-tab-decision"
-                aria-controls="ss-context-panel-decision"
-                aria-pressed={railView === "decision"}
-                onClick={() => setRailView("decision")}
+                className="ss-icon-button"
+                onClick={closeRail}
+                aria-label="Close planning panel"
               >
-                Decision
-              </button>
-              <button
-                type="button"
-                id="ss-context-tab-constraints"
-                aria-controls="ss-context-panel-constraints"
-                aria-pressed={railView === "constraints"}
-                onClick={() => setRailView("constraints")}
-              >
-                Site reality
-              </button>
-              <button
-                type="button"
-                id="ss-context-tab-approval"
-                aria-controls="ss-context-panel-approval"
-                aria-pressed={railView === "approval"}
-                onClick={() => setRailView("approval")}
-              >
-                Approval
+                <span aria-hidden="true">×</span>
               </button>
             </div>
-          )}
+          ) : null}
 
           <div
             id="ss-context-panel-decision"
             className="ss-context-rail__panel"
             role="region"
             aria-labelledby="ss-context-tab-decision"
-            hidden={!agentCompanion && railView !== "decision"}
+            hidden={!railOpen || (!agentCompanion && railView !== "decision")}
           >
-            <DecisionRail model={decision} />
+            <DecisionRail model={decision} showAction={false} />
           </div>
           {agentCompanion ? null : (
             <>
@@ -193,7 +315,7 @@ export function ProductShell({
                 className="ss-context-rail__panel"
                 role="region"
                 aria-labelledby="ss-context-tab-constraints"
-                hidden={railView !== "constraints"}
+                hidden={!railOpen || railView !== "constraints"}
               >
                 <ConstraintEditor model={constraints} />
               </div>
@@ -202,7 +324,7 @@ export function ProductShell({
                 className="ss-context-rail__panel"
                 role="region"
                 aria-labelledby="ss-context-tab-approval"
-                hidden={railView !== "approval"}
+                hidden={!railOpen || railView !== "approval"}
               >
                 <ApprovalPanel approval={approval} exactUndo={exactUndo} />
               </div>
@@ -210,7 +332,12 @@ export function ProductShell({
           )}
         </aside>
 
-        <TimelineControls model={timeline} />
+        <TimelineControls
+          model={timeline}
+          {...(hasStaleProposal || (railOpen && railView === "approval")
+            ? {}
+            : { action: decision.nextAction })}
+        />
         <MetricComparisonStrip model={metrics} />
       </main>
 

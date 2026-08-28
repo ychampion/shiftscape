@@ -1,6 +1,7 @@
 import type { ChangeEvent } from "react";
 
 import type {
+  DecisionAction,
   DecisionRailModel,
   MetricComparisonItem,
   MetricComparisonModel,
@@ -12,7 +13,13 @@ function metricText(metric: MetricComparisonItem["baseline"]): string {
   return metric.unit ? `${metric.value} ${metric.unit}` : metric.value;
 }
 
-export function DecisionRail({ model }: { readonly model: DecisionRailModel }) {
+export function DecisionRail({
+  model,
+  showAction = true,
+}: {
+  readonly model: DecisionRailModel;
+  readonly showAction?: boolean;
+}) {
   return (
     <aside className="ss-decision-rail" aria-labelledby="ss-decision-title">
       <div className="ss-decision-rail__outcome" data-tone={model.outcomeTone}>
@@ -30,21 +37,23 @@ export function DecisionRail({ model }: { readonly model: DecisionRailModel }) {
         ))}
       </dl>
 
-      <section className="ss-next-action" aria-labelledby="ss-next-action-title">
-        <span className="ss-kicker">Next action</span>
-        <h3 id="ss-next-action-title">{model.nextAction.label}</h3>
-        <p>{model.nextAction.detail}</p>
-        <button
-          id={model.nextAction.controlId}
-          type="button"
-          className="ss-button ss-button--primary ss-button--wide"
-          onClick={model.nextAction.onAction}
-          disabled={model.nextAction.disabled || model.nextAction.pending}
-          aria-busy={model.nextAction.pending}
-        >
-          {model.nextAction.pending ? "Working…" : model.nextAction.label}
-        </button>
-      </section>
+      {showAction ? (
+        <section className="ss-next-action" aria-labelledby="ss-next-action-title">
+          <span className="ss-kicker">Next action</span>
+          <h3 id="ss-next-action-title">{model.nextAction.label}</h3>
+          <p>{model.nextAction.detail}</p>
+          <button
+            id={model.nextAction.controlId}
+            type="button"
+            className="ss-button ss-button--primary ss-button--wide"
+            onClick={model.nextAction.onAction}
+            disabled={model.nextAction.disabled || model.nextAction.pending}
+            aria-busy={model.nextAction.pending}
+          >
+            {model.nextAction.pending ? "Working…" : model.nextAction.label}
+          </button>
+        </section>
+      ) : null}
     </aside>
   );
 }
@@ -93,6 +102,11 @@ export function StaleProposalNotice({ model }: { readonly model: StaleProposalMo
 }
 
 export function MetricComparisonStrip({ model }: { readonly model: MetricComparisonModel }) {
+  const essentialIds = new Set(["conflicts", "conflict-count", "blockage", "queue", "volume"]);
+  const essentialItems = model.items.filter((item) => essentialIds.has(item.id));
+  const secondaryItems = model.items.filter((item) => !essentialIds.has(item.id));
+  const visibleItems = [...essentialItems, ...secondaryItems].slice(0, 4);
+
   if (!model.proposalAvailable) {
     return (
       <section
@@ -108,7 +122,7 @@ export function MetricComparisonStrip({ model }: { readonly model: MetricCompari
           <small>Candidate comparison appears after the agent rehearses a ghost plan.</small>
         </div>
         <div className="ss-baseline-metrics" aria-label="Opening rehearsal metrics">
-          {model.items.slice(0, 4).map((item) => (
+          {visibleItems.map((item) => (
             <article key={item.id}>
               <h3>{item.label}</h3>
               <strong aria-label={item.baseline.accessibleLabel ?? metricText(item.baseline)}>
@@ -137,7 +151,7 @@ export function MetricComparisonStrip({ model }: { readonly model: MetricCompari
       </div>
 
       <div className="ss-metric-strip__scroller" tabIndex={0} aria-label="Simulation metrics">
-        {model.items.map((item) => (
+        {visibleItems.map((item) => (
           <article className="ss-metric" data-trend={item.trend} key={item.id}>
             <h3>{item.label}</h3>
             <div className="ss-metric__values">
@@ -170,7 +184,13 @@ export function MetricComparisonStrip({ model }: { readonly model: MetricCompari
   );
 }
 
-export function TimelineControls({ model }: { readonly model: TimelineModel }) {
+export function TimelineControls({
+  model,
+  action,
+}: {
+  readonly model: TimelineModel;
+  readonly action?: DecisionAction;
+}) {
   const handleSeek = (event: ChangeEvent<HTMLInputElement>) => {
     model.onSeek(Number(event.currentTarget.value));
   };
@@ -238,6 +258,20 @@ export function TimelineControls({ model }: { readonly model: TimelineModel }) {
           ))}
         </select>
       </label>
+
+      {action ? (
+        <button
+          id={action.controlId}
+          type="button"
+          className="ss-button ss-button--primary ss-timeline__action"
+          onClick={action.onAction}
+          disabled={action.disabled || action.pending}
+          aria-busy={action.pending}
+        >
+          <span>{action.pending ? "Working…" : action.label}</span>
+          <span aria-hidden="true">→</span>
+        </button>
+      ) : null}
     </section>
   );
 }

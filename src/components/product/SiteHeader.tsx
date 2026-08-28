@@ -51,15 +51,6 @@ export function WebMcpStatus({
         <label htmlFor="ss-webmcp-prompt">Exact prompt</label>
         <textarea id="ss-webmcp-prompt" rows={4} readOnly value={model.exactPrompt} />
         <div className="ss-webmcp__actions">
-          {actions.onOpenCompanion ? (
-            <button
-              type="button"
-              className="ss-button ss-button--primary"
-              onClick={actions.onOpenCompanion}
-            >
-              Open with agent
-            </button>
-          ) : null}
           <button
             type="button"
             className="ss-button ss-button--secondary"
@@ -118,6 +109,18 @@ export function SiteHeader({
           <span>{model.connectionLabel}</span>
         </span>
         <WebMcpStatus model={webMcp} actions={webMcpActions} />
+        {webMcpActions.onOpenCompanion ? (
+          <button
+            type="button"
+            className="ss-button ss-button--primary ss-product-header__agent"
+            onClick={webMcpActions.onOpenCompanion}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 2v20M2 12h20M5 5l14 14M19 5 5 19" />
+            </svg>
+            <span>Open with agent</span>
+          </button>
+        ) : null}
         {onResetWorkspace ? (
           <button
             type="button"
