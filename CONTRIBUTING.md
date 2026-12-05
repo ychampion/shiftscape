@@ -39,7 +39,7 @@ room-provisioning grant; do not add that grant to the production Wrangler config
 
 ## Required verification
 
-Run the same source, Worker, browser-listing, bundle, and dry-run checks used by CI:
+Run the source, Worker, browser-listing, bundle, and dry-run checks:
 
 ```bash
 pnpm check

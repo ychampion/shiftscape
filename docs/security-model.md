@@ -263,7 +263,7 @@ sections and objects are reported explicitly so the caller can narrow the next r
 - Cloudflare rate limits are location-local and eventually consistent, so they are an abuse
   control rather than a global exact quota.
 - The product has not received an external security audit.
-- The repository is private and the application is not deployed.
+- The repository is archived and unmaintained, and the application is not deployed.
 - The current spatial model does not ingest live telematics, batch-age data, survey feeds, or
   emergency dispatch systems.
 

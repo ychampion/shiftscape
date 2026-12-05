@@ -1,5 +1,9 @@
 # Shiftscape
 
+> **No longer maintained.** This repository is archived and kept as a showcase. It is
+> read-only: issues and pull requests are closed, but you are welcome to fork it under the
+> Apache-2.0 licence.
+
 Spatial construction-shift rehearsal for people and browser agents.
 
 Shiftscape gives a construction superintendent and a WebMCP-capable agent the same live,

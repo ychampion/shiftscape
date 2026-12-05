@@ -10,21 +10,12 @@ remain decisive.
 
 ## Reporting a vulnerability
 
-Do not open a public issue for a suspected vulnerability, leaked credential, or report that
-contains sensitive reproduction data.
+This repository is archived and no longer maintained. There is no reporting channel and no
+fixes will be released. Do not deploy it for real operational use.
 
-The repository is currently private, the application is not deployed, and there is no
-external reporting channel. Publication is therefore a release gate:
-
-1. enable GitHub private vulnerability reporting in an owner-controlled session;
-2. verify that **Report a vulnerability** is available to an unaffiliated reporter; and
-3. only then make the repository or application externally available.
-
-If that channel cannot be enabled and verified, keep the repository private and do not
-release the application.
-
-Once private reporting is available, include the affected revision, a concise reproduction,
-impact, and any suggested mitigation. Do not test against systems or data you do not own.
+If you fork and run it, you take on its security: enable a private vulnerability-reporting
+channel for your fork before you make it externally available, and do not test against
+systems or data you do not own.
 
 ## Current controls
 
